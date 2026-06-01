@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -181,10 +182,49 @@ class ServerCase(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             receipt=json.loads(receipt_path.read_text())
             self.assertTrue(receipt["dry_run"])
+            self.assertFalse(receipt["applied"])
             self.assertEqual(receipt["would_expose_count"], 2)
             self.assertIsNotNone(receipt["openclaw_config_sha256_before"])
+            self.assertIsNone(receipt["openclaw_config_sha256_after"])
             self.assertTrue(receipt["gateway_smoke"]["ok"])
             self.assertEqual(json.loads(openclaw_path.read_text()), {"providers": {}})
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_sync_openclaw_apply_updates_config_with_backup_hash_and_gateway_smoke(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        receipt_path=Path(self.tmp.name)/"sync-apply-receipt.json"
+        backup_dir=Path(self.tmp.name)/"backups"
+        openclaw_path=Path(self.tmp.name)/"openclaw.json"
+        original={"providers": {"existing": {"id": "existing", "name": "Keep Me"}}, "other": 1}
+        openclaw_path.write_text(json.dumps(original, indent=2, sort_keys=True)+"\n")
+        before_hash=hashlib.sha256(openclaw_path.read_bytes()).hexdigest()
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            proc = subprocess.run([
+                sys.executable, "-m", "lmo", "--config", str(cfg_path), "sync-openclaw", "--no-dry-run",
+                "--openclaw-config", str(openclaw_path), "--backup-dir", str(backup_dir),
+                "--gateway-smoke-url", root+"/admin/status", "--receipt-out", str(receipt_path)
+            ], text=True, capture_output=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            receipt=json.loads(receipt_path.read_text())
+            self.assertFalse(receipt["dry_run"])
+            self.assertTrue(receipt["applied"])
+            self.assertEqual(receipt["openclaw_config_sha256_before"], before_hash)
+            self.assertNotEqual(receipt["openclaw_config_sha256_after"], before_hash)
+            self.assertEqual(receipt["backup_sha256"], before_hash)
+            self.assertTrue(Path(receipt["backup_path"]).exists())
+            self.assertTrue(receipt["gateway_smoke"]["ok"])
+            self.assertTrue(receipt["gateway_smoke_after"]["ok"])
+            updated=json.loads(openclaw_path.read_text())
+            self.assertEqual(updated["other"], 1)
+            self.assertIn("existing", updated["providers"])
+            provider=updated["providers"]["enterprise-local-model-orchestrator"]
+            self.assertEqual(provider["baseUrl"], "http://127.0.0.1:18100/v1")
+            self.assertEqual(set(provider["models"]), {"fake/tiny-model", "fake/medium-model"})
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 

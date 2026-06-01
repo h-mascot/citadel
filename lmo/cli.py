@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
 import time
 import urllib.request
@@ -15,7 +18,7 @@ from .server import create_server
 from .state import StateStore
 
 
-def _sha256(path: Path) -> str | None:
+def _sha256(path: Path | None) -> str | None:
     if not path or not path.exists():
         return None
     h = hashlib.sha256()
@@ -23,6 +26,10 @@ def _sha256(path: Path) -> str | None:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def _write_receipt(path: Path | None, receipt: dict) -> None:
@@ -41,6 +48,42 @@ def _gateway_smoke(url: str | None, timeout: float) -> dict:
             return {"configured": True, "ok": 200 <= r.status < 500, "status": r.status, "body_preview": body[:500]}
     except Exception as exc:  # noqa: BLE001 - operator receipt
         return {"configured": True, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _merge_openclaw_provider(config: dict, provider_block: dict) -> dict:
+    """Return a copy of an OpenClaw-ish config with the LMO provider upserted.
+
+    OpenClaw deployments in the wild have used both object and list shapes for
+    provider registries. Keep the mutation narrow: only touch top-level
+    `providers`, preserve unrelated keys, and fail closed on unknown shapes.
+    """
+    if not isinstance(config, dict):
+        raise ValueError("openclaw_config_must_be_json_object")
+    updated = copy.deepcopy(config)
+    provider_id = provider_block["id"]
+    providers = updated.get("providers")
+    if providers is None:
+        updated["providers"] = {provider_id: provider_block}
+        return updated
+    if isinstance(providers, dict):
+        providers[provider_id] = provider_block
+        return updated
+    if isinstance(providers, list):
+        for idx, item in enumerate(providers):
+            if isinstance(item, dict) and (item.get("id") == provider_id or item.get("name") == provider_block.get("name")):
+                providers[idx] = provider_block
+                break
+        else:
+            providers.append(provider_block)
+        return updated
+    raise ValueError("unsupported_openclaw_providers_shape")
+
+
+def _backup_path(config_path: Path, backup_dir: Path | None) -> Path:
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    target_dir = backup_dir.expanduser() if backup_dir else config_path.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    return target_dir / f"{config_path.name}.{ts}.{os.getpid()}.bak"
 
 
 def cmd_catalog(args: argparse.Namespace) -> int:
@@ -129,25 +172,90 @@ def cmd_sync_openclaw(args: argparse.Namespace) -> int:
         "allowPrivateNetwork": True,
         "models": [r["id"] for r in exposed],
     }
+    provider_block_bytes = json.dumps(provider_block, indent=2, sort_keys=True).encode() + b"\n"
     receipt = {
         "operation": "sync_openclaw",
         "dry_run": args.dry_run,
+        "applied": False,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "openclaw_config_path": str(config_path) if config_path else None,
-        "openclaw_config_sha256_before": _sha256(config_path) if config_path else None,
+        "openclaw_config_sha256_before": _sha256(config_path),
+        "openclaw_config_sha256_after": None,
+        "backup_path": None,
+        "backup_sha256": None,
         "would_expose_count": len(exposed),
         "would_expose": exposed,
         "provider_block": provider_block,
+        "provider_block_sha256": _sha256_bytes(provider_block_bytes),
         "gateway_smoke": _gateway_smoke(args.gateway_smoke_url, args.gateway_smoke_timeout),
-        "rollback": "dry-run only: no files changed" if args.dry_run else "apply mode blocked by this build; rerun dry-run and review backup/hash gate first",
+        "rollback": "dry-run only: no files changed" if args.dry_run else None,
     }
-    _write_receipt(Path(args.receipt_out) if args.receipt_out else None, receipt)
-    if not args.dry_run:
-        receipt["error"] = "apply mode is intentionally blocked until live OpenClaw schema is confirmed and backup+hash+gateway restart gates are approved"
+    receipt_path = Path(args.receipt_out) if args.receipt_out else None
+    if args.dry_run:
+        _write_receipt(receipt_path, receipt)
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 0
+
+    if not config_path:
+        receipt["error"] = "openclaw_config_required_for_apply"
+        receipt["rollback"] = "no files changed"
+        _write_receipt(receipt_path, receipt)
         print(json.dumps(receipt, indent=2, sort_keys=True))
         return 2
-    print(json.dumps(receipt, indent=2, sort_keys=True))
-    return 0
+    if not config_path.exists():
+        receipt["error"] = "openclaw_config_not_found"
+        receipt["rollback"] = "no files changed"
+        _write_receipt(receipt_path, receipt)
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 2
+    if receipt["gateway_smoke"].get("ok") is not True:
+        receipt["error"] = "gateway_smoke_failed_before_apply"
+        receipt["rollback"] = "no files changed"
+        _write_receipt(receipt_path, receipt)
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 2
+    if len(exposed) == 0:
+        receipt["error"] = "no_routeable_openclaw_exposed_models"
+        receipt["rollback"] = "no files changed"
+        _write_receipt(receipt_path, receipt)
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 2
+
+    backup = _backup_path(config_path, Path(args.backup_dir) if args.backup_dir else None)
+    tmp_path = config_path.with_name(f".{config_path.name}.lmo-tmp-{os.getpid()}")
+    try:
+        original = json.loads(config_path.read_text())
+        updated = _merge_openclaw_provider(original, provider_block)
+        rendered = json.dumps(updated, indent=2, sort_keys=True).encode() + b"\n"
+        shutil.copy2(config_path, backup)
+        receipt["backup_path"] = str(backup)
+        receipt["backup_sha256"] = _sha256(backup)
+        tmp_path.write_bytes(rendered)
+        os.replace(tmp_path, config_path)
+        receipt["openclaw_config_sha256_after"] = _sha256(config_path)
+        receipt["gateway_smoke_after"] = _gateway_smoke(args.gateway_smoke_url, args.gateway_smoke_timeout)
+        if receipt["gateway_smoke_after"].get("ok") is not True:
+            shutil.copy2(backup, config_path)
+            receipt["applied"] = False
+            receipt["error"] = "gateway_smoke_failed_after_apply_rolled_back"
+            receipt["rollback"] = "restored backup after failed post-apply gateway smoke"
+            receipt["openclaw_config_sha256_after_rollback"] = _sha256(config_path)
+            _write_receipt(receipt_path, receipt)
+            print(json.dumps(receipt, indent=2, sort_keys=True))
+            return 3
+        receipt["applied"] = True
+        receipt["rollback"] = f"restore {backup} to {config_path} if operator rollback is needed"
+        _write_receipt(receipt_path, receipt)
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 0
+    except Exception as exc:  # noqa: BLE001 - receipt must include operator diagnostics
+        if tmp_path.exists():
+            tmp_path.unlink()
+        receipt["error"] = f"{type(exc).__name__}: {exc}"
+        receipt["rollback"] = "no file replacement completed" if not backup.exists() else f"backup available at {backup}"
+        _write_receipt(receipt_path, receipt)
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 2
 
 
 def cmd_smoke(args: argparse.Namespace) -> int:
@@ -194,6 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--gateway-smoke-url")
     sync.add_argument("--gateway-smoke-timeout", type=float, default=5.0)
     sync.add_argument("--receipt-out")
+    sync.add_argument("--backup-dir")
     sync.set_defaults(func=cmd_sync_openclaw)
     smoke = sub.add_parser("smoke")
     smoke.add_argument("--base-url", default="http://127.0.0.1:18100")

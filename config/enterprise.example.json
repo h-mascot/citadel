@@ -22,8 +22,6 @@
       "max_resident_models": 1,
       "benchmark_eligible": true,
       "expose_to_openclaw": true,
-      "load_command": ["/bin/true"],
-      "unload_command": ["/bin/true"],
       "warmup_prompt": "Return exactly WARMUP_OK",
       "load_timeout_seconds": 120,
       "health_timeout_seconds": 30,
