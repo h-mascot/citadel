@@ -33,8 +33,8 @@ Status: MVP vertical slice built from the SuperSpec.
 ## Run
 
 ```bash
-python3 -m lmo catalog --config config/enterprise.example.json --save
-python3 -m lmo serve --config config/enterprise.example.json --host 127.0.0.1 --port 18100
+python3 -m lmo --config config/enterprise.example.json catalog --save
+python3 -m lmo --config config/enterprise.example.json serve --host 127.0.0.1 --port 18100
 ```
 
 ## Smoke
