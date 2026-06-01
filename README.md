@@ -43,24 +43,24 @@ Installed macOS service:
 
 - LaunchAgent: `~/Library/LaunchAgents/ai.enterprise.local-model-orchestrator.plist`
 - Label: `ai.enterprise.local-model-orchestrator`
-- Service listener: `100.104.229.62:18100` on Enterprise's Tailscale IP, so Ada gateway Caddy can reach it.
+- Service listener: `100.104.229.62:18100` on Enterprise's Tailscale IP.
 
 Caddy route:
 
-- Gateway Caddy host: `ada-gateway` / `100.106.69.9`
-- Gateway service: systemd `caddy` on Ada gateway
-- Gateway Caddyfile: `/etc/caddy/Caddyfile`
+- Gateway Caddy host: Enterprise / `100.104.229.62`
+- Gateway service: Homebrew LaunchAgent `homebrew.mxcl.caddy`
+- Gateway Caddyfile: `/opt/homebrew/etc/Caddyfile`
 - Local model route: `http://localmodels.e` -> `http://100.104.229.62:18100`
-- Client machines need hosts/DNS entry: `localmodels.e -> 100.106.69.9`.
-- Local upstream service listens on Enterprise Tailscale IP `100.104.229.62:18100`, not only `127.0.0.1`, so Ada Caddy can reach it.
+- Client machines should resolve `localmodels.e -> 100.104.229.62`.
+- Stale clients resolving aliases to Ada `100.106.69.9` are temporarily forwarded by Ada's non-Caddy `systemd-socket-proxyd` compatibility listener to Enterprise Caddy.
 
 Verify startup/services:
 
 ```bash
-ssh henrymascot@100.106.69.9 'systemctl is-active caddy && grep -n -A3 localmodels.e /etc/caddy/Caddyfile'
+launchctl print gui/$(id -u)/homebrew.mxcl.caddy
 launchctl print gui/$(id -u)/ai.enterprise.local-model-orchestrator
-lsof -nP -iTCP:18100 -sTCP:LISTEN
-curl --resolve localmodels.e:80:100.106.69.9 http://localmodels.e/admin/status
+lsof -nP -iTCP:80 -iTCP:18100 -sTCP:LISTEN
+curl --resolve localmodels.e:80:100.104.229.62 http://localmodels.e/admin/status
 ```
 
 ## Smoke
