@@ -9,7 +9,7 @@
   <array>
     <string>/bin/zsh</string>
     <string>-lc</string>
-    <string>cd /Users/enterprise/Code/enterprise-local-model-orchestrator &amp;&amp; exec python3 -m lmo --config /Users/enterprise/Code/enterprise-local-model-orchestrator/config/enterprise.example.json serve --host 127.0.0.1 --port 18100</string>
+    <string>cd /Users/enterprise/Code/enterprise-local-model-orchestrator &amp;&amp; exec python3 -m lmo --config /Users/enterprise/Code/enterprise-local-model-orchestrator/config/enterprise.example.json serve --host 100.104.229.62 --port 18100</string>
   </array>
 
   <key>WorkingDirectory</key>

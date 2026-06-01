@@ -43,7 +43,7 @@ Installed macOS service:
 
 - LaunchAgent: `~/Library/LaunchAgents/ai.enterprise.local-model-orchestrator.plist`
 - Label: `ai.enterprise.local-model-orchestrator`
-- Service port: `127.0.0.1:18100`
+- Service listener: `100.104.229.62:18100` on Enterprise's Tailscale IP, so Ada gateway Caddy can reach it.
 
 Caddy route:
 
@@ -66,9 +66,12 @@ curl --resolve localmodels.e:80:100.106.69.9 http://localmodels.e/admin/status
 ## Smoke
 
 ```bash
-python3 -m lmo smoke --base-url http://127.0.0.1:18100
+# Manual foreground service, if you started it with --host 127.0.0.1:
+# python3 -m lmo smoke --base-url http://127.0.0.1:18100
+# Installed Enterprise LaunchAgent:
+python3 -m lmo smoke --base-url http://100.104.229.62:18100
 python3 -m lmo sync-openclaw --config config/enterprise.example.json --dry-run \
-  --gateway-smoke-url http://127.0.0.1:18100/admin/status \
+  --gateway-smoke-url http://100.104.229.62:18100/admin/status \
   --receipt-out /Users/enterprise/output/mc-778/openclaw-sync-dry-run.json
 ```
 

@@ -4,7 +4,7 @@ This directory contains a user-level launchd plist for running LMO as a local da
 
 ## Files
 
-- `ai.enterprise.local-model-orchestrator.plist` — daemon template bound to `127.0.0.1:18100`.
+- `ai.enterprise.local-model-orchestrator.plist` — daemon template bound to Enterprise's Tailscale IP `100.104.229.62:18100` so Ada gateway Caddy can reach it.
 
 ## Install manually
 
@@ -20,7 +20,7 @@ launchctl kickstart -k "gui/$(id -u)/ai.enterprise.local-model-orchestrator"
 
 ```bash
 launchctl print "gui/$(id -u)/ai.enterprise.local-model-orchestrator"
-python3 -m lmo smoke --base-url http://127.0.0.1:18100
+python3 -m lmo smoke --base-url http://100.104.229.62:18100
 ```
 
 ## Uninstall
