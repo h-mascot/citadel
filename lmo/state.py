@@ -32,6 +32,12 @@ create table if not exists benchmark_leases (
   expires_at real not null,
   released_at real
 );
+create table if not exists receipts (
+  receipt_id text primary key,
+  ts real not null,
+  kind text not null,
+  payload text not null
+);
 """
 
 
@@ -54,6 +60,17 @@ class StateStore:
         )
         self.conn.commit()
 
+    def save_receipt(self, kind: str, payload: dict[str, Any]) -> str:
+        receipt_id = payload.get("receipt_id") or str(uuid.uuid4())
+        payload = {**payload, "receipt_id": receipt_id}
+        self.conn.execute(
+            "insert or replace into receipts (receipt_id, ts, kind, payload) values (?, ?, ?, ?)",
+            (receipt_id, time.time(), kind, json.dumps(payload, sort_keys=True)),
+        )
+        self.conn.commit()
+        self.record_event("receipt_saved", {"kind": kind, "receipt_id": receipt_id})
+        return receipt_id
+
     def save_catalog(self, records: list[ModelRecord]) -> None:
         with self.conn:
             for r in records:
@@ -69,6 +86,21 @@ class StateStore:
     def load_catalog(self) -> list[dict[str, Any]]:
         rows = self.conn.execute("select payload from model_snapshots order by model_id").fetchall()
         return [json.loads(row["payload"]) for row in rows]
+
+    def update_model_payload(self, model_id: str, **fields: Any) -> dict[str, Any] | None:
+        row = self.conn.execute("select payload from model_snapshots where model_id=?", (model_id,)).fetchone()
+        if not row:
+            return None
+        payload = json.loads(row["payload"])
+        payload.update(fields)
+        payload["checked_at"] = time.time()
+        self.conn.execute(
+            "update model_snapshots set payload=?, checked_at=? where model_id=?",
+            (json.dumps(payload, sort_keys=True), payload["checked_at"], model_id),
+        )
+        self.conn.commit()
+        self.record_event("model_state_updated", {"model_id": model_id, "fields": sorted(fields)})
+        return payload
 
     def active_lease(self, now: float | None = None) -> dict[str, Any] | None:
         now = now or time.time()

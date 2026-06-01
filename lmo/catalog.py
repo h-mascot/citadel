@@ -56,11 +56,34 @@ def parse_models_payload(payload: dict[str, Any]) -> list[str]:
     return sorted(dict.fromkeys(ids))
 
 
+def _record(endpoint: EndpointConfig, model_id: str, policy: Policy, *, healthy: bool, loaded: bool, state: str, error: str | None, now: float) -> ModelRecord:
+    return ModelRecord(
+        id=f"{endpoint.name}/{model_id}",
+        provider=endpoint.name,
+        endpoint=endpoint.base_url,
+        route_model=model_id,
+        configured=True,
+        routeable=True,
+        healthy=healthy,
+        loaded=loaded,
+        state=state,
+        benchmark_eligible=policy.benchmark_eligible,
+        expose_to_openclaw=policy.expose_to_openclaw,
+        error=error,
+        checked_at=now,
+    )
+
+
 def discover_endpoint(endpoint: EndpointConfig, policy: Policy) -> list[ModelRecord]:
     now = time.time()
     url = endpoint.base_url.rstrip("/") + "/models"
     payload, error = _read_json(url)
     if error or payload is None:
+        if endpoint.static_models:
+            return [
+                _record(endpoint, model_id, policy, healthy=False, loaded=False, state="cold", error=error, now=now)
+                for model_id in endpoint.static_models
+            ]
         return [ModelRecord(
             id=f"{endpoint.name}:unreachable",
             provider=endpoint.name,
@@ -76,23 +99,14 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy) -> list[ModelRec
             error=error,
             checked_at=now,
         )]
-    model_ids = parse_models_payload(payload)
-    records: list[ModelRecord] = []
-    for model_id in model_ids:
-        records.append(ModelRecord(
-            id=f"{endpoint.name}/{model_id}",
-            provider=endpoint.name,
-            endpoint=endpoint.base_url,
-            route_model=model_id,
-            configured=True,
-            routeable=True,
-            healthy=True,
-            loaded=True,
-            state="ready",
-            benchmark_eligible=policy.benchmark_eligible,
-            expose_to_openclaw=policy.expose_to_openclaw,
-            checked_at=now,
-        ))
+    discovered_ids = set(parse_models_payload(payload))
+    records: list[ModelRecord] = [
+        _record(endpoint, model_id, policy, healthy=True, loaded=True, state="ready", error=None, now=now)
+        for model_id in sorted(discovered_ids)
+    ]
+    for model_id in endpoint.static_models:
+        if model_id not in discovered_ids:
+            records.append(_record(endpoint, model_id, policy, healthy=False, loaded=False, state="cold", error="not_reported_by_endpoint", now=now))
     if not records:
         records.append(ModelRecord(
             id=f"{endpoint.name}:empty",

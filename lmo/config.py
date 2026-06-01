@@ -12,29 +12,42 @@ class EndpointConfig:
     base_url: str
     kind: str = "openai"
     enabled: bool = True
+    static_models: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class Policy:
     idle_ttl_seconds: int = 1200
     max_concurrent_requests: int = 1
+    max_resident_models: int = 1
     benchmark_eligible: bool = False
     expose_to_openclaw: bool = False
     load_command: list[str] = field(default_factory=list)
     unload_command: list[str] = field(default_factory=list)
     warmup_prompt: str = "Return OK"
+    load_timeout_seconds: int = 120
+    health_timeout_seconds: int = 30
+    warmup_timeout_seconds: int = 120
+    unload_timeout_seconds: int = 120
+    min_free_ram_gb: float = 0.0
 
 
 @dataclass(frozen=True)
 class LMOConfig:
     state_path: Path
+    receipt_dir: Path
     endpoints: list[EndpointConfig]
     policies: dict[str, Policy]
     ram_gate: dict[str, float]
+    openclaw_config_path: Path | None = None
 
 
 def _expand_path(value: str | None, default: str) -> Path:
     return Path(value or default).expanduser()
+
+
+def _optional_path(value: str | None) -> Path | None:
+    return Path(value).expanduser() if value else None
 
 
 def load_config(path: str | Path | None) -> LMOConfig:
@@ -49,7 +62,9 @@ def load_config(path: str | Path | None) -> LMOConfig:
         policies["default"] = Policy()
     return LMOConfig(
         state_path=_expand_path(data.get("state_path"), "~/.local-model-orchestrator/state.sqlite"),
+        receipt_dir=_expand_path(data.get("receipt_dir"), "~/.local-model-orchestrator/receipts"),
         endpoints=endpoints,
         policies=policies,
         ram_gate=data.get("ram_gate", {"min_free_gb": 5.0, "warn_free_gb": 12.0}),
+        openclaw_config_path=_optional_path(data.get("openclaw_config_path")),
     )
