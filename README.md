@@ -1,6 +1,6 @@
 # Enterprise Local Model Orchestrator
 
-A local model control plane for Enterprise: catalog discovery, OpenAI-compatible routing, one-model cold-load/warm residency, benchmark leases, and safe OpenClaw sync dry-runs with receipts.
+A local model control plane for Enterprise: catalog discovery, OpenAI-compatible routing, one-model cold-load/warm residency, benchmark leases, safe OpenClaw sync dry-runs/apply gates with receipts, and launchd daemon packaging.
 
 Status: MVP vertical slice built from the SuperSpec.
 
@@ -47,19 +47,20 @@ Installed macOS service:
 
 Caddy route:
 
-- Caddy LaunchAgent: `~/Library/LaunchAgents/homebrew.mxcl.caddy.plist`
-- Caddyfile: `/opt/homebrew/etc/Caddyfile`
-- Local model route: `http://localmodels.e:8080` -> `127.0.0.1:18100`
-- Local fallback: `http://localhost:18180` -> `127.0.0.1:18100`
-- Portless `http://localmodels.e` requires root-managed Caddy on port 80 plus DNS/hosts for `localmodels.e`.
+- Gateway Caddy host: `ada-gateway` / `100.106.69.9`
+- Gateway service: systemd `caddy` on Ada gateway
+- Gateway Caddyfile: `/etc/caddy/Caddyfile`
+- Local model route: `http://localmodels.e` -> `http://100.104.229.62:18100`
+- Client machines need hosts/DNS entry: `localmodels.e -> 100.106.69.9`.
+- Local upstream service listens on Enterprise Tailscale IP `100.104.229.62:18100`, not only `127.0.0.1`, so Ada Caddy can reach it.
 
 Verify startup/services:
 
 ```bash
-launchctl print gui/$(id -u)/homebrew.mxcl.caddy
+ssh henrymascot@100.106.69.9 'systemctl is-active caddy && grep -n -A3 localmodels.e /etc/caddy/Caddyfile'
 launchctl print gui/$(id -u)/ai.enterprise.local-model-orchestrator
-lsof -nP -iTCP:8080 -iTCP:18100 -sTCP:LISTEN
-curl --resolve localmodels.e:8080:127.0.0.1 http://localmodels.e:8080/admin/status
+lsof -nP -iTCP:18100 -sTCP:LISTEN
+curl --resolve localmodels.e:80:100.106.69.9 http://localmodels.e/admin/status
 ```
 
 ## Smoke
@@ -80,8 +81,9 @@ python3 -m unittest discover -s tests -v
 ## Safety defaults
 
 - Admin and proxy bind to `127.0.0.1` unless explicitly overridden.
-- No launchd/service mutation in this MVP without an explicit per-model command.
-- Default OpenClaw sync is dry-run only. Non-dry-run exits blocked until live schema/backup/restart gates are approved.
+- Launchd packaging is included under `packaging/launchd/`; this build does not load/unload launchd automatically.
+- Default OpenClaw sync is dry-run only. Apply requires `--no-dry-run`, an existing config path, non-empty exposed catalog, backup creation, SHA256 receipt fields, and passing gateway smoke before/after mutation.
+- Real load/unload commands are blocked for `rapid-mlx/qwen35-2b-mlx4` until the exact service commands are safely known; see `docs/command-policy.md`.
 - BenchBoard local runs are lease-gated to one active lease by default.
 - Catalog presence, route health, loaded state, and registry exposure are distinct fields.
 - No default command targets OrbStack.
