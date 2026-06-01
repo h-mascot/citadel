@@ -1,0 +1,8 @@
+[project]
+name = "enterprise-local-model-orchestrator"
+version = "0.1.0"
+description = "Local model orchestration control plane for Enterprise."
+requires-python = ">=3.11"
+
+[project.scripts]
+lmo = "lmo.cli:main"

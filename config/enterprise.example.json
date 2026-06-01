@@ -1,0 +1,13 @@
+{
+  "state_path": "/Users/enterprise/.local-model-orchestrator/state.sqlite",
+  "ram_gate": {"min_free_gb": 5, "warn_free_gb": 12},
+  "endpoints": [
+    {"name": "omlx", "base_url": "http://127.0.0.1:18000/v1", "kind": "openai", "enabled": true},
+    {"name": "vmlx", "base_url": "http://127.0.0.1:18080/v1", "kind": "openai", "enabled": true},
+    {"name": "rapid-mlx", "base_url": "http://127.0.0.1:18083/v1", "kind": "openai", "enabled": true},
+    {"name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "kind": "openai", "enabled": true}
+  ],
+  "policies": {
+    "default": {"idle_ttl_seconds": 1200, "max_concurrent_requests": 1, "benchmark_eligible": false, "expose_to_openclaw": false}
+  }
+}
