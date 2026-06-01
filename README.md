@@ -22,6 +22,11 @@ Status: MVP vertical slice.
   - `lmo serve`
   - `lmo lease acquire|release`
   - `lmo sync-openclaw --dry-run`
+- Residency admin actions:
+  - `POST /admin/models/<model-id>/warm`
+  - `POST /admin/models/<model-id>/load`
+  - `POST /admin/models/<model-id>/unload`
+  - load/unload execute only explicit command arrays from policy; no command means no-op refusal.
 
 ## Run
 

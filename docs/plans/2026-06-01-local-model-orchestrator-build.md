@@ -14,7 +14,7 @@ Build from the SuperSpec in thin, testable slices.
 - [x] Slice 3: Admin API + `/v1/models` proxy surface.
 - [x] Slice 4: `/v1/chat/completions` pass-through route.
 - [x] Slice 5: CLI commands and dry-run OpenClaw sync report.
-- [ ] Slice 6: real residency load/warm/unload policy for one small model.
+- [x] Slice 6: residency admin actions for warm/load/unload. Warm verified on `ollama/llama3.2:3b`; load/unload require explicit per-model command policy.
 - [ ] Slice 7: backup+hash+gateway-smoke OpenClaw sync apply mode.
 
 ## Resume notes
