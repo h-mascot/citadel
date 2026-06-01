@@ -71,6 +71,7 @@ curl --resolve localmodels.e:80:100.106.69.9 http://localmodels.e/admin/status
 # Installed Enterprise LaunchAgent:
 python3 -m lmo smoke --base-url http://100.104.229.62:18100
 python3 -m lmo sync-openclaw --config config/enterprise.example.json --dry-run \
+  --proxy-base-url http://100.104.229.62:18100/v1 \
   --gateway-smoke-url http://100.104.229.62:18100/admin/status \
   --receipt-out /Users/enterprise/output/mc-778/openclaw-sync-dry-run.json
 ```
