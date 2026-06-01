@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from .catalog import discover_catalog
 from .config import LMOConfig
+from .residency import load_model, unload_model, warm_model
 from .state import StateStore
 
 
@@ -67,10 +68,37 @@ class LMOHandler(BaseHTTPRequestHandler):
             result = self.server.store.release_lease(str(body.get("lease_id", "")))
             _json_response(self, 200 if result.get("ok") else 404, result)
             return
+        if path.startswith("/admin/models/"):
+            self._admin_model_action(path)
+            return
         if path == "/v1/chat/completions":
             self._proxy_chat_completion()
             return
         _json_response(self, 404, {"error": "not_found", "path": path})
+
+    def _admin_model_action(self, path: str) -> None:
+        parts = path.split("/")
+        if len(parts) < 5:
+            _json_response(self, 404, {"error": "not_found", "path": path})
+            return
+        action = parts[-1]
+        model_id = "/".join(parts[3:-1])
+        record = next((r for r in self.server.store.load_catalog() if r.get("id") == model_id or r.get("route_model") == model_id), None)
+        if not record:
+            _json_response(self, 404, {"error": "model_not_found", "model": model_id})
+            return
+        policy = self.server.config.policies.get(record["id"]) or self.server.config.policies.get(record["provider"]) or self.server.config.policies.get("default")
+        if action == "load":
+            result = load_model(policy)
+        elif action == "unload":
+            result = unload_model(policy)
+        elif action == "warm":
+            result = warm_model(record["endpoint"], record["route_model"], policy.warmup_prompt)
+        else:
+            _json_response(self, 404, {"error": "unknown_model_action", "action": action})
+            return
+        self.server.store.record_event(f"model_{action}", {"model_id": record["id"], "result": result})
+        _json_response(self, 200 if result.get("ok") else 409, {"model_id": record["id"], "action": action, "result": result})
 
     def _proxy_chat_completion(self) -> None:
         body = self._read_body()

@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 
 from lmo.catalog import discover_catalog, parse_models_payload
@@ -90,6 +91,26 @@ class ServerCase(unittest.TestCase):
             with urllib.request.urlopen(req) as r:
                 out=json.loads(r.read().decode())
             self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+    def test_admin_model_warm_and_load_guard(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        cfg=load_config(cfg_path)
+        store=StateStore(cfg.state_path)
+        srv=create_server("127.0.0.1", 0, cfg, store)
+        thread=threading.Thread(target=srv.serve_forever, daemon=True); thread.start()
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            warm=urllib.request.Request(root+"/admin/models/fake/tiny-model/warm", data=b"{}", headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(warm) as r:
+                out=json.loads(r.read().decode())
+            self.assertTrue(out["result"]["ok"])
+            load=urllib.request.Request(root+"/admin/models/fake/tiny-model/load", data=b"{}", headers={"Content-Type":"application/json"}, method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(load)
+            self.assertEqual(ctx.exception.code, 409)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
