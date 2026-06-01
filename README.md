@@ -32,9 +32,34 @@ Status: MVP vertical slice built from the SuperSpec.
 
 ## Run
 
+Manual foreground run:
+
 ```bash
 python3 -m lmo --config config/enterprise.example.json catalog --save
 python3 -m lmo --config config/enterprise.example.json serve --host 127.0.0.1 --port 18100
+```
+
+Installed macOS service:
+
+- LaunchAgent: `~/Library/LaunchAgents/ai.enterprise.local-model-orchestrator.plist`
+- Label: `ai.enterprise.local-model-orchestrator`
+- Service port: `127.0.0.1:18100`
+
+Caddy route:
+
+- Caddy LaunchAgent: `~/Library/LaunchAgents/homebrew.mxcl.caddy.plist`
+- Caddyfile: `/opt/homebrew/etc/Caddyfile`
+- Local model route: `http://localmodels.e:8080` -> `127.0.0.1:18100`
+- Local fallback: `http://localhost:18180` -> `127.0.0.1:18100`
+- Portless `http://localmodels.e` requires root-managed Caddy on port 80 plus DNS/hosts for `localmodels.e`.
+
+Verify startup/services:
+
+```bash
+launchctl print gui/$(id -u)/homebrew.mxcl.caddy
+launchctl print gui/$(id -u)/ai.enterprise.local-model-orchestrator
+lsof -nP -iTCP:8080 -iTCP:18100 -sTCP:LISTEN
+curl --resolve localmodels.e:8080:127.0.0.1 http://localmodels.e:8080/admin/status
 ```
 
 ## Smoke
