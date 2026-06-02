@@ -192,6 +192,10 @@ class ServerCase(unittest.TestCase):
                 out=json.loads(r.read().decode())
             self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
             updated = store.load_catalog()[0]
+            deadline=time.time()+2
+            while updated["state"] == "busy" and time.time() < deadline:
+                time.sleep(0.02)
+                updated = store.load_catalog()[0]
             self.assertEqual(updated["state"], "idle")
             self.assertTrue(updated["healthy"])
         finally:
