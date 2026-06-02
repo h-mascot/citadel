@@ -8,24 +8,33 @@ Status: MVP vertical slice built from the SuperSpec.
 
 - Read-only catalog from configured OpenAI-compatible endpoints.
 - Static configured model records for cold-but-routeable models when an endpoint is empty/down.
-- SQLite state store for catalog snapshots, events, benchmark leases, and receipts.
+- SQLite state store for catalog snapshots, events, benchmark leases, request counters, and receipts.
 - Admin API:
   - `GET /admin/status`
   - `GET /admin/catalog`
   - `POST /admin/catalog/refresh`
   - `POST /admin/models/<model-id>/load`
   - `POST /admin/models/<model-id>/warm`
+  - `POST /admin/models/<model-id>/probe`
   - `POST /admin/models/<model-id>/unload`
   - `POST /admin/benchmark/lease`
   - `POST /admin/benchmark/release`
 - OpenAI-compatible proxy surface:
   - `GET /v1/models`
   - `POST /v1/chat/completions`
+  - `POST /v1/completions`
+- Residency:
+  - request active-count and `last_used_at` tracking
+  - per-policy concurrency guard with `429 model_busy`
+  - RAM gate before cold load and benchmark lease
+  - Ollama-native load/warm/unload using `/api/generate` `keep_alive`
+  - Ollama residency verification using `/api/ps`
+  - idle TTL reaper that unloads idle models when policy allows
 - CLI:
   - `lmo catalog`
   - `lmo status`
   - `lmo serve`
-  - `lmo model <model-id> load|warm|unload`
+  - `lmo model <model-id> load|warm|probe|unload`
   - `lmo lease acquire|release`
   - `lmo sync-openclaw --dry-run --receipt-out <path> --gateway-smoke-url <url>`
   - `lmo smoke --base-url <url>`
@@ -87,7 +96,8 @@ python3 -m unittest discover -s tests -v
 - Admin and proxy bind to `127.0.0.1` unless explicitly overridden.
 - Launchd packaging is included under `packaging/launchd/`; this build does not load/unload launchd automatically.
 - Default OpenClaw sync is dry-run only. Apply requires `--no-dry-run`, an existing config path, non-empty exposed catalog, backup creation, SHA256 receipt fields, and passing gateway smoke before/after mutation.
-- Real load/unload commands are blocked for `rapid-mlx/qwen35-2b-mlx4` until the exact service commands are safely known; see `docs/command-policy.md`.
-- BenchBoard local runs are lease-gated to one active lease by default.
-- Catalog presence, route health, loaded state, and registry exposure are distinct fields.
+- Non-Ollama real load/unload commands remain blocked until exact safe commands are configured; see `docs/command-policy.md`.
+- Ollama models are loaded/warmed/unloaded through native Ollama APIs (`/api/generate` with `keep_alive`, verified by `/api/ps`) rather than killing the Ollama service.
+- BenchBoard local runs are lease-gated to one active lease by default and blocked when RAM gates fail.
+- Catalog presence, route health, loaded state, request activity, and registry exposure are distinct fields.
 - No default command targets OrbStack.

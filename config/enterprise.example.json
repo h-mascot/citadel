@@ -12,7 +12,7 @@
       "enabled": true,
       "static_models": ["qwen35-2b-mlx4"]
     },
-    {"name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "kind": "openai", "enabled": true}
+    {"name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "kind": "ollama", "enabled": true}
   ],
   "policies": {
     "default": {"idle_ttl_seconds": 1200, "max_concurrent_requests": 1, "benchmark_eligible": false, "expose_to_openclaw": false},
@@ -21,6 +21,18 @@
       "max_concurrent_requests": 1,
       "max_resident_models": 1,
       "benchmark_eligible": true,
+      "expose_to_openclaw": true,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "load_timeout_seconds": 120,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120,
+      "unload_timeout_seconds": 120
+    },
+    "ollama": {
+      "idle_ttl_seconds": 1200,
+      "ollama_keep_alive": "20m",
+      "max_concurrent_requests": 1,
+      "benchmark_eligible": false,
       "expose_to_openclaw": true,
       "warmup_prompt": "Return exactly WARMUP_OK",
       "load_timeout_seconds": 120,
