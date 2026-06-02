@@ -37,6 +37,24 @@ def _model_metadata(record: dict[str, Any]) -> dict[str, Any]:
         "benchmark_eligible": record.get("benchmark_eligible"),
         "registry_exposed": record.get("expose_to_openclaw"),
         "provider": record.get("provider"),
+        "context_window": record.get("context_window"),
+        "max_output_tokens": record.get("max_output_tokens"),
+        "context_source": record.get("context_source"),
+        "max_output_source": record.get("max_output_source"),
+    }
+
+
+def _model_object(record: dict[str, Any]) -> dict[str, Any]:
+    metadata = _model_metadata(record)
+    return {
+        "id": record["id"],
+        "object": "model",
+        "owned_by": record["provider"],
+        "context_window": record.get("context_window"),
+        "contextWindow": record.get("context_window"),
+        "max_output_tokens": record.get("max_output_tokens"),
+        "maxTokens": record.get("max_output_tokens"),
+        "metadata": metadata,
     }
 
 
@@ -81,7 +99,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             return
         if path == "/v1/models":
             models = [
-                {"id": r["id"], "object": "model", "owned_by": r["provider"], "metadata": _model_metadata(r)}
+                _model_object(r)
                 for r in self.server.store.load_catalog()
                 if r.get("routeable")
             ]
@@ -92,7 +110,7 @@ class LMOHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if path == "/admin/catalog/refresh":
-            records = discover_catalog(self.server.config.endpoints, self.server.config.policies)
+            records = discover_catalog(self.server.config.endpoints, self.server.config.policies, self.server.config.model_roots)
             self.server.store.save_catalog(records)
             _json_response(self, 200, {"ok": True, "count": len(records), "data": [r.to_dict() for r in records]})
             return
@@ -259,6 +277,6 @@ class LMOHTTPServer(ThreadingHTTPServer):
 
 
 def create_server(host: str, port: int, config: LMOConfig, store: StateStore, *, verbose: bool = False) -> LMOHTTPServer:
-    records = discover_catalog(config.endpoints, config.policies)
+    records = discover_catalog(config.endpoints, config.policies, config.model_roots)
     store.save_catalog(records)
     return LMOHTTPServer((host, port), config, store, verbose=verbose)

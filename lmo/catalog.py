@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 import json
+from pathlib import Path
 import time
 import urllib.error
 import urllib.request
 from typing import Any
 
 from .config import EndpointConfig, Policy
+from .model_metadata import finalise_metadata, metadata_from_model_roots, parse_models_metadata
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,10 @@ class ModelRecord:
     benchmark_eligible: bool
     expose_to_openclaw: bool
     error: str | None = None
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    context_source: str | None = None
+    max_output_source: str | None = None
     checked_at: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
@@ -76,7 +82,32 @@ def parse_ollama_ps(payload: dict[str, Any]) -> list[str]:
     return sorted(dict.fromkeys(ids))
 
 
-def _record(endpoint: EndpointConfig, model_id: str, policy: Policy, *, healthy: bool, loaded: bool, state: str, error: str | None, now: float) -> ModelRecord:
+def _record(
+    endpoint: EndpointConfig,
+    model_id: str,
+    policy: Policy,
+    *,
+    healthy: bool,
+    loaded: bool,
+    state: str,
+    error: str | None,
+    now: float,
+    endpoint_metadata: dict[str, Any] | None = None,
+    model_roots: list[Path] | None = None,
+) -> ModelRecord:
+    metadata: dict[str, Any] = {}
+    if endpoint_metadata:
+        metadata.update(endpoint_metadata)
+    if model_roots:
+        for key, value in metadata_from_model_roots(model_id, model_roots).items():
+            metadata.setdefault(key, value)
+    if policy.context_window is not None:
+        metadata["context_window"] = policy.context_window
+        metadata["context_source"] = "policy"
+    if policy.max_output_tokens is not None:
+        metadata["max_output_tokens"] = policy.max_output_tokens
+        metadata["max_output_source"] = "policy"
+    metadata = finalise_metadata(metadata)
     return ModelRecord(
         id=f"{endpoint.name}/{model_id}",
         provider=endpoint.name,
@@ -90,16 +121,21 @@ def _record(endpoint: EndpointConfig, model_id: str, policy: Policy, *, healthy:
         benchmark_eligible=policy.benchmark_eligible,
         expose_to_openclaw=policy.expose_to_openclaw,
         error=error,
+        context_window=metadata.get("context_window"),
+        max_output_tokens=metadata.get("max_output_tokens"),
+        context_source=metadata.get("context_source"),
+        max_output_source=metadata.get("max_output_source"),
         checked_at=now,
     )
 
 
-def _discover_ollama_endpoint(endpoint: EndpointConfig, policy: Policy) -> list[ModelRecord]:
+def _discover_ollama_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: list[Path] | None = None) -> list[ModelRecord]:
     now = time.time()
     models_payload, models_error = _read_json(endpoint.base_url.rstrip("/") + "/models")
+    endpoint_metadata = parse_models_metadata(models_payload or {})
     if models_error or models_payload is None:
         if endpoint.static_models:
-            return [_record(endpoint, model_id, policy, healthy=False, loaded=False, state="cold", error=models_error, now=now) for model_id in endpoint.static_models]
+            return [_record(endpoint, model_id, policy, healthy=False, loaded=False, state="cold", error=models_error, now=now, model_roots=model_roots) for model_id in endpoint.static_models]
         return [ModelRecord(
             id=f"{endpoint.name}:unreachable",
             provider=endpoint.name,
@@ -132,6 +168,8 @@ def _discover_ollama_endpoint(endpoint: EndpointConfig, policy: Policy) -> list[
             state="ready" if resident else "cold",
             error=None if resident or not ps_error else f"not_resident; ps_error={ps_error}",
             now=now,
+            endpoint_metadata=endpoint_metadata.get(model_id),
+            model_roots=model_roots,
         ))
     if not records:
         records.append(ModelRecord(
@@ -151,17 +189,18 @@ def _discover_ollama_endpoint(endpoint: EndpointConfig, policy: Policy) -> list[
     return records
 
 
-def discover_endpoint(endpoint: EndpointConfig, policy: Policy) -> list[ModelRecord]:
+def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: list[Path] | None = None) -> list[ModelRecord]:
     if endpoint.kind == "ollama" or endpoint.name == "ollama":
-        return _discover_ollama_endpoint(endpoint, policy)
+        return _discover_ollama_endpoint(endpoint, policy, model_roots)
 
     now = time.time()
     url = endpoint.base_url.rstrip("/") + "/models"
     payload, error = _read_json(url)
+    endpoint_metadata = parse_models_metadata(payload or {})
     if error or payload is None:
         if endpoint.static_models:
             return [
-                _record(endpoint, model_id, policy, healthy=False, loaded=False, state="cold", error=error, now=now)
+                _record(endpoint, model_id, policy, healthy=False, loaded=False, state="cold", error=error, now=now, model_roots=model_roots)
                 for model_id in endpoint.static_models
             ]
         return [ModelRecord(
@@ -181,12 +220,12 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy) -> list[ModelRec
         )]
     discovered_ids = set(parse_models_payload(payload))
     records: list[ModelRecord] = [
-        _record(endpoint, model_id, policy, healthy=True, loaded=True, state="ready", error=None, now=now)
+        _record(endpoint, model_id, policy, healthy=True, loaded=True, state="ready", error=None, now=now, endpoint_metadata=endpoint_metadata.get(model_id), model_roots=model_roots)
         for model_id in sorted(discovered_ids)
     ]
     for model_id in endpoint.static_models:
         if model_id not in discovered_ids:
-            records.append(_record(endpoint, model_id, policy, healthy=False, loaded=False, state="cold", error="not_reported_by_endpoint", now=now))
+            records.append(_record(endpoint, model_id, policy, healthy=False, loaded=False, state="cold", error="not_reported_by_endpoint", now=now, model_roots=model_roots))
     if not records:
         records.append(ModelRecord(
             id=f"{endpoint.name}:empty",
@@ -205,10 +244,10 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy) -> list[ModelRec
     return records
 
 
-def discover_catalog(endpoints: list[EndpointConfig], policies: dict[str, Policy]) -> list[ModelRecord]:
+def discover_catalog(endpoints: list[EndpointConfig], policies: dict[str, Policy], model_roots: list[Path] | None = None) -> list[ModelRecord]:
     records: list[ModelRecord] = []
     default = policies.get("default", Policy())
     for endpoint in endpoints:
         policy = policies.get(endpoint.name, default)
-        records.extend(discover_endpoint(endpoint, policy))
+        records.extend(discover_endpoint(endpoint, policy, model_roots))
     return records

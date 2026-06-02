@@ -34,6 +34,8 @@ class Policy:
     min_free_ram_gb: float = 0.0
     max_swap_used_gb: float = 0.0
     max_compressor_gb: float = 0.0
+    context_window: int | None = None
+    max_output_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class LMOConfig:
     endpoints: list[EndpointConfig]
     policies: dict[str, Policy]
     ram_gate: dict[str, float]
+    model_roots: list[Path]
     idle_reaper_interval_seconds: float = 30.0
     openclaw_config_path: Path | None = None
 
@@ -71,6 +74,7 @@ def load_config(path: str | Path | None) -> LMOConfig:
         endpoints=endpoints,
         policies=policies,
         ram_gate=data.get("ram_gate", {"min_free_gb": 5.0, "warn_free_gb": 12.0}),
+        model_roots=[Path(p).expanduser() for p in data.get("model_roots", [])],
         idle_reaper_interval_seconds=float(data.get("idle_reaper_interval_seconds", 30.0)),
         openclaw_config_path=_optional_path(data.get("openclaw_config_path")),
     )

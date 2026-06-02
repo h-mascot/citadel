@@ -2,6 +2,7 @@
   "state_path": "/Users/enterprise/.citadel/state.sqlite",
   "receipt_dir": "/Users/enterprise/.citadel/receipts",
   "ram_gate": {"min_free_gb": 5, "warn_free_gb": 12},
+  "model_roots": ["/Users/enterprise/models", "/Users/enterprise/omlx-models"],
   "endpoints": [
     {"name": "omlx", "base_url": "http://127.0.0.1:18000/v1", "kind": "openai", "enabled": true},
     {"name": "vmlx", "base_url": "http://127.0.0.1:18080/v1", "kind": "openai", "enabled": true},
@@ -16,6 +17,20 @@
   ],
   "policies": {
     "default": {"idle_ttl_seconds": 1200, "max_concurrent_requests": 1, "benchmark_eligible": false, "expose_to_openclaw": false},
+    "omlx": {
+      "idle_ttl_seconds": 1200,
+      "max_concurrent_requests": 1,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "max_output_tokens": 32768
+    },
+    "vmlx": {
+      "idle_ttl_seconds": 1200,
+      "max_concurrent_requests": 1,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "max_output_tokens": 4096
+    },
     "rapid-mlx": {
       "idle_ttl_seconds": 600,
       "max_concurrent_requests": 1,
@@ -23,6 +38,7 @@
       "benchmark_eligible": true,
       "expose_to_openclaw": true,
       "warmup_prompt": "Return exactly WARMUP_OK",
+      "max_output_tokens": 1024,
       "load_timeout_seconds": 120,
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120,
@@ -35,6 +51,7 @@
       "benchmark_eligible": false,
       "expose_to_openclaw": true,
       "warmup_prompt": "Return exactly WARMUP_OK",
+      "max_output_tokens": 8192,
       "load_timeout_seconds": 120,
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120,

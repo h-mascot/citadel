@@ -31,7 +31,7 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/v1/models":
-            models = [{"id":"tiny-model"},{"id":"medium-model"}] if self.enabled() else []
+            models = [{"id":"tiny-model", "contextWindow": 65536, "maxTokens": 4096},{"id":"medium-model"}] if self.enabled() else []
             self._send({"object":"list","data":models})
         else:
             self.send_response(404); self.end_headers()
@@ -156,6 +156,9 @@ class ServerCase(unittest.TestCase):
                 models=json.loads(r.read().decode())
             self.assertEqual({m["id"] for m in models["data"]}, {"fake/tiny-model", "fake/medium-model"})
             self.assertIn("metadata", models["data"][0])
+            tiny = next(m for m in models["data"] if m["id"] == "fake/tiny-model")
+            self.assertEqual(tiny["metadata"]["context_window"], 65536)
+            self.assertEqual(tiny["metadata"]["max_output_tokens"], 4096)
             req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
             with urllib.request.urlopen(req) as r:
                 out=json.loads(r.read().decode())
@@ -334,7 +337,10 @@ class ServerCase(unittest.TestCase):
             self.assertIn("existing", updated["providers"])
             provider=updated["providers"]["citadel"]
             self.assertEqual(provider["baseUrl"], "http://127.0.0.1:18100/v1")
-            self.assertEqual(set(provider["models"]), {"fake/tiny-model", "fake/medium-model"})
+            self.assertEqual({m["id"] for m in provider["models"]}, {"fake/tiny-model", "fake/medium-model"})
+            tiny = next(m for m in provider["models"] if m["id"] == "fake/tiny-model")
+            self.assertEqual(tiny["contextWindow"], 65536)
+            self.assertEqual(tiny["maxTokens"], 4096)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 

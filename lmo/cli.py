@@ -87,9 +87,30 @@ def _backup_path(config_path: Path, backup_dir: Path | None) -> Path:
     return target_dir / f"{config_path.name}.{ts}.{os.getpid()}.bak"
 
 
+def _openclaw_model_block(record: dict) -> dict:
+    context_window = int(record.get("context_window") or 32768)
+    max_tokens = int(record.get("max_output_tokens") or min(context_window, 32768))
+    return {
+        "id": record["id"],
+        "name": record["id"],
+        "api": "openai-completions",
+        "reasoning": False,
+        "input": ["text"],
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        "contextWindow": context_window,
+        "maxTokens": min(max_tokens, context_window),
+        "metadata": {
+            "provider": record.get("provider"),
+            "routeModel": record.get("route_model"),
+            "contextSource": record.get("context_source"),
+            "maxOutputSource": record.get("max_output_source"),
+        },
+    }
+
+
 def cmd_catalog(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    records = discover_catalog(cfg.endpoints, cfg.policies)
+    records = discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots)
     if args.save:
         store = StateStore(cfg.state_path)
         store.save_catalog(records)
@@ -145,7 +166,7 @@ def cmd_lease(args: argparse.Namespace) -> int:
 def cmd_model(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     store = StateStore(cfg.state_path)
-    records = discover_catalog(cfg.endpoints, cfg.policies)
+    records = discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots)
     store.save_catalog(records)
     record = next((r.to_dict() for r in records if r.id == args.model_id or r.route_model == args.model_id), None)
     if not record:
@@ -174,7 +195,7 @@ def cmd_model(args: argparse.Namespace) -> int:
 
 def cmd_sync_openclaw(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    records = discover_catalog(cfg.endpoints, cfg.policies)
+    records = discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots)
     exposed = [r.to_dict() for r in records if r.expose_to_openclaw and r.routeable]
     config_path = Path(args.openclaw_config or cfg.openclaw_config_path or "").expanduser() if (args.openclaw_config or cfg.openclaw_config_path) else None
     provider_block = {
@@ -183,7 +204,7 @@ def cmd_sync_openclaw(args: argparse.Namespace) -> int:
         "baseUrl": args.proxy_base_url,
         "apiKey": "***",
         "allowPrivateNetwork": True,
-        "models": [r["id"] for r in exposed],
+        "models": [_openclaw_model_block(r) for r in exposed],
     }
     provider_block_bytes = json.dumps(provider_block, indent=2, sort_keys=True).encode() + b"\n"
     receipt = {
