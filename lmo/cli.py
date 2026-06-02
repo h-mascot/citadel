@@ -13,7 +13,8 @@ import urllib.request
 
 from .catalog import discover_catalog
 from .config import load_config
-from .residency import ensure_ready, unload_model, warm_model
+from .ram import evaluate_ram_gate, macos_memory_status
+from .residency import ensure_ready, health_check, unload_record, warm_model
 from .server import create_server
 from .state import StateStore
 
@@ -100,7 +101,16 @@ def cmd_catalog(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     store = StateStore(cfg.state_path)
-    payload = {"ok": True, "state_path": str(cfg.state_path), "catalog": store.load_catalog(), "active_lease": store.active_lease()}
+    memory = macos_memory_status()
+    payload = {
+        "ok": True,
+        "state_path": str(cfg.state_path),
+        "catalog": store.load_catalog(),
+        "active_lease": store.active_lease(),
+        "memory": memory,
+        "ram_gate": evaluate_ram_gate(memory, cfg.ram_gate),
+        "recent_events": store.recent_events(20),
+    }
     print(json.dumps(payload, indent=2, sort_keys=True))
     store.close()
     return 0
@@ -146,13 +156,16 @@ def cmd_model(args: argparse.Namespace) -> int:
     if args.model_cmd == "load":
         result = ensure_ready(record, policy)
         if result.get("ok"):
-            store.update_model_payload(record["id"], healthy=True, loaded=True, state="ready", error=None)
+            store.update_model_payload(record["id"], healthy=True, loaded=True, state="ready", error=None, last_load_result=result)
     elif args.model_cmd == "unload":
-        result = unload_model(policy)
+        result = unload_record(record, policy, reason="manual")
         if result.get("ok"):
-            store.update_model_payload(record["id"], healthy=False, loaded=False, state="cold", error=None)
+            store.update_model_payload(record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="manual", last_unload_result=result)
+    elif args.model_cmd == "probe":
+        result = health_check(record["endpoint"], record["route_model"], provider=record.get("provider"), timeout=policy.health_timeout_seconds)
+        store.update_model_payload(record["id"], healthy=bool(result.get("ok")), loaded=bool(result.get("ok")), state="ready" if result.get("ok") else "cold", last_probe=result)
     else:
-        result = warm_model(record["endpoint"], record["route_model"], policy.warmup_prompt, timeout=policy.warmup_timeout_seconds)
+        result = warm_model(record["endpoint"], record["route_model"], policy.warmup_prompt, timeout=policy.warmup_timeout_seconds, provider=record.get("provider"), keep_alive=policy.ollama_keep_alive)
     store.record_event(f"cli_model_{args.model_cmd}", {"model_id": record["id"], "result": result})
     print(json.dumps({"ok": bool(result.get("ok")), "model_id": record["id"], "result": result}, indent=2, sort_keys=True))
     store.close()
@@ -282,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
     m = sub.add_parser("model")
     m.add_argument("model_id")
     msub = m.add_subparsers(dest="model_cmd", required=True)
-    for name in ("load", "unload", "warm"):
+    for name in ("load", "unload", "warm", "probe"):
         mm = msub.add_parser(name)
         mm.set_defaults(func=cmd_model)
     l = sub.add_parser("lease")

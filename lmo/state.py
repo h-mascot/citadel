@@ -40,6 +40,18 @@ create table if not exists receipts (
 );
 """
 
+RUNTIME_FIELDS = {
+    "active_requests",
+    "request_count",
+    "last_used_at",
+    "last_request_started_at",
+    "last_unload_reason",
+    "last_load_result",
+    "last_unload_result",
+    "last_probe",
+    "last_error_at",
+}
+
 
 class StateStore:
     def __init__(self, path: str | Path):
@@ -60,6 +72,10 @@ class StateStore:
         )
         self.conn.commit()
 
+    def recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.conn.execute("select id, ts, kind, payload from events order by id desc limit ?", (limit,)).fetchall()
+        return [{"id": r["id"], "ts": r["ts"], "kind": r["kind"], "payload": json.loads(r["payload"])} for r in rows]
+
     def save_receipt(self, kind: str, payload: dict[str, Any]) -> str:
         receipt_id = payload.get("receipt_id") or str(uuid.uuid4())
         payload = {**payload, "receipt_id": receipt_id}
@@ -71,15 +87,33 @@ class StateStore:
         self.record_event("receipt_saved", {"kind": kind, "receipt_id": receipt_id})
         return receipt_id
 
+    def _existing_payload(self, model_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute("select payload from model_snapshots where model_id=?", (model_id,)).fetchone()
+        return json.loads(row["payload"]) if row else None
+
     def save_catalog(self, records: list[ModelRecord]) -> None:
+        now = time.time()
         with self.conn:
             for r in records:
+                payload = r.to_dict()
+                existing = self._existing_payload(r.id)
+                if existing:
+                    for key in RUNTIME_FIELDS:
+                        if key in existing and key not in payload:
+                            payload[key] = existing[key]
+                    payload["active_requests"] = int(existing.get("active_requests", 0) or 0)
+                    payload["request_count"] = int(existing.get("request_count", 0) or 0)
+                    payload["last_used_at"] = existing.get("last_used_at") or (now if payload.get("loaded") else None)
+                else:
+                    payload["active_requests"] = 0
+                    payload["request_count"] = 0
+                    payload["last_used_at"] = now if payload.get("loaded") else None
                 self.conn.execute(
                     """insert into model_snapshots (model_id, provider, endpoint, route_model, payload, checked_at)
                     values (?, ?, ?, ?, ?, ?)
                     on conflict(model_id) do update set provider=excluded.provider, endpoint=excluded.endpoint,
                     route_model=excluded.route_model, payload=excluded.payload, checked_at=excluded.checked_at""",
-                    (r.id, r.provider, r.endpoint, r.route_model, json.dumps(r.to_dict(), sort_keys=True), r.checked_at),
+                    (r.id, r.provider, r.endpoint, r.route_model, json.dumps(payload, sort_keys=True), r.checked_at),
                 )
         self.record_event("catalog_saved", {"count": len(records)})
 
@@ -87,11 +121,13 @@ class StateStore:
         rows = self.conn.execute("select payload from model_snapshots order by model_id").fetchall()
         return [json.loads(row["payload"]) for row in rows]
 
+    def get_model(self, model_id: str) -> dict[str, Any] | None:
+        return self._existing_payload(model_id)
+
     def update_model_payload(self, model_id: str, **fields: Any) -> dict[str, Any] | None:
-        row = self.conn.execute("select payload from model_snapshots where model_id=?", (model_id,)).fetchone()
-        if not row:
+        payload = self._existing_payload(model_id)
+        if not payload:
             return None
-        payload = json.loads(row["payload"])
         payload.update(fields)
         payload["checked_at"] = time.time()
         self.conn.execute(
@@ -101,6 +137,58 @@ class StateStore:
         self.conn.commit()
         self.record_event("model_state_updated", {"model_id": model_id, "fields": sorted(fields)})
         return payload
+
+    def begin_request(self, model_id: str) -> dict[str, Any] | None:
+        payload = self._existing_payload(model_id)
+        if not payload:
+            return None
+        now = time.time()
+        active = int(payload.get("active_requests", 0) or 0) + 1
+        count = int(payload.get("request_count", 0) or 0) + 1
+        payload.update({"active_requests": active, "request_count": count, "last_request_started_at": now, "state": "busy"})
+        self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
+        self.conn.commit()
+        self.record_event("request_started", {"model_id": model_id, "active_requests": active})
+        return payload
+
+    def end_request(self, model_id: str, *, ok: bool, error: str | None = None) -> dict[str, Any] | None:
+        payload = self._existing_payload(model_id)
+        if not payload:
+            return None
+        now = time.time()
+        active = max(0, int(payload.get("active_requests", 0) or 0) - 1)
+        fields: dict[str, Any] = {"active_requests": active, "last_used_at": now}
+        if ok:
+            fields.update({"state": "idle" if active == 0 else "busy", "healthy": True, "loaded": True, "error": None})
+        else:
+            fields.update({"last_error_at": now, "error": error})
+        payload.update(fields)
+        self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
+        self.conn.commit()
+        self.record_event("request_finished", {"model_id": model_id, "active_requests": active, "ok": ok, "error": error})
+        return payload
+
+    def idle_unload_candidates(self, policies: dict[str, Any], now: float | None = None) -> list[tuple[dict[str, Any], Any, float]]:
+        now = now or time.time()
+        candidates: list[tuple[dict[str, Any], Any, float]] = []
+        for record in self.load_catalog():
+            policy = policies.get(record.get("id")) or policies.get(record.get("provider")) or policies.get("default")
+            if not policy or getattr(policy, "keep_resident", False):
+                continue
+            if not record.get("loaded") or record.get("active_requests", 0):
+                continue
+            if record.get("provider") != "ollama" and not getattr(policy, "unload_command", []):
+                continue
+            ttl = int(getattr(policy, "idle_ttl_seconds", 0) or 0)
+            if ttl < 0:
+                continue
+            last_used = record.get("last_used_at") or record.get("checked_at")
+            if last_used is None:
+                continue
+            idle_for = now - float(last_used)
+            if idle_for >= ttl:
+                candidates.append((record, policy, idle_for))
+        return candidates
 
     def active_lease(self, now: float | None = None) -> dict[str, Any] | None:
         now = now or time.time()

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -40,8 +41,50 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
         body=json.loads(self.rfile.read(n).decode()) if n else {}
         if self.path == "/v1/chat/completions" and self.enabled():
             self._send({"id":"fake","choices":[{"message":{"role":"assistant","content":"ok:"+body.get("model","")}}]})
+        elif self.path == "/v1/completions" and self.enabled():
+            self._send({"id":"fake-completion","choices":[{"text":"ok-completion:"+body.get("model","")}]} )
         else:
             self.send_response(503); self.end_headers()
+
+    def _send(self, obj):
+        data=json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers(); self.wfile.write(data)
+
+
+class FakeOllamaHandler(BaseHTTPRequestHandler):
+    available_models = ["tiny-ollama"]
+    resident_models: set[str] = set()
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self._send({"object":"list","data":[{"id":m} for m in self.available_models]})
+        elif self.path == "/api/ps":
+            self._send({"models":[{"name":m} for m in sorted(self.resident_models)]})
+        else:
+            self.send_response(404); self.end_headers()
+
+    def do_POST(self):
+        n=int(self.headers.get("Content-Length", "0") or "0")
+        body=json.loads(self.rfile.read(n).decode()) if n else {}
+        if self.path == "/api/generate":
+            model=str(body.get("model") or "")
+            if body.get("keep_alive") == 0:
+                self.resident_models.discard(model)
+            elif model:
+                self.resident_models.add(model)
+            self._send({"response":"ollama-ok","done":True})
+        elif self.path == "/v1/chat/completions":
+            model=str(body.get("model") or "")
+            self.resident_models.add(model)
+            self._send({"id":"ollama-chat","choices":[{"message":{"role":"assistant","content":"ollama:"+model}}]})
+        else:
+            self.send_response(404); self.end_headers()
 
     def _send(self, obj):
         data=json.dumps(obj).encode()
@@ -105,7 +148,7 @@ class ServerCase(unittest.TestCase):
     def test_admin_api_and_chat_proxy(self):
         cfg_path=Path(self.tmp.name)/"config.json"
         state_path=Path(self.tmp.name)/"state.sqlite"
-        cfg_path.write_text(json.dumps({"state_path": str(state_path), "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":0}, "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
         srv, store = self._server_from_config(cfg_path)
         try:
             root=f"http://127.0.0.1:{srv.server_port}"
@@ -117,6 +160,13 @@ class ServerCase(unittest.TestCase):
             with urllib.request.urlopen(req) as r:
                 out=json.loads(r.read().decode())
             self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+            req=urllib.request.Request(root+"/v1/completions", data=json.dumps({"model":"fake/tiny-model","prompt":"hi"}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["text"], "ok-completion:tiny-model")
+            updated = store.get_model("fake/tiny-model")
+            self.assertEqual(updated["active_requests"], 0)
+            self.assertGreaterEqual(updated["request_count"], 2)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
@@ -127,6 +177,7 @@ class ServerCase(unittest.TestCase):
         state_path=Path(self.tmp.name)/"state.sqlite"
         cfg_path.write_text(json.dumps({
             "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
             "endpoints":[{"name":"fake","base_url":self.base,"enabled":True,"static_models":["tiny-model"]}],
             "policies":{"default":{"expose_to_openclaw":True,"load_command":[sys.executable,"-c",f"from pathlib import Path; Path({str(gate)!r}).write_text('ready')"],"health_timeout_seconds":5}}
         }))
@@ -141,7 +192,7 @@ class ServerCase(unittest.TestCase):
                 out=json.loads(r.read().decode())
             self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
             updated = store.load_catalog()[0]
-            self.assertEqual(updated["state"], "ready")
+            self.assertEqual(updated["state"], "idle")
             self.assertTrue(updated["healthy"])
         finally:
             srv.shutdown(); srv.server_close(); store.close()
@@ -149,7 +200,7 @@ class ServerCase(unittest.TestCase):
     def test_admin_model_warm_and_load_guard(self):
         cfg_path=Path(self.tmp.name)/"config.json"
         state_path=Path(self.tmp.name)/"state.sqlite"
-        cfg_path.write_text(json.dumps({"state_path": str(state_path), "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":0}, "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
         srv, store = self._server_from_config(cfg_path)
         try:
             root=f"http://127.0.0.1:{srv.server_port}"
@@ -165,13 +216,63 @@ class ServerCase(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
+    def test_ollama_idle_reaper_unloads_after_ttl(self):
+        FakeOllamaHandler.resident_models = set()
+        ollama = ThreadingHTTPServer(("127.0.0.1", 0), FakeOllamaHandler)
+        thread = threading.Thread(target=ollama.serve_forever, daemon=True); thread.start()
+        cfg_path=Path(self.tmp.name)/"ollama-config.json"
+        state_path=Path(self.tmp.name)/"ollama-state.sqlite"
+        base=f"http://127.0.0.1:{ollama.server_port}/v1"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "idle_reaper_interval_seconds": 0.05,
+            "endpoints":[{"name":"ollama","kind":"ollama","base_url":base,"enabled":True}],
+            "policies":{"ollama":{"idle_ttl_seconds":0,"ollama_keep_alive":"1m","expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            with urllib.request.urlopen(root+"/v1/models") as r:
+                models=json.loads(r.read().decode())
+            self.assertEqual(models["data"][0]["metadata"]["runtime_state"], "cold")
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"ollama/tiny-ollama","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ollama:tiny-ollama")
+            deadline=time.time()+2
+            while time.time() < deadline and "tiny-ollama" in FakeOllamaHandler.resident_models:
+                time.sleep(0.05)
+            self.assertNotIn("tiny-ollama", FakeOllamaHandler.resident_models)
+            updated = store.get_model("ollama/tiny-ollama")
+            self.assertEqual(updated["state"], "cold")
+            self.assertEqual(updated["last_unload_reason"], "idle_ttl_expired")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close(); ollama.shutdown(); ollama.server_close()
+
+    def test_ram_gate_blocks_benchmark_lease_when_threshold_violated(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":999999}, "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            req=urllib.request.Request(root+"/admin/benchmark/lease", data=json.dumps({"holder":"bench","model":"fake/tiny-model"}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 503)
+            out=json.loads(ctx.exception.read().decode())
+            self.assertEqual(out["reason"], "ram_gate_blocked")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
     def test_sync_openclaw_dry_run_writes_receipt_and_smokes_gateway(self):
         cfg_path=Path(self.tmp.name)/"config.json"
         state_path=Path(self.tmp.name)/"state.sqlite"
         receipt_path=Path(self.tmp.name)/"sync-receipt.json"
         openclaw_path=Path(self.tmp.name)/"openclaw.json"
         openclaw_path.write_text(json.dumps({"providers": {}}))
-        cfg_path.write_text(json.dumps({"state_path": str(state_path), "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":0}, "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
         srv, store = self._server_from_config(cfg_path)
         try:
             root=f"http://127.0.0.1:{srv.server_port}"
@@ -200,7 +301,7 @@ class ServerCase(unittest.TestCase):
         original={"providers": {"existing": {"id": "existing", "name": "Keep Me"}}, "other": 1}
         openclaw_path.write_text(json.dumps(original, indent=2, sort_keys=True)+"\n")
         before_hash=hashlib.sha256(openclaw_path.read_bytes()).hexdigest()
-        cfg_path.write_text(json.dumps({"state_path": str(state_path), "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":0}, "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
         srv, store = self._server_from_config(cfg_path)
         try:
             root=f"http://127.0.0.1:{srv.server_port}"

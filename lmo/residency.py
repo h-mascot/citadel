@@ -6,7 +6,7 @@ import time
 import urllib.request
 from typing import Any
 
-from .catalog import parse_models_payload
+from .catalog import parse_models_payload, parse_ollama_ps
 from .config import Policy
 
 
@@ -25,6 +25,45 @@ def run_command(command: list[str], timeout: int = 120) -> dict[str, Any]:
         return {"ok": False, "reason": "command_timeout", "timeout_seconds": timeout, "stdout": (exc.stdout or "")[-4000:], "stderr": (exc.stderr or "")[-4000:]}
 
 
+def is_ollama_record(record: dict[str, Any]) -> bool:
+    return record.get("provider") == "ollama" or str(record.get("endpoint", "")).rstrip("/").endswith(":11434/v1")
+
+
+def ollama_api_base(endpoint: str) -> str:
+    base = endpoint.rstrip("/")
+    return base[:-3] if base.endswith("/v1") else base
+
+
+def _read_json(url: str, timeout: float = 5.0) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+
+
+def ollama_ps(endpoint: str, timeout: float = 5.0) -> dict[str, Any]:
+    try:
+        payload = _read_json(ollama_api_base(endpoint) + "/api/ps", timeout=timeout)
+        return {"ok": True, "models": parse_ollama_ps(payload), "payload": payload}
+    except Exception as exc:  # noqa: BLE001 - operator diagnostics
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}", "models": []}
+
+
+def ollama_generate(endpoint: str, route_model: str, *, prompt: str, keep_alive: str | int, timeout: int) -> dict[str, Any]:
+    payload = {"model": route_model, "prompt": prompt, "stream": False, "keep_alive": keep_alive}
+    try:
+        req = urllib.request.Request(
+            ollama_api_base(endpoint) + "/api/generate",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read().decode("utf-8", "ignore")
+            return {"ok": 200 <= r.status < 300, "status": r.status, "body_preview": body[:1000]}
+    except Exception as exc:  # noqa: BLE001 - operator diagnostics
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
 def load_model(policy: Policy) -> dict[str, Any]:
     return run_command(policy.load_command, timeout=policy.load_timeout_seconds)
 
@@ -33,7 +72,26 @@ def unload_model(policy: Policy) -> dict[str, Any]:
     return run_command(policy.unload_command, timeout=policy.unload_timeout_seconds)
 
 
-def health_check(endpoint: str, route_model: str, timeout: float = 5.0) -> dict[str, Any]:
+def unload_record(record: dict[str, Any], policy: Policy, *, reason: str = "manual") -> dict[str, Any]:
+    if is_ollama_record(record):
+        result = ollama_generate(record["endpoint"], record["route_model"], prompt="", keep_alive=0, timeout=policy.unload_timeout_seconds)
+        ps = ollama_ps(record["endpoint"], timeout=min(5, policy.health_timeout_seconds))
+        result["verification"] = ps
+        result["reason"] = reason
+        if result.get("ok") and ps.get("ok"):
+            result["ok"] = record["route_model"] not in set(ps.get("models", []))
+            if not result["ok"]:
+                result["reason"] = "ollama_model_still_resident_after_unload"
+        return result
+    result = unload_model(policy)
+    result["reason"] = reason
+    return result
+
+
+def health_check(endpoint: str, route_model: str, timeout: float = 5.0, *, provider: str | None = None) -> dict[str, Any]:
+    if provider == "ollama" or endpoint.rstrip("/").endswith(":11434/v1"):
+        ps = ollama_ps(endpoint, timeout=timeout)
+        return {"ok": ps.get("ok") and route_model in set(ps.get("models", [])), "models": ps.get("models", []), "ps": ps}
     try:
         req = urllib.request.Request(endpoint.rstrip("/") + "/models", headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -44,18 +102,20 @@ def health_check(endpoint: str, route_model: str, timeout: float = 5.0) -> dict[
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
 
 
-def wait_until_healthy(endpoint: str, route_model: str, timeout: int) -> dict[str, Any]:
+def wait_until_healthy(endpoint: str, route_model: str, timeout: int, *, provider: str | None = None) -> dict[str, Any]:
     deadline = time.time() + timeout
     last: dict[str, Any] = {"ok": False, "reason": "not_checked"}
     while time.time() <= deadline:
-        last = health_check(endpoint, route_model, timeout=min(5.0, max(0.5, deadline - time.time())))
+        last = health_check(endpoint, route_model, timeout=min(5.0, max(0.5, deadline - time.time())), provider=provider)
         if last.get("ok"):
             return {"ok": True, "health": last}
         time.sleep(0.5)
     return {"ok": False, "reason": "health_timeout", "timeout_seconds": timeout, "last_health": last}
 
 
-def warm_model(endpoint: str, route_model: str, prompt: str = "Return OK", timeout: int = 120) -> dict[str, Any]:
+def warm_model(endpoint: str, route_model: str, prompt: str = "Return OK", timeout: int = 120, *, provider: str | None = None, keep_alive: str = "20m") -> dict[str, Any]:
+    if provider == "ollama" or endpoint.rstrip("/").endswith(":11434/v1"):
+        return ollama_generate(endpoint, route_model, prompt=prompt, keep_alive=keep_alive, timeout=timeout)
     payload = {
         "model": route_model,
         "messages": [{"role": "user", "content": prompt}],
@@ -80,15 +140,18 @@ def ensure_ready(record: dict[str, Any], policy: Policy) -> dict[str, Any]:
     if record.get("healthy") and record.get("loaded") and record.get("state") == "ready":
         return {"ok": True, "stage": "already_ready"}
     steps: dict[str, Any] = {}
-    if not policy.load_command:
-        return {"ok": False, "stage": "load", "reason": "no_load_command_configured"}
-    steps["load"] = load_model(policy)
+    if is_ollama_record(record):
+        steps["load"] = ollama_generate(record["endpoint"], record["route_model"], prompt="", keep_alive=policy.ollama_keep_alive, timeout=policy.load_timeout_seconds)
+    else:
+        if not policy.load_command:
+            return {"ok": False, "stage": "load", "reason": "no_load_command_configured"}
+        steps["load"] = load_model(policy)
     if not steps["load"].get("ok"):
         return {"ok": False, "stage": "load", "steps": steps}
-    steps["health"] = wait_until_healthy(record["endpoint"], record["route_model"], policy.health_timeout_seconds)
+    steps["health"] = wait_until_healthy(record["endpoint"], record["route_model"], policy.health_timeout_seconds, provider=record.get("provider"))
     if not steps["health"].get("ok"):
         return {"ok": False, "stage": "health", "steps": steps}
-    steps["warmup"] = warm_model(record["endpoint"], record["route_model"], policy.warmup_prompt, timeout=policy.warmup_timeout_seconds)
+    steps["warmup"] = warm_model(record["endpoint"], record["route_model"], policy.warmup_prompt, timeout=policy.warmup_timeout_seconds, provider=record.get("provider"), keep_alive=policy.ollama_keep_alive)
     if not steps["warmup"].get("ok"):
         return {"ok": False, "stage": "warmup", "steps": steps}
     return {"ok": True, "stage": "ready", "steps": steps}

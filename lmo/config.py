@@ -18,6 +18,7 @@ class EndpointConfig:
 @dataclass(frozen=True)
 class Policy:
     idle_ttl_seconds: int = 1200
+    keep_resident: bool = False
     max_concurrent_requests: int = 1
     max_resident_models: int = 1
     benchmark_eligible: bool = False
@@ -25,11 +26,14 @@ class Policy:
     load_command: list[str] = field(default_factory=list)
     unload_command: list[str] = field(default_factory=list)
     warmup_prompt: str = "Return OK"
+    ollama_keep_alive: str = "20m"
     load_timeout_seconds: int = 120
     health_timeout_seconds: int = 30
     warmup_timeout_seconds: int = 120
     unload_timeout_seconds: int = 120
     min_free_ram_gb: float = 0.0
+    max_swap_used_gb: float = 0.0
+    max_compressor_gb: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,7 @@ class LMOConfig:
     endpoints: list[EndpointConfig]
     policies: dict[str, Policy]
     ram_gate: dict[str, float]
+    idle_reaper_interval_seconds: float = 30.0
     openclaw_config_path: Path | None = None
 
 
@@ -66,5 +71,6 @@ def load_config(path: str | Path | None) -> LMOConfig:
         endpoints=endpoints,
         policies=policies,
         ram_gate=data.get("ram_gate", {"min_free_gb": 5.0, "warn_free_gb": 12.0}),
+        idle_reaper_interval_seconds=float(data.get("idle_reaper_interval_seconds", 30.0)),
         openclaw_config_path=_optional_path(data.get("openclaw_config_path")),
     )
