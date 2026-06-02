@@ -165,6 +165,11 @@ class ServerCase(unittest.TestCase):
                 out=json.loads(r.read().decode())
             self.assertEqual(out["choices"][0]["text"], "ok-completion:tiny-model")
             updated = store.get_model("fake/tiny-model")
+            self.assertIsNotNone(updated)
+            deadline = time.time() + 2
+            while updated["active_requests"] != 0 and time.time() < deadline:
+                time.sleep(0.02)
+                updated = store.get_model("fake/tiny-model")
             self.assertEqual(updated["active_requests"], 0)
             self.assertGreaterEqual(updated["request_count"], 2)
         finally:
