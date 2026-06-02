@@ -88,10 +88,11 @@ python3 -m lmo sync-openclaw --config config/enterprise.example.json --dry-run \
   --receipt-out /Users/enterprise/output/mc-778/citadel-openclaw-sync-dry-run.json
 ```
 
-## Test
+## Test / gate
 
 ```bash
 python3 -m unittest discover -s tests -v
+bash scripts/gate.sh
 ```
 
 ## Safety defaults
