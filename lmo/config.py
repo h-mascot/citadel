@@ -66,8 +66,8 @@ def load_config(path: str | Path | None) -> LMOConfig:
     if "default" not in policies:
         policies["default"] = Policy()
     return LMOConfig(
-        state_path=_expand_path(data.get("state_path"), "~/.local-model-orchestrator/state.sqlite"),
-        receipt_dir=_expand_path(data.get("receipt_dir"), "~/.local-model-orchestrator/receipts"),
+        state_path=_expand_path(data.get("state_path"), "~/.citadel/state.sqlite"),
+        receipt_dir=_expand_path(data.get("receipt_dir"), "~/.citadel/receipts"),
         endpoints=endpoints,
         policies=policies,
         ram_gate=data.get("ram_gate", {"min_free_gb": 5.0, "warn_free_gb": 12.0}),

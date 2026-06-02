@@ -1,4 +1,4 @@
-# Enterprise Local Model Orchestrator Build Plan
+# Citadel Build Plan
 
 - [x] Read-only catalog and endpoint probes.
 - [x] SQLite state store for catalog snapshots, events, receipts, and benchmark leases.
@@ -13,7 +13,7 @@
 - [x] Admin model `load`, `warm`, `probe`, and `unload` actions.
 - [x] OpenClaw sync dry-run/apply with backup, hashes, gateway smokes, and rollback receipt.
 - [x] macOS LaunchAgent packaging.
-- [x] Enterprise Caddy route at `http://localmodels.e`.
+- [x] Enterprise Caddy route at `http://citadel.e` with `http://localmodels.e` kept as compatibility alias.
 - [x] GitHub Actions CI.
 
 Remaining explicit operator-policy items before broad production use:

@@ -52,7 +52,7 @@ def _gateway_smoke(url: str | None, timeout: float) -> dict:
 
 
 def _merge_openclaw_provider(config: dict, provider_block: dict) -> dict:
-    """Return a copy of an OpenClaw-ish config with the LMO provider upserted.
+    """Return a copy of an OpenClaw-ish config with the Citadel provider upserted.
 
     OpenClaw deployments in the wild have used both object and list shapes for
     provider registries. Keep the mutation narrow: only touch top-level
@@ -178,8 +178,8 @@ def cmd_sync_openclaw(args: argparse.Namespace) -> int:
     exposed = [r.to_dict() for r in records if r.expose_to_openclaw and r.routeable]
     config_path = Path(args.openclaw_config or cfg.openclaw_config_path or "").expanduser() if (args.openclaw_config or cfg.openclaw_config_path) else None
     provider_block = {
-        "id": "enterprise-local-model-orchestrator",
-        "name": "Enterprise Local Model Orchestrator",
+        "id": "citadel",
+        "name": "Citadel",
         "baseUrl": args.proxy_base_url,
         "apiKey": "***",
         "allowPrivateNetwork": True,
@@ -279,7 +279,7 @@ def cmd_smoke(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="lmo")
+    p = argparse.ArgumentParser(prog="citadel")
     p.add_argument("--config", default="config/enterprise.example.json")
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("catalog")

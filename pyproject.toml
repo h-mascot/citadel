@@ -1,8 +1,9 @@
 [project]
-name = "enterprise-local-model-orchestrator"
+name = "citadel"
 version = "0.1.0"
-description = "Local model orchestration control plane for Enterprise."
+description = "Local model control plane for Enterprise."
 requires-python = ">=3.11"
 
 [project.scripts]
+citadel = "lmo.cli:main"
 lmo = "lmo.cli:main"

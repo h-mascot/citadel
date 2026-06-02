@@ -1,6 +1,6 @@
 {
-  "state_path": "/Users/enterprise/.local-model-orchestrator/state.sqlite",
-  "receipt_dir": "/Users/enterprise/.local-model-orchestrator/receipts",
+  "state_path": "/Users/enterprise/.citadel/state.sqlite",
+  "receipt_dir": "/Users/enterprise/.citadel/receipts",
   "ram_gate": {"min_free_gb": 5, "warn_free_gb": 12},
   "endpoints": [
     {"name": "omlx", "base_url": "http://127.0.0.1:18000/v1", "kind": "openai", "enabled": true},

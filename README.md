@@ -1,8 +1,8 @@
-# Enterprise Local Model Orchestrator
+# Citadel
 
-A local model control plane for Enterprise: catalog discovery, OpenAI-compatible routing, one-model cold-load/warm residency, benchmark leases, safe OpenClaw sync dry-runs/apply gates with receipts, and launchd daemon packaging.
+Citadel is Enterprise's local model control plane: catalog discovery, OpenAI-compatible routing, model residency/cooldown, benchmark leases, RAM safety gates, safe OpenClaw sync dry-runs/apply receipts, and launchd daemon packaging.
 
-Status: MVP vertical slice built from the SuperSpec.
+Status: MVP vertical slice built from the Enterprise Local Model Orchestrator SuperSpec, renamed to Citadel.
 
 ## What works now
 
@@ -31,13 +31,14 @@ Status: MVP vertical slice built from the SuperSpec.
   - Ollama residency verification using `/api/ps`
   - idle TTL reaper that unloads idle models when policy allows
 - CLI:
-  - `lmo catalog`
-  - `lmo status`
-  - `lmo serve`
-  - `lmo model <model-id> load|warm|probe|unload`
-  - `lmo lease acquire|release`
-  - `lmo sync-openclaw --dry-run --receipt-out <path> --gateway-smoke-url <url>`
-  - `lmo smoke --base-url <url>`
+  - `citadel catalog`
+  - `citadel status`
+  - `citadel serve`
+  - `citadel model <model-id> load|warm|probe|unload`
+  - `citadel lease acquire|release`
+  - `citadel sync-openclaw --dry-run --receipt-out <path> --gateway-smoke-url <url>`
+  - `citadel smoke --base-url <url>`
+  - compatibility alias: `lmo` / `python3 -m lmo`
 
 ## Run
 
@@ -50,26 +51,28 @@ python3 -m lmo --config config/enterprise.example.json serve --host 127.0.0.1 --
 
 Installed macOS service:
 
-- LaunchAgent: `~/Library/LaunchAgents/ai.enterprise.local-model-orchestrator.plist`
-- Label: `ai.enterprise.local-model-orchestrator`
+- LaunchAgent: `~/Library/LaunchAgents/ai.enterprise.citadel.plist`
+- Label: `ai.enterprise.citadel`
 - Service listener: `100.104.229.62:18100` on Enterprise's Tailscale IP.
+- State path: `/Users/enterprise/.citadel/state.sqlite`
 
 Caddy route:
 
 - Gateway Caddy host: Enterprise / `100.104.229.62`
 - Gateway service: Homebrew LaunchAgent `homebrew.mxcl.caddy`
 - Gateway Caddyfile: `/opt/homebrew/etc/Caddyfile`
-- Local model route: `http://localmodels.e` -> `http://100.104.229.62:18100`
-- Client machines should resolve `localmodels.e -> 100.104.229.62`.
+- Primary route: `http://citadel.e` -> `http://100.104.229.62:18100`
+- Compatibility route: `http://localmodels.e` -> `http://100.104.229.62:18100`
+- Client machines should resolve `citadel.e -> 100.104.229.62`.
 - Stale clients resolving aliases to Ada `100.106.69.9` are temporarily forwarded by Ada's non-Caddy `systemd-socket-proxyd` compatibility listener to Enterprise Caddy.
 
 Verify startup/services:
 
 ```bash
 launchctl print gui/$(id -u)/homebrew.mxcl.caddy
-launchctl print gui/$(id -u)/ai.enterprise.local-model-orchestrator
+launchctl print gui/$(id -u)/ai.enterprise.citadel
 lsof -nP -iTCP:80 -iTCP:18100 -sTCP:LISTEN
-curl --resolve localmodels.e:80:100.104.229.62 http://localmodels.e/admin/status
+curl --resolve citadel.e:80:100.104.229.62 http://citadel.e/admin/status
 ```
 
 ## Smoke
@@ -82,7 +85,7 @@ python3 -m lmo smoke --base-url http://100.104.229.62:18100
 python3 -m lmo sync-openclaw --config config/enterprise.example.json --dry-run \
   --proxy-base-url http://100.104.229.62:18100/v1 \
   --gateway-smoke-url http://100.104.229.62:18100/admin/status \
-  --receipt-out /Users/enterprise/output/mc-778/openclaw-sync-dry-run.json
+  --receipt-out /Users/enterprise/output/mc-778/citadel-openclaw-sync-dry-run.json
 ```
 
 ## Test

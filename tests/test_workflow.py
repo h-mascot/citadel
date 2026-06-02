@@ -327,7 +327,7 @@ class ServerCase(unittest.TestCase):
             updated=json.loads(openclaw_path.read_text())
             self.assertEqual(updated["other"], 1)
             self.assertIn("existing", updated["providers"])
-            provider=updated["providers"]["enterprise-local-model-orchestrator"]
+            provider=updated["providers"]["citadel"]
             self.assertEqual(provider["baseUrl"], "http://127.0.0.1:18100/v1")
             self.assertEqual(set(provider["models"]), {"fake/tiny-model", "fake/medium-model"})
         finally:
