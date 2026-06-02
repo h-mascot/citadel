@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from typing import Any
@@ -59,22 +60,26 @@ class StateStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
         self.conn.executescript(SCHEMA)
         self.conn.commit()
 
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
 
     def record_event(self, kind: str, payload: dict[str, Any]) -> None:
-        self.conn.execute(
-            "insert into events (ts, kind, payload) values (?, ?, ?)",
-            (time.time(), kind, json.dumps(payload, sort_keys=True)),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "insert into events (ts, kind, payload) values (?, ?, ?)",
+                (time.time(), kind, json.dumps(payload, sort_keys=True)),
+            )
+            self.conn.commit()
 
     def recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
-        rows = self.conn.execute("select id, ts, kind, payload from events order by id desc limit ?", (limit,)).fetchall()
-        return [{"id": r["id"], "ts": r["ts"], "kind": r["kind"], "payload": json.loads(r["payload"])} for r in rows]
+        with self._lock:
+            rows = self.conn.execute("select id, ts, kind, payload from events order by id desc limit ?", (limit,)).fetchall()
+            return [{"id": r["id"], "ts": r["ts"], "kind": r["kind"], "payload": json.loads(r["payload"])} for r in rows]
 
     def save_receipt(self, kind: str, payload: dict[str, Any]) -> str:
         receipt_id = payload.get("receipt_id") or str(uuid.uuid4())
@@ -139,34 +144,36 @@ class StateStore:
         return payload
 
     def begin_request(self, model_id: str) -> dict[str, Any] | None:
-        payload = self._existing_payload(model_id)
-        if not payload:
-            return None
-        now = time.time()
-        active = int(payload.get("active_requests", 0) or 0) + 1
-        count = int(payload.get("request_count", 0) or 0) + 1
-        payload.update({"active_requests": active, "request_count": count, "last_request_started_at": now, "state": "busy"})
-        self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
-        self.conn.commit()
-        self.record_event("request_started", {"model_id": model_id, "active_requests": active})
-        return payload
+        with self._lock:
+            payload = self._existing_payload(model_id)
+            if not payload:
+                return None
+            now = time.time()
+            active = int(payload.get("active_requests", 0) or 0) + 1
+            count = int(payload.get("request_count", 0) or 0) + 1
+            payload.update({"active_requests": active, "request_count": count, "last_request_started_at": now, "state": "busy"})
+            self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
+            self.conn.commit()
+            self.record_event("request_started", {"model_id": model_id, "active_requests": active})
+            return payload
 
     def end_request(self, model_id: str, *, ok: bool, error: str | None = None) -> dict[str, Any] | None:
-        payload = self._existing_payload(model_id)
-        if not payload:
-            return None
-        now = time.time()
-        active = max(0, int(payload.get("active_requests", 0) or 0) - 1)
-        fields: dict[str, Any] = {"active_requests": active, "last_used_at": now}
-        if ok:
-            fields.update({"state": "idle" if active == 0 else "busy", "healthy": True, "loaded": True, "error": None})
-        else:
-            fields.update({"last_error_at": now, "error": error})
-        payload.update(fields)
-        self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
-        self.conn.commit()
-        self.record_event("request_finished", {"model_id": model_id, "active_requests": active, "ok": ok, "error": error})
-        return payload
+        with self._lock:
+            payload = self._existing_payload(model_id)
+            if not payload:
+                return None
+            now = time.time()
+            active = max(0, int(payload.get("active_requests", 0) or 0) - 1)
+            fields: dict[str, Any] = {"active_requests": active, "last_used_at": now}
+            if ok:
+                fields.update({"state": "idle" if active == 0 else "busy", "healthy": True, "loaded": True, "error": None})
+            else:
+                fields.update({"last_error_at": now, "error": error})
+            payload.update(fields)
+            self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
+            self.conn.commit()
+            self.record_event("request_finished", {"model_id": model_id, "active_requests": active, "ok": ok, "error": error})
+            return payload
 
     def idle_unload_candidates(self, policies: dict[str, Any], now: float | None = None) -> list[tuple[dict[str, Any], Any, float]]:
         now = now or time.time()
