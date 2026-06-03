@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import urlencode, urlparse
 
 from .catalog import discover_catalog
-from .auth import auth_headers, resolve_api_key
+from .auth import AuthCache
 from .config import EndpointConfig, LMOConfig, Policy
 from .fleet_sync import parse_fleet_sync_config, read_latest_fleet_receipt
 from .ram import evaluate_ram_gate, macos_memory_status
@@ -281,7 +281,7 @@ class LMOHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if path == "/admin/catalog/refresh":
-            records = discover_catalog(self.server.config.endpoints, self.server.config.policies, self.server.config.model_roots)
+            records = discover_catalog(self.server.config.endpoints, self.server.config.policies, self.server.config.model_roots, self.server.auth_cache)
             self.server.store.save_catalog(records)
             _json_response(self, 200, {"ok": True, "count": len(records), "data": [r.to_dict() for r in records]})
             return
@@ -378,12 +378,13 @@ class LMOHandler(BaseHTTPRequestHandler):
         self.server.store.begin_request(record["id"])
         ok = False
         error: str | None = None
+        endpoint: EndpointConfig | None = None
         try:
             endpoint = self._endpoint_for(record)
             kind = (endpoint.kind if endpoint else "openai").lower()
             headers = {"Content-Type": "application/json"}
-            if endpoint:
-                headers.update(auth_headers(endpoint))
+            if endpoint and kind != "google-generative-ai":
+                headers.update(self.server.auth_cache.auth_headers(endpoint))
             if kind in {"openai-responses", "azure-openai-responses"}:
                 input_messages = []
                 for message in body.get("messages") or []:
@@ -405,7 +406,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 ok = True
                 _json_response(self, 200, response_obj)
             elif kind == "google-generative-ai":
-                key = resolve_api_key(endpoint) if endpoint else None
+                key = self.server.auth_cache.resolve_api_key(endpoint) if endpoint else None
                 if not key:
                     raise RuntimeError("missing_google_api_key")
                 contents = []
@@ -474,6 +475,8 @@ class LMOHandler(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as exc:
             response = exc.read()
             error = f"HTTPError:{exc.code}"
+            if endpoint and exc.code in {401, 403}:
+                self.server.auth_cache.invalidate(endpoint)
             self.send_response(exc.code)
             self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
             self.send_header("Content-Length", str(len(response)))
@@ -487,12 +490,13 @@ class LMOHandler(BaseHTTPRequestHandler):
 
 
 class LMOHTTPServer(ThreadingHTTPServer):
-    def __init__(self, addr: tuple[str, int], config: LMOConfig, store: StateStore, *, verbose: bool = False, proxy_timeout: float = 300):
+    def __init__(self, addr: tuple[str, int], config: LMOConfig, store: StateStore, *, verbose: bool = False, proxy_timeout: float = 300, auth_cache: AuthCache | None = None):
         super().__init__(addr, LMOHandler)
         self.config = config
         self.store = store
         self.verbose = verbose
         self.proxy_timeout = proxy_timeout
+        self.auth_cache = auth_cache or AuthCache()
         self.load_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.idle_reaper_interval = float(config.idle_reaper_interval_seconds)
@@ -528,6 +532,7 @@ class LMOHTTPServer(ThreadingHTTPServer):
 
 
 def create_server(host: str, port: int, config: LMOConfig, store: StateStore, *, verbose: bool = False) -> LMOHTTPServer:
-    records = discover_catalog(config.endpoints, config.policies, config.model_roots)
+    auth_cache = AuthCache()
+    records = discover_catalog(config.endpoints, config.policies, config.model_roots, auth_cache)
     store.save_catalog(records)
-    return LMOHTTPServer((host, port), config, store, verbose=verbose)
+    return LMOHTTPServer((host, port), config, store, verbose=verbose, auth_cache=auth_cache)

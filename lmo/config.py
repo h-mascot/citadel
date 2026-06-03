@@ -18,6 +18,7 @@ class EndpointConfig:
     api_key_env: str | None = None
     api_key_command: str | None = None
     api_key_json_key: str | None = None
+    auth_cache_ttl_seconds: float = 300.0
     auth_header: bool = False
     auth_header_name: str = "Authorization"
     auth_header_prefix: str = "Bearer "

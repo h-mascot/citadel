@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
+import time
 from typing import Any
 
 from .config import EndpointConfig
@@ -56,3 +58,46 @@ def auth_headers(endpoint: EndpointConfig) -> dict[str, str]:
     if endpoint.auth_header_name:
         headers[endpoint.auth_header_name] = f"{endpoint.auth_header_prefix}{key}"
     return headers
+
+
+class AuthCache:
+    """Small per-server cache for expensive endpoint auth resolution.
+
+    Many production endpoints resolve credentials via api_key_command. Those
+    commands may cross SSH or a secret-provider CLI and cost hundreds of ms.
+    Cache only the resolved key in memory, never in catalog/state, and rebuild
+    headers from endpoint config on each request so static headers stay current.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._keys: dict[tuple[str, str | None, str | None, str | None], tuple[float, str | None]] = {}
+
+    def _cache_key(self, endpoint: EndpointConfig) -> tuple[str, str | None, str | None, str | None]:
+        return (endpoint.name, endpoint.api_key_env, endpoint.api_key_command, endpoint.api_key_json_key)
+
+    def resolve_api_key(self, endpoint: EndpointConfig) -> str | None:
+        ttl = float(endpoint.auth_cache_ttl_seconds or 0)
+        if ttl <= 0:
+            return resolve_api_key(endpoint)
+        cache_key = self._cache_key(endpoint)
+        now = time.time()
+        with self._lock:
+            cached = self._keys.get(cache_key)
+            if cached and cached[0] > now:
+                return cached[1]
+        key = resolve_api_key(endpoint)
+        with self._lock:
+            self._keys[cache_key] = (time.time() + ttl, key)
+        return key
+
+    def auth_headers(self, endpoint: EndpointConfig) -> dict[str, str]:
+        headers = dict(endpoint.headers)
+        key = self.resolve_api_key(endpoint)
+        if key and endpoint.auth_header_name:
+            headers[endpoint.auth_header_name] = f"{endpoint.auth_header_prefix}{key}"
+        return headers
+
+    def invalidate(self, endpoint: EndpointConfig) -> None:
+        with self._lock:
+            self._keys.pop(self._cache_key(endpoint), None)

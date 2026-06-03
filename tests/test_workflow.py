@@ -284,6 +284,76 @@ class ServerCase(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
+    def test_proxy_caches_endpoint_auth_headers_between_requests(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        count_path=Path(self.tmp.name)/"secret-count.txt"
+        secret_script=Path(self.tmp.name)/"secret.py"
+        secret_script.write_text("""
+import json
+from pathlib import Path
+p=Path(__import__('sys').argv[1])
+n=int(p.read_text() or '0') if p.exists() else 0
+p.write_text(str(n+1))
+print(json.dumps({'values': {'PIONEER_API_KEY': 'test-token'}}))
+""".strip())
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{
+                "name":"pioneer",
+                "base_url":self.base,
+                "enabled":True,
+                "api_key_command": f"{sys.executable} {secret_script} {count_path}",
+                "api_key_json_key":"PIONEER_API_KEY",
+                "auth_header":True,
+                "auth_cache_ttl_seconds":300
+            }],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            for _ in range(2):
+                req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"pioneer/tiny-model","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+                with urllib.request.urlopen(req) as r:
+                    out=json.loads(r.read().decode())
+                self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+            self.assertEqual(count_path.read_text(), "1")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_google_resolves_api_key_once_for_repeated_requests(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        count_path=Path(self.tmp.name)/"google-secret-count.txt"
+        secret_script=Path(self.tmp.name)/"google-secret.py"
+        secret_script.write_text("""
+import json
+from pathlib import Path
+p=Path(__import__('sys').argv[1])
+n=int(p.read_text() or '0') if p.exists() else 0
+p.write_text(str(n+1))
+print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
+""".strip())
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"google","base_url":self.base.replace('/v1','/v1beta'),"kind":"google-generative-ai","enabled":True,"static_only":True,"static_models":["gemini-test"],"api_key_command": f"{sys.executable} {secret_script} {count_path}","api_key_json_key":"GOOGLE_API_KEY","auth_header_name":"","auth_cache_ttl_seconds":300}],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            for _ in range(2):
+                req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"google/gemini-test","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+                with urllib.request.urlopen(req) as r:
+                    out=json.loads(r.read().decode())
+                self.assertEqual(out["choices"][0]["message"]["content"], "ok-google")
+            self.assertEqual(count_path.read_text(), "1")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
     def test_proxy_openai_responses_adapter_returns_chat_shape(self):
         cfg_path=Path(self.tmp.name)/"config.json"
         state_path=Path(self.tmp.name)/"state.sqlite"

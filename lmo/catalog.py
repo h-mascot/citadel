@@ -9,7 +9,7 @@ import urllib.request
 from typing import Any
 
 from .config import EndpointConfig, Policy
-from .auth import auth_headers
+from .auth import AuthCache, auth_headers
 from .model_metadata import finalise_metadata, metadata_from_model_roots, parse_models_metadata
 
 
@@ -193,7 +193,7 @@ def _discover_ollama_endpoint(endpoint: EndpointConfig, policy: Policy, model_ro
     return records
 
 
-def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: list[Path] | None = None) -> list[ModelRecord]:
+def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: list[Path] | None = None, auth_cache: AuthCache | None = None) -> list[ModelRecord]:
     if endpoint.kind == "ollama" or endpoint.name == "ollama":
         return _discover_ollama_endpoint(endpoint, policy, model_roots)
 
@@ -217,7 +217,7 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
         ]
     url = endpoint.base_url.rstrip("/") + "/models"
     try:
-        headers = auth_headers(endpoint)
+        headers = auth_cache.auth_headers(endpoint) if auth_cache else auth_headers(endpoint)
     except Exception as exc:  # noqa: BLE001 - surface auth discovery failure as endpoint error
         headers = {}
         auth_error = f"auth:{type(exc).__name__}: {exc}"
@@ -291,10 +291,10 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
     return records
 
 
-def discover_catalog(endpoints: list[EndpointConfig], policies: dict[str, Policy], model_roots: list[Path] | None = None) -> list[ModelRecord]:
+def discover_catalog(endpoints: list[EndpointConfig], policies: dict[str, Policy], model_roots: list[Path] | None = None, auth_cache: AuthCache | None = None) -> list[ModelRecord]:
     records: list[ModelRecord] = []
     default = policies.get("default", Policy())
     for endpoint in endpoints:
         policy = policies.get(endpoint.name, default)
-        records.extend(discover_endpoint(endpoint, policy, model_roots))
+        records.extend(discover_endpoint(endpoint, policy, model_roots, auth_cache))
     return records
