@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import copy
+import fnmatch
 import hashlib
 import json
 import os
@@ -81,6 +82,119 @@ def openclaw_provider_block(records: list[dict[str, Any]], proxy_base_url: str) 
     }
 
 
+def _record_matches_any(record: dict[str, Any], patterns: list[str]) -> bool:
+    values = [
+        str(record.get("id") or ""),
+        str(record.get("provider") or ""),
+        str(record.get("route_model") or ""),
+    ]
+    return any(fnmatch.fnmatchcase(value.lower(), pattern.lower()) for value in values for pattern in patterns)
+
+
+def _select_records(records: list[dict[str, Any]], patterns: list[str]) -> list[dict[str, Any]]:
+    return [record for record in records if _record_matches_any(record, patterns)]
+
+
+def _dedupe_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for record in records:
+        model_id = str(record.get("id") or "")
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        out.append(record)
+    return out
+
+
+def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, dict[str, Any]]:
+    """Render Citadel as OpenClaw provider buckets instead of one huge menu.
+
+    OpenClaw groups the model picker by provider. Citadel itself is a model
+    gateway, so the least invasive category implementation is virtual provider
+    buckets that all point to the same Citadel `/v1` base URL while exposing
+    curated model subsets.
+    """
+    frontier = _dedupe_records(_select_records(records, [
+        "azure-openai-responses/gpt-5.5",
+        "azure-openai-responses/gpt-5.4-pro",
+        "azure-openai-responses/gpt-5.4",
+        "google/gemini-3.1-pro-preview",
+        "google/gemini-3-flash-preview",
+        "pioneer/claude-opus-4-*",
+        "pioneer/deepseek-ai/deepseek-v4-flash",
+        "zai/glm-5.1",
+        "minimax/minimax-m3",
+        "xai/grok-3",
+    ]))
+    daily = _dedupe_records(_select_records(records, [
+        "azure-openai-responses/gpt-5.5",
+        "azure-openai-responses/gpt-5.4",
+        "azure-openai-responses/gpt-5.4-mini",
+        "google/gemini-3.1-pro-preview",
+        "google/gemini-3-flash-preview",
+        "zai/glm-5.1",
+        "kimi-code/*",
+        "minimax/minimax-m3",
+        "xai/grok-3",
+        "pioneer/claude-opus-4-6",
+        "pioneer/deepseek-ai/deepseek-v4-flash",
+    ]))
+    if not daily:
+        daily = records[: min(len(records), 12)]
+
+    code = _dedupe_records(_select_records(records, [
+        "azure-openai-responses/gpt-5.3-codex",
+        "kimi-code/*",
+        "zai/*",
+        "pioneer/deepseek-ai/*",
+        "*deepseek*",
+        "*qwen*",
+        "*codex*",
+    ]))
+    local_fast = _dedupe_records(_select_records(records, [
+        "rapid-mlx/*",
+        "ollama/*",
+        "omlx/*1.7b*",
+        "omlx/*2b*",
+        "omlx/*9b*",
+        "omlx/*minimax-m2.7*",
+        "vmlx/*1.7b*",
+        "vmlx/*2b*",
+        "vmlx/*9b*",
+        "vmlx/*minimax-m2.7*",
+    ]))
+    local_fast_ids = {str(r.get("id") or "") for r in local_fast}
+    local_large = _dedupe_records([
+        record for record in records
+        if str(record.get("provider") or "") in {"omlx", "vmlx"}
+        and str(record.get("id") or "") not in local_fast_ids
+    ])
+
+    assigned = {str(r.get("id") or "") for group in [frontier, daily, code, local_fast, local_large] for r in group}
+    experimental = [record for record in records if str(record.get("id") or "") not in assigned]
+
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "citadel": daily,
+        "citadel-daily": daily,
+        "citadel-frontier": frontier,
+        "citadel-code": code,
+        "citadel-local-fast": local_fast,
+        "citadel-local-large": local_large,
+        "citadel-experimental": experimental,
+        "citadel-all": records,
+    }
+    return {name: openclaw_provider_block(bucket_records, proxy_base_url) for name, bucket_records in buckets.items() if bucket_records}
+
+
+def _is_citadel_provider_key(key: str) -> bool:
+    return key == "citadel" or key.startswith("citadel-")
+
+
+def _is_citadel_allowed_model_key(key: str) -> bool:
+    return key.startswith("citadel/") or key.startswith("citadel-")
+
+
 def hermes_provider_block(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, Any]:
     return {
         "api_key": "citadel-local",
@@ -89,23 +203,31 @@ def hermes_provider_block(records: list[dict[str, Any]], proxy_base_url: str) ->
     }
 
 
-def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, Any]) -> dict[str, Any]:
+def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, Any] | dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Upsert Citadel into OpenClaw's real provider registry shapes.
 
     OpenClaw uses `models.providers` in full gateway configs and top-level
-    `providers` in per-agent model registries. Preserve everything else.
+    `providers` in per-agent model registries. Preserve non-Citadel providers,
+    but replace stale Citadel buckets so old huge lists do not survive sync.
     """
     if not isinstance(config, dict):
         raise ValueError("openclaw_config_must_be_json_object")
+    if "models" in provider_block:
+        provider_blocks: dict[str, dict[str, Any]] = {"citadel": provider_block}  # backward-compatible single-provider path
+    else:
+        provider_blocks = provider_block  # type: ignore[assignment]
     updated = copy.deepcopy(config)
     if isinstance(updated.get("models"), dict):
         providers = updated.setdefault("models", {}).setdefault("providers", {})
         if not isinstance(providers, dict):
             raise ValueError("unsupported_openclaw_models_providers_shape")
-        providers["citadel"] = provider_block
+        for key in list(providers):
+            if _is_citadel_provider_key(str(key)):
+                del providers[key]
+        providers.update(provider_blocks)
         # Gateway model override policy is checked against agents.defaults.models,
         # not just models.providers or the picker registry. Add Citadel refs there
-        # so `--gateway --model citadel/<model-id>` is allowed after restart.
+        # so `--gateway --model <citadel-bucket>/<model-id>` is allowed after restart.
         agents = updated.setdefault("agents", {})
         if not isinstance(agents, dict):
             raise ValueError("unsupported_openclaw_agents_shape")
@@ -115,14 +237,21 @@ def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, An
         allowed_models = defaults.setdefault("models", {})
         if not isinstance(allowed_models, dict):
             raise ValueError("unsupported_openclaw_agents_defaults_models_shape")
-        for model in provider_block.get("models", []) or []:
-            if isinstance(model, dict) and model.get("id"):
-                allowed_models.setdefault(f"citadel/{model['id']}", {})
+        for key in list(allowed_models):
+            if _is_citadel_allowed_model_key(str(key)):
+                del allowed_models[key]
+        for provider_name, block in provider_blocks.items():
+            for model in block.get("models", []) or []:
+                if isinstance(model, dict) and model.get("id"):
+                    allowed_models.setdefault(f"{provider_name}/{model['id']}", {})
         return updated
     providers = updated.setdefault("providers", {})
     if not isinstance(providers, dict):
         raise ValueError("unsupported_openclaw_providers_shape")
-    providers["citadel"] = provider_block
+    for key in list(providers):
+        if _is_citadel_provider_key(str(key)):
+            del providers[key]
+    providers.update(provider_blocks)
     return updated
 
 
@@ -234,20 +363,23 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
     }
     try:
         if target.kind == "openclaw":
-            provider = openclaw_provider_block(records, fleet.proxy_base_url)
+            provider_blocks = openclaw_provider_blocks(records, fleet.proxy_base_url)
+            bucket_counts = {name: len(block.get("models", []) or []) for name, block in provider_blocks.items()}
             paths = [target.config_path]
             if target.models_path and target.models_path not in paths:
                 paths.append(target.models_path)
             for path in paths:
                 original_text = read_target_file(target, path)
-                updated = merge_openclaw_provider(json.loads(original_text), provider)
+                updated = merge_openclaw_provider(json.loads(original_text), provider_blocks)
                 rendered = render_json(updated)
                 file_receipt = {
                     "path": redacted_path(path),
                     "sha256_before": sha256_text(original_text),
                     "sha256_after_expected": sha256_text(rendered),
                     "changed": sha256_text(original_text) != sha256_text(rendered),
-                    "model_count": len(provider["models"]),
+                    "model_count": len(records),
+                    "provider_count": len(provider_blocks),
+                    "bucket_counts": bucket_counts,
                 }
                 if not dry_run:
                     backup_dir = str((fleet.backup_dir / target.id) if target.host == "local" and not target.ssh_host else Path(f"~/.citadel/backups/fleet-sync/{target.id}"))

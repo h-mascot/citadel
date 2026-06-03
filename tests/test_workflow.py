@@ -15,7 +15,7 @@ import urllib.request
 
 from lmo.catalog import discover_catalog, parse_models_payload
 from lmo.config import EndpointConfig, Policy, load_config
-from lmo.fleet_sync import merge_hermes_provider, merge_openclaw_provider, parse_fleet_sync_config, sync_fleet
+from lmo.fleet_sync import merge_hermes_provider, merge_openclaw_provider, openclaw_provider_blocks, parse_fleet_sync_config, sync_fleet
 from lmo.server import create_server
 from lmo.state import StateStore
 
@@ -476,6 +476,37 @@ class ServerCase(unittest.TestCase):
         self.assertEqual(agent["providers"]["citadel"]["models"][0]["id"], "m")
         hermes=merge_hermes_provider({"providers":{"old":{}}}, {"base_url":"http://x/v1","api_key":"citadel-local","models":["m"]})
         self.assertEqual(hermes["providers"]["citadel"]["models"], ["m"])
+
+    def test_openclaw_citadel_buckets_group_models_and_prune_stale_refs(self):
+        records = [
+            {"id":"azure-openai-responses/gpt-5.5", "provider":"azure-openai-responses", "route_model":"gpt-5.5"},
+            {"id":"azure-openai-responses/gpt-5.3-codex", "provider":"azure-openai-responses", "route_model":"gpt-5.3-codex"},
+            {"id":"kimi-code/kimi-for-coding", "provider":"kimi-code", "route_model":"kimi-for-coding"},
+            {"id":"omlx/Qwen3.6-27B", "provider":"omlx", "route_model":"Qwen3.6-27B"},
+            {"id":"rapid-mlx/qwen35-2b-mlx4", "provider":"rapid-mlx", "route_model":"qwen35-2b-mlx4"},
+        ]
+        buckets = openclaw_provider_blocks(records, "http://x/v1")
+        self.assertIn("citadel", buckets)
+        self.assertIn("citadel-code", buckets)
+        self.assertIn("citadel-local-fast", buckets)
+        self.assertIn("citadel-local-large", buckets)
+        self.assertIn("citadel-all", buckets)
+        self.assertEqual({m["id"] for m in buckets["citadel-code"]["models"]}, {
+            "azure-openai-responses/gpt-5.3-codex",
+            "kimi-code/kimi-for-coding",
+            "omlx/Qwen3.6-27B",
+            "rapid-mlx/qwen35-2b-mlx4",
+        })
+        full = merge_openclaw_provider({
+            "models":{"providers":{"citadel":{"models":[{"id":"stale"}]},"citadel-old":{"models":[]},"old":{}}},
+            "agents":{"defaults":{"models":{"citadel/stale":{},"citadel-old/stale":{},"old/model":{}}}},
+        }, buckets)
+        self.assertNotIn("citadel-old", full["models"]["providers"])
+        self.assertIn("citadel-all", full["models"]["providers"])
+        self.assertNotIn("citadel/stale", full["agents"]["defaults"]["models"])
+        self.assertIn("citadel/azure-openai-responses/gpt-5.5", full["agents"]["defaults"]["models"])
+        self.assertIn("citadel-all/rapid-mlx/qwen35-2b-mlx4", full["agents"]["defaults"]["models"])
+        self.assertIn("old/model", full["agents"]["defaults"]["models"])
 
     def test_sync_fleet_local_targets_writes_receipt_and_dashboard_api(self):
         cfg_path=Path(self.tmp.name)/"config.json"
