@@ -22,6 +22,8 @@ from lmo.state import StateStore
 
 class FakeOpenAIHandler(BaseHTTPRequestHandler):
     gate_path: str | None = None
+    last_headers: dict[str, str] = {}
+    last_body: dict = {}
 
     def log_message(self, *args):
         pass
@@ -40,6 +42,8 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         n=int(self.headers.get("Content-Length", "0") or "0")
         body=json.loads(self.rfile.read(n).decode()) if n else {}
+        type(self).last_headers = {k: v for k, v in self.headers.items()}
+        type(self).last_body = body
         if self.path == "/v1/chat/completions" and self.enabled():
             self._send({"id":"fake","choices":[{"message":{"role":"assistant","content":"ok:"+body.get("model","")}}]})
         elif self.path == "/v1/completions" and self.enabled():
@@ -98,6 +102,8 @@ class FakeOllamaHandler(BaseHTTPRequestHandler):
 class ServerCase(unittest.TestCase):
     def setUp(self):
         FakeOpenAIHandler.gate_path = None
+        FakeOpenAIHandler.last_headers = {}
+        FakeOpenAIHandler.last_body = {}
         self.fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAIHandler)
         self.fake_thread=threading.Thread(target=self.fake.serve_forever, daemon=True); self.fake_thread.start()
         self.base=f"http://127.0.0.1:{self.fake.server_port}/v1"
@@ -106,6 +112,8 @@ class ServerCase(unittest.TestCase):
     def tearDown(self):
         self.fake.shutdown(); self.fake.server_close(); self.tmp.cleanup()
         FakeOpenAIHandler.gate_path = None
+        FakeOpenAIHandler.last_headers = {}
+        FakeOpenAIHandler.last_body = {}
 
     def test_parse_models_payload_accepts_openai_shapes(self):
         self.assertEqual(parse_models_payload({"data":[{"id":"b"},{"id":"a"},"c"]}), ["a","b","c"])
@@ -127,6 +135,14 @@ class ServerCase(unittest.TestCase):
         self.assertEqual(records[0].state, "cold")
         self.assertTrue(records[0].routeable)
         self.assertFalse(records[0].healthy)
+
+    def test_static_external_models_with_auth_are_ready_even_when_not_listed(self):
+        gate = Path(self.tmp.name) / "model.loaded"
+        FakeOpenAIHandler.gate_path = str(gate)
+        records=discover_catalog([EndpointConfig(name="pioneer", base_url=self.base, static_models=["static-model"], auth_header=True)], {"default": Policy()})
+        self.assertEqual(records[0].id, "pioneer/static-model")
+        self.assertEqual(records[0].state, "ready")
+        self.assertTrue(records[0].healthy)
 
     def test_state_store_enforces_single_active_benchmark_lease(self):
         store=StateStore(Path(self.tmp.name)/"state.sqlite")
@@ -176,6 +192,41 @@ class ServerCase(unittest.TestCase):
                 updated = store.get_model("fake/tiny-model")
             self.assertEqual(updated["active_requests"], 0)
             self.assertGreaterEqual(updated["request_count"], 2)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_applies_endpoint_auth_params_and_compat(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        secret_script=Path(self.tmp.name)/"secret.py"
+        secret_script.write_text("import json; print(json.dumps({'values': {'PIONEER_API_KEY': 'test-token'}}))")
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{
+                "name":"pioneer",
+                "base_url":self.base,
+                "enabled":True,
+                "api_key_command": f"{sys.executable} {secret_script}",
+                "api_key_json_key":"PIONEER_API_KEY",
+                "auth_header":True,
+                "params":{"store":False},
+                "compat":{"requiresStringContent":True,"strictMessageKeys":True,"supportsDeveloperRole":False}
+            }],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            payload={"model":"pioneer/tiny-model","messages":[{"role":"developer","content":[{"type":"text","text":"dev"}],"extra":"drop"},{"role":"user","content":"hi","tool_calls":[]}]}
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+            self.assertEqual(FakeOpenAIHandler.last_headers.get("Authorization"), "Bearer test-token")
+            self.assertEqual(FakeOpenAIHandler.last_body.get("store"), False)
+            self.assertEqual(FakeOpenAIHandler.last_body["messages"][0], {"role":"system","content":"dev"})
+            self.assertEqual(FakeOpenAIHandler.last_body["messages"][1], {"role":"user","content":"hi"})
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 

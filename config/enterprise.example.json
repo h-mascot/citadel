@@ -66,7 +66,19 @@
       "enabled": true,
       "static_models": ["qwen35-2b-mlx4"]
     },
-    {"name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "kind": "ollama", "enabled": true}
+    {"name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "kind": "ollama", "enabled": true},
+    {
+      "name": "pioneer",
+      "base_url": "https://api.pioneer.ai/v1",
+      "kind": "openai",
+      "enabled": true,
+      "static_models": ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "deepseek-ai/DeepSeek-V4-Flash"],
+      "api_key_command": "ssh ada /home/henrymascot/clawd/scripts/pioneer-api-key-json.sh",
+      "api_key_json_key": "PIONEER_API_KEY",
+      "auth_header": true,
+      "params": {"store": false},
+      "compat": {"requiresStringContent": true, "strictMessageKeys": true, "supportsDeveloperRole": false}
+    }
   ],
   "policies": {
     "default": {"idle_ttl_seconds": 1200, "max_concurrent_requests": 1, "benchmark_eligible": false, "expose_to_openclaw": false},
@@ -109,6 +121,17 @@
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120,
       "unload_timeout_seconds": 120
+    },
+    "pioneer": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 200000,
+      "max_output_tokens": 16384,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
     }
   }
 }

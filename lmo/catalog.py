@@ -9,6 +9,7 @@ import urllib.request
 from typing import Any
 
 from .config import EndpointConfig, Policy
+from .auth import auth_headers
 from .model_metadata import finalise_metadata, metadata_from_model_roots, parse_models_metadata
 
 
@@ -36,9 +37,12 @@ class ModelRecord:
         return asdict(self)
 
 
-def _read_json(url: str, timeout: float = 5.0) -> tuple[dict[str, Any] | None, str | None]:
+def _read_json(url: str, timeout: float = 5.0, headers: dict[str, str] | None = None) -> tuple[dict[str, Any] | None, str | None]:
     try:
-        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "lmo-catalog/0.1"})
+        req_headers = {"Accept": "application/json", "User-Agent": "lmo-catalog/0.1"}
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(url, headers=req_headers)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read().decode("utf-8", "ignore")
             return json.loads(body), None
@@ -195,7 +199,15 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
 
     now = time.time()
     url = endpoint.base_url.rstrip("/") + "/models"
-    payload, error = _read_json(url)
+    try:
+        headers = auth_headers(endpoint)
+    except Exception as exc:  # noqa: BLE001 - surface auth discovery failure as endpoint error
+        headers = {}
+        auth_error = f"auth:{type(exc).__name__}: {exc}"
+    else:
+        auth_error = None
+    payload, error = _read_json(url, headers=headers)
+    error = error or auth_error
     endpoint_metadata = parse_models_metadata(payload or {})
     if error or payload is None:
         if endpoint.static_models:
@@ -223,9 +235,20 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
         _record(endpoint, model_id, policy, healthy=True, loaded=True, state="ready", error=None, now=now, endpoint_metadata=endpoint_metadata.get(model_id), model_roots=model_roots)
         for model_id in sorted(discovered_ids)
     ]
+    external_static_ready = bool(endpoint.auth_header or endpoint.api_key_env or endpoint.api_key_command)
     for model_id in endpoint.static_models:
         if model_id not in discovered_ids:
-            records.append(_record(endpoint, model_id, policy, healthy=False, loaded=False, state="cold", error="not_reported_by_endpoint", now=now, model_roots=model_roots))
+            records.append(_record(
+                endpoint,
+                model_id,
+                policy,
+                healthy=external_static_ready,
+                loaded=external_static_ready,
+                state="ready" if external_static_ready else "cold",
+                error=None if external_static_ready else "not_reported_by_endpoint",
+                now=now,
+                model_roots=model_roots,
+            ))
     if not records:
         records.append(ModelRecord(
             id=f"{endpoint.name}:empty",

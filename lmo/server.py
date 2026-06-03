@@ -10,7 +10,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .catalog import discover_catalog
-from .config import LMOConfig, Policy
+from .auth import auth_headers
+from .config import EndpointConfig, LMOConfig, Policy
 from .fleet_sync import parse_fleet_sync_config, read_latest_fleet_receipt
 from .ram import evaluate_ram_gate, macos_memory_status
 from .residency import ensure_ready, health_check, load_model, unload_record, warm_model
@@ -124,6 +125,35 @@ class LMOHandler(BaseHTTPRequestHandler):
 
     def _find_record(self, model_id: str) -> dict[str, Any] | None:
         return next((r for r in self.server.store.load_catalog() if r.get("id") == model_id or r.get("route_model") == model_id), None)
+
+    def _endpoint_for(self, record: dict[str, Any]) -> EndpointConfig | None:
+        provider = record.get("provider")
+        return next((e for e in self.server.config.endpoints if e.name == provider), None)
+
+    def _prepare_upstream_body(self, body: dict[str, Any], record: dict[str, Any], endpoint: EndpointConfig | None) -> dict[str, Any]:
+        upstream_body = dict(body)
+        if endpoint and endpoint.params:
+            upstream_body = {**endpoint.params, **upstream_body}
+        upstream_body["model"] = record["route_model"]
+        compat = endpoint.compat if endpoint else {}
+        if compat.get("supportsDeveloperRole") is False or compat.get("supports_developer_role") is False:
+            for message in upstream_body.get("messages") or []:
+                if isinstance(message, dict) and message.get("role") == "developer":
+                    message["role"] = "system"
+        if compat.get("requiresStringContent") or compat.get("requires_string_content"):
+            for message in upstream_body.get("messages") or []:
+                if isinstance(message, dict) and not isinstance(message.get("content"), str):
+                    content = message.get("content")
+                    if isinstance(content, list):
+                        message["content"] = "\n".join(str(part.get("text") if isinstance(part, dict) and "text" in part else part) for part in content)
+                    else:
+                        message["content"] = "" if content is None else str(content)
+        if compat.get("strictMessageKeys") or compat.get("strict_message_keys"):
+            allowed = {"role", "content", "name"}
+            for idx, message in enumerate(upstream_body.get("messages") or []):
+                if isinstance(message, dict):
+                    upstream_body["messages"][idx] = {k: v for k, v in message.items() if k in allowed}
+        return upstream_body
 
     def _policy_for(self, record: dict[str, Any]) -> Policy:
         return self.server.config.policies.get(record["id"]) or self.server.config.policies.get(record["provider"]) or self.server.config.policies["default"]
@@ -277,10 +307,13 @@ class LMOHandler(BaseHTTPRequestHandler):
         ok = False
         error: str | None = None
         try:
-            upstream_body = dict(body)
-            upstream_body["model"] = record["route_model"]
+            endpoint = self._endpoint_for(record)
+            upstream_body = self._prepare_upstream_body(body, record, endpoint)
             url = record["endpoint"].rstrip("/") + "/" + upstream_path
-            req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            headers = {"Content-Type": "application/json"}
+            if endpoint:
+                headers.update(auth_headers(endpoint))
+            req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
                 response = r.read()
                 ok = 200 <= r.status < 300
