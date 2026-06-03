@@ -174,7 +174,11 @@ class StateStore:
             if ok:
                 fields.update({"state": "idle" if active == 0 else "busy", "healthy": True, "loaded": True, "error": None})
             else:
-                fields.update({"last_error_at": now, "error": error})
+                # A transient upstream failure should not leave the model stuck in
+                # `busy`; otherwise the next request tries to cold-load even for
+                # always-on cloud/static endpoints and fails with a misleading
+                # local_model_unavailable/no_load_command_configured error.
+                fields.update({"state": "idle" if active == 0 else "busy", "last_error_at": now, "error": error})
             payload.update(fields)
             self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
             self.conn.commit()

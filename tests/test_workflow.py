@@ -13,7 +13,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from lmo.catalog import discover_catalog, parse_models_payload
+from lmo.catalog import ModelRecord, discover_catalog, parse_models_payload
 from lmo.config import EndpointConfig, Policy, load_config
 from lmo.fleet_sync import merge_hermes_provider, merge_openclaw_provider, openclaw_provider_blocks, parse_fleet_sync_config, sync_fleet
 from lmo.server import create_server
@@ -168,6 +168,33 @@ class ServerCase(unittest.TestCase):
             second=discover_catalog([EndpointConfig(name="fake", base_url=self.base, allowed_models=["medium-model"])], {"default": Policy()})
             store.save_catalog(second)
             self.assertEqual({r["id"] for r in store.load_catalog()}, {"fake/medium-model"})
+        finally:
+            store.close()
+
+    def test_state_store_keeps_failed_external_request_idle_not_busy(self):
+        store=StateStore(Path(self.tmp.name)/"state.sqlite")
+        try:
+            store.save_catalog([ModelRecord(
+                id="cloud/model",
+                provider="cloud",
+                endpoint="http://example.test/v1",
+                route_model="model",
+                configured=True,
+                routeable=True,
+                healthy=True,
+                loaded=True,
+                state="ready",
+                benchmark_eligible=False,
+                expose_to_openclaw=True,
+            )])
+            store.begin_request("cloud/model")
+            updated=store.end_request("cloud/model", ok=False, error="HTTPError:400")
+            self.assertIsNotNone(updated)
+            assert updated is not None
+            self.assertEqual(updated["active_requests"], 0)
+            self.assertEqual(updated["state"], "idle")
+            self.assertTrue(updated["healthy"])
+            self.assertTrue(updated["loaded"])
         finally:
             store.close()
 
