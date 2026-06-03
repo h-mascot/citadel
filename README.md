@@ -20,9 +20,14 @@ Status: MVP vertical slice built from the Enterprise Local Model Orchestrator Su
   - `POST /admin/benchmark/lease`
   - `POST /admin/benchmark/release`
 - OpenAI-compatible proxy surface:
+  - `GET /` one-page Citadel status UI
   - `GET /v1/models`
   - `POST /v1/chat/completions`
   - `POST /v1/completions`
+- Fleet sync:
+  - `GET /admin/fleet-sync`
+  - `citadel sync-fleet --dry-run|--no-dry-run`
+  - daily LaunchAgent `ai.enterprise.citadel.fleet-sync` syncs Citadel into Book/Hermes plus Enterprise/Ada/Spock/Scotty/Zora OpenClaw configs with backups and readback receipts
 - Residency:
   - request active-count and `last_used_at` tracking
   - per-policy concurrency guard with `429 model_busy`
@@ -82,10 +87,18 @@ curl --resolve citadel.e:80:100.104.229.62 http://citadel.e/admin/status
 # python3 -m lmo smoke --base-url http://127.0.0.1:18100
 # Installed Enterprise LaunchAgent:
 python3 -m lmo smoke --base-url http://100.104.229.62:18100
+python3 -m lmo sync-fleet --config config/enterprise.example.json --no-dry-run
 python3 -m lmo sync-openclaw --config config/enterprise.example.json --dry-run \
   --proxy-base-url http://100.104.229.62:18100/v1 \
   --gateway-smoke-url http://100.104.229.62:18100/admin/status \
   --receipt-out /Users/enterprise/output/mc-778/citadel-openclaw-sync-dry-run.json
+```
+
+Fleet sync receipt:
+
+```bash
+cat /Users/enterprise/.citadel/fleet-sync/latest.json
+launchctl print gui/$(id -u)/ai.enterprise.citadel.fleet-sync
 ```
 
 ## Test / gate

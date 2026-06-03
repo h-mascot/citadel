@@ -48,6 +48,7 @@ class LMOConfig:
     model_roots: list[Path]
     idle_reaper_interval_seconds: float = 30.0
     openclaw_config_path: Path | None = None
+    fleet_sync: dict[str, Any] = field(default_factory=dict)
 
 
 def _expand_path(value: str | None, default: str) -> Path:
@@ -77,4 +78,5 @@ def load_config(path: str | Path | None) -> LMOConfig:
         model_roots=[Path(p).expanduser() for p in data.get("model_roots", [])],
         idle_reaper_interval_seconds=float(data.get("idle_reaper_interval_seconds", 30.0)),
         openclaw_config_path=_optional_path(data.get("openclaw_config_path")),
+        fleet_sync=data.get("fleet_sync", {}) or {},
     )

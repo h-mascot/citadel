@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.enterprise.citadel.fleet-sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/python3</string>
+    <string>-m</string>
+    <string>lmo</string>
+    <string>--config</string>
+    <string>/Users/enterprise/Code/citadel/config/enterprise.example.json</string>
+    <string>sync-fleet</string>
+    <string>--no-dry-run</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/enterprise/Code/citadel</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>4</integer>
+    <key>Minute</key>
+    <integer>20</integer>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/enterprise/.citadel/logs/fleet-sync.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/enterprise/.citadel/logs/fleet-sync.err.log</string>
+</dict>
+</plist>

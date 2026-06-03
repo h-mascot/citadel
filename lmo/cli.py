@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import json
 import os
@@ -13,6 +12,13 @@ import urllib.request
 
 from .catalog import discover_catalog
 from .config import load_config
+from .fleet_sync import (
+    merge_openclaw_provider,
+    openclaw_model_block,
+    openclaw_provider_block,
+    parse_fleet_sync_config,
+    sync_fleet,
+)
 from .ram import evaluate_ram_gate, macos_memory_status
 from .residency import ensure_ready, health_check, unload_record, warm_model
 from .server import create_server
@@ -52,32 +58,7 @@ def _gateway_smoke(url: str | None, timeout: float) -> dict:
 
 
 def _merge_openclaw_provider(config: dict, provider_block: dict) -> dict:
-    """Return a copy of an OpenClaw-ish config with the Citadel provider upserted.
-
-    OpenClaw deployments in the wild have used both object and list shapes for
-    provider registries. Keep the mutation narrow: only touch top-level
-    `providers`, preserve unrelated keys, and fail closed on unknown shapes.
-    """
-    if not isinstance(config, dict):
-        raise ValueError("openclaw_config_must_be_json_object")
-    updated = copy.deepcopy(config)
-    provider_id = provider_block["id"]
-    providers = updated.get("providers")
-    if providers is None:
-        updated["providers"] = {provider_id: provider_block}
-        return updated
-    if isinstance(providers, dict):
-        providers[provider_id] = provider_block
-        return updated
-    if isinstance(providers, list):
-        for idx, item in enumerate(providers):
-            if isinstance(item, dict) and (item.get("id") == provider_id or item.get("name") == provider_block.get("name")):
-                providers[idx] = provider_block
-                break
-        else:
-            providers.append(provider_block)
-        return updated
-    raise ValueError("unsupported_openclaw_providers_shape")
+    return merge_openclaw_provider(config, provider_block)
 
 
 def _backup_path(config_path: Path, backup_dir: Path | None) -> Path:
@@ -88,24 +69,7 @@ def _backup_path(config_path: Path, backup_dir: Path | None) -> Path:
 
 
 def _openclaw_model_block(record: dict) -> dict:
-    context_window = int(record.get("context_window") or 32768)
-    max_tokens = int(record.get("max_output_tokens") or min(context_window, 32768))
-    return {
-        "id": record["id"],
-        "name": record["id"],
-        "api": "openai-completions",
-        "reasoning": False,
-        "input": ["text"],
-        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-        "contextWindow": context_window,
-        "maxTokens": min(max_tokens, context_window),
-        "metadata": {
-            "provider": record.get("provider"),
-            "routeModel": record.get("route_model"),
-            "contextSource": record.get("context_source"),
-            "maxOutputSource": record.get("max_output_source"),
-        },
-    }
+    return openclaw_model_block(record)
 
 
 def cmd_catalog(args: argparse.Namespace) -> int:
@@ -198,14 +162,7 @@ def cmd_sync_openclaw(args: argparse.Namespace) -> int:
     records = discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots)
     exposed = [r.to_dict() for r in records if r.expose_to_openclaw and r.routeable]
     config_path = Path(args.openclaw_config or cfg.openclaw_config_path or "").expanduser() if (args.openclaw_config or cfg.openclaw_config_path) else None
-    provider_block = {
-        "id": "citadel",
-        "name": "Citadel",
-        "baseUrl": args.proxy_base_url,
-        "apiKey": "***",
-        "allowPrivateNetwork": True,
-        "models": [_openclaw_model_block(r) for r in exposed],
-    }
+    provider_block = openclaw_provider_block(exposed, args.proxy_base_url)
     provider_block_bytes = json.dumps(provider_block, indent=2, sort_keys=True).encode() + b"\n"
     receipt = {
         "operation": "sync_openclaw",
@@ -299,6 +256,17 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     return 0 if result["models"].get("ok") else 1
 
 
+def cmd_sync_fleet(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    fleet = parse_fleet_sync_config(cfg.fleet_sync)
+    if args.proxy_base_url:
+        fleet = parse_fleet_sync_config({**cfg.fleet_sync, "proxy_base_url": args.proxy_base_url})
+    receipt_path = Path(args.receipt_out).expanduser() if args.receipt_out else None
+    receipt = sync_fleet(cfg, fleet, dry_run=args.dry_run, receipt_out=receipt_path)
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    return 0 if receipt.get("ok") else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="citadel")
     p.add_argument("--config", default="config/enterprise.example.json")
@@ -342,6 +310,11 @@ def build_parser() -> argparse.ArgumentParser:
     smoke.add_argument("--base-url", default="http://127.0.0.1:18100")
     smoke.add_argument("--timeout", type=float, default=5.0)
     smoke.set_defaults(func=cmd_smoke)
+    fleet = sub.add_parser("sync-fleet")
+    fleet.add_argument("--dry-run", action=argparse.BooleanOptionalAction, default=True)
+    fleet.add_argument("--proxy-base-url")
+    fleet.add_argument("--receipt-out")
+    fleet.set_defaults(func=cmd_sync_fleet)
     return p
 
 

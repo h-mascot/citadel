@@ -3,6 +3,7 @@ name = "citadel"
 version = "0.1.0"
 description = "Local model control plane for Enterprise."
 requires-python = ">=3.11"
+dependencies = ["PyYAML>=6.0"]
 
 [project.scripts]
 citadel = "lmo.cli:main"

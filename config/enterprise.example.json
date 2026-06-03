@@ -1,6 +1,59 @@
 {
   "state_path": "/Users/enterprise/.citadel/state.sqlite",
   "receipt_dir": "/Users/enterprise/.citadel/receipts",
+  "fleet_sync": {
+    "proxy_base_url": "http://100.104.229.62:18100/v1",
+    "health_url": "http://100.104.229.62:18100/admin/status",
+    "latest_receipt_path": "/Users/enterprise/.citadel/fleet-sync/latest.json",
+    "backup_dir": "/Users/enterprise/.citadel/backups/fleet-sync",
+    "targets": [
+      {
+        "id": "enterprise-openclaw",
+        "kind": "openclaw",
+        "host": "local",
+        "config_path": "/Users/enterprise/.openclaw/openclaw.json",
+        "models_path": "/Users/enterprise/.openclaw/agents/main/agent/models.json"
+      },
+      {
+        "id": "book-hermes",
+        "kind": "hermes",
+        "host": "local",
+        "config_path": "/Users/enterprise/.hermes/config.yaml"
+      },
+      {
+        "id": "ada-openclaw",
+        "kind": "openclaw",
+        "host": "ada",
+        "ssh_host": "ada",
+        "config_path": "~/.openclaw/openclaw.json",
+        "models_path": "~/.openclaw/agents/main/agent/models.json"
+      },
+      {
+        "id": "spock-openclaw",
+        "kind": "openclaw",
+        "host": "spock",
+        "ssh_host": "spock",
+        "config_path": "~/.openclaw/openclaw.json",
+        "models_path": "~/.openclaw/agents/main/agent/models.json"
+      },
+      {
+        "id": "scotty-openclaw",
+        "kind": "openclaw",
+        "host": "scotty",
+        "ssh_host": "scotty",
+        "config_path": "~/.openclaw/openclaw.json",
+        "models_path": "~/.openclaw/agents/main/agent/models.json"
+      },
+      {
+        "id": "zora-openclaw",
+        "kind": "openclaw",
+        "host": "mascotm3",
+        "ssh_host": "mascotm3",
+        "config_path": "~/.openclaw-zora/openclaw.json",
+        "models_path": "~/.openclaw-zora/agents/main/agent/models.json"
+      }
+    ]
+  },
   "ram_gate": {"min_free_gb": 5, "warn_free_gb": 12},
   "model_roots": ["/Users/enterprise/models", "/Users/enterprise/omlx-models"],
   "endpoints": [

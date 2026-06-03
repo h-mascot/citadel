@@ -15,6 +15,7 @@ import urllib.request
 
 from lmo.catalog import discover_catalog, parse_models_payload
 from lmo.config import EndpointConfig, Policy, load_config
+from lmo.fleet_sync import merge_hermes_provider, merge_openclaw_provider, parse_fleet_sync_config, sync_fleet
 from lmo.server import create_server
 from lmo.state import StateStore
 
@@ -341,6 +342,62 @@ class ServerCase(unittest.TestCase):
             tiny = next(m for m in provider["models"] if m["id"] == "fake/tiny-model")
             self.assertEqual(tiny["contextWindow"], 65536)
             self.assertEqual(tiny["maxTokens"], 4096)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_fleet_merge_shapes_cover_openclaw_and_hermes(self):
+        provider={"api":"openai-completions","apiKey":"citadel-local","baseUrl":"http://x/v1","models":[{"id":"m"}]}
+        full=merge_openclaw_provider({"models":{"providers":{"old":{}}}}, provider)
+        self.assertEqual(full["models"]["providers"]["citadel"]["baseUrl"], "http://x/v1")
+        agent=merge_openclaw_provider({"providers":{"old":{}}}, provider)
+        self.assertEqual(agent["providers"]["citadel"]["models"][0]["id"], "m")
+        hermes=merge_hermes_provider({"providers":{"old":{}}}, {"base_url":"http://x/v1","api_key":"citadel-local","models":["m"]})
+        self.assertEqual(hermes["providers"]["citadel"]["models"], ["m"])
+
+    def test_sync_fleet_local_targets_writes_receipt_and_dashboard_api(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        latest_path=Path(self.tmp.name)/"latest.json"
+        openclaw_config=Path(self.tmp.name)/"openclaw.json"
+        openclaw_models=Path(self.tmp.name)/"models.json"
+        hermes_config=Path(self.tmp.name)/"config.yaml"
+        openclaw_config.write_text(json.dumps({"models":{"providers":{}}}))
+        openclaw_models.write_text(json.dumps({"providers":{}}))
+        hermes_config.write_text("providers:\n  existing:\n    models: []\n")
+        raw_config={
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True}},
+            "fleet_sync":{
+                "proxy_base_url":"http://127.0.0.1:18100/v1",
+                "latest_receipt_path":str(latest_path),
+                "backup_dir":str(Path(self.tmp.name)/"backups"),
+                "targets":[
+                    {"id":"openclaw","kind":"openclaw","host":"local","config_path":str(openclaw_config),"models_path":str(openclaw_models)},
+                    {"id":"hermes","kind":"hermes","host":"local","config_path":str(hermes_config)},
+                ]
+            }
+        }
+        cfg_path.write_text(json.dumps(raw_config))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            raw_config["fleet_sync"]["health_url"] = root+"/admin/status"
+            cfg_path.write_text(json.dumps(raw_config))
+            cfg=load_config(cfg_path)
+            receipt=sync_fleet(cfg, parse_fleet_sync_config(cfg.fleet_sync), dry_run=False)
+            self.assertTrue(receipt["ok"], receipt)
+            self.assertTrue(latest_path.exists())
+            self.assertIn("citadel", openclaw_config.read_text())
+            self.assertIn("citadel", openclaw_models.read_text())
+            self.assertIn("citadel", hermes_config.read_text())
+            with urllib.request.urlopen(root+"/") as r:
+                html=r.read().decode()
+            self.assertIn("<title>Citadel</title>", html)
+            with urllib.request.urlopen(root+"/admin/fleet-sync") as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["latest"]["model_count"], 2)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 

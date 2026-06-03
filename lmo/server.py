@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from .catalog import discover_catalog
 from .config import LMOConfig, Policy
+from .fleet_sync import parse_fleet_sync_config, read_latest_fleet_receipt
 from .ram import evaluate_ram_gate, macos_memory_status
 from .residency import ensure_ready, health_check, load_model, unload_record, warm_model
 from .state import StateStore
@@ -23,6 +24,56 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[s
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
+
+
+def _html_response(handler: BaseHTTPRequestHandler, status: int, body: str) -> None:
+    data = body.encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "text/html; charset=utf-8")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def _dashboard_html() -> str:
+    return """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Citadel</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0d12;--panel:#121620;--panel2:#181d2a;--text:#edf2ff;--muted:#8e99b4;--ok:#35d08f;--bad:#ff6b6b;--warn:#ffd166;--line:#263047;--accent:#7aa2ff}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at top left,#1a2440 0,#0b0d12 32rem);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:var(--text)}main{max-width:1180px;margin:0 auto;padding:32px 20px 48px}.hero{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin-bottom:22px}h1{font-size:34px;margin:0;letter-spacing:-.04em}.sub{color:var(--muted);margin-top:6px}.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.card{background:linear-gradient(180deg,var(--panel),#0f131c);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:0 20px 70px rgba(0,0,0,.22)}.wide{grid-column:span 2}.full{grid-column:1/-1}.label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em}.value{font-size:28px;font-weight:700;margin-top:8px}.chip{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:999px;padding:6px 10px;background:var(--panel2);color:var(--muted)}.dot{width:9px;height:9px;border-radius:999px;background:var(--warn)}.ok .dot{background:var(--ok)}.bad .dot{background:var(--bad)}table{width:100%;border-collapse:collapse;margin-top:10px}th,td{text-align:left;border-bottom:1px solid var(--line);padding:10px 8px;vertical-align:top}th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.06em}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#cbd5ff}.muted{color:var(--muted)}button{border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:10px;padding:8px 12px;cursor:pointer}button:hover{border-color:var(--accent)}@media(max-width:850px){.grid{grid-template-columns:1fr}.wide{grid-column:auto}.hero{display:block}}
+</style>
+</head>
+<body><main>
+<div class="hero"><div><h1>Citadel</h1><div class="sub">Central model gateway · fleet sync · health receipts</div></div><button onclick="load()">Refresh</button></div>
+<section class="grid">
+  <div class="card"><div class="label">Service</div><div id="service" class="value">—</div><div id="serviceSub" class="sub">Loading</div></div>
+  <div class="card"><div class="label">Catalog</div><div id="catalog" class="value">—</div><div class="sub">routeable models</div></div>
+  <div class="card"><div class="label">Fleet sync</div><div id="fleet" class="value">—</div><div id="fleetSub" class="sub">No receipt yet</div></div>
+  <div class="card"><div class="label">RAM gate</div><div id="ram" class="value">—</div><div id="ramSub" class="sub">—</div></div>
+  <div class="card wide"><div class="label">Fleet targets</div><table><thead><tr><th>Target</th><th>Kind</th><th>Status</th><th>Models</th></tr></thead><tbody id="targets"><tr><td class="muted" colspan="4">Loading</td></tr></tbody></table></div>
+  <div class="card wide"><div class="label">Recent events</div><table><thead><tr><th>Event</th><th>Detail</th></tr></thead><tbody id="events"><tr><td class="muted" colspan="2">Loading</td></tr></tbody></table></div>
+</section>
+</main>
+<script>
+const chip=(ok,text)=>`<span class="chip ${ok===true?'ok':ok===false?'bad':''}"><span class="dot"></span>${text}</span>`;
+async function load(){
+ const [s,f]=await Promise.all([fetch('/admin/status').then(r=>r.json()),fetch('/admin/fleet-sync').then(r=>r.json())]);
+ document.getElementById('service').innerHTML=chip(s.ok,'Live');
+ document.getElementById('serviceSub').textContent=s.host||'enterprise';
+ document.getElementById('catalog').textContent=s.catalog_count ?? '—';
+ const mem=s.memory||{}; document.getElementById('ram').innerHTML=chip(s.ram_gate?.ok, s.ram_gate?.ok?'OK':'Check');
+ document.getElementById('ramSub').textContent=`free ${mem.free_gb ?? '?'}GB · swap ${mem.swap_used_gb ?? '?'}GB`;
+ const latest=f.latest; document.getElementById('fleet').innerHTML=latest?chip(latest.ok, latest.ok?'OK':'Issue'):'—';
+ document.getElementById('fleetSub').textContent=latest?`${latest.timestamp} · ${latest.model_count||0} models`:'No sync receipt';
+ const targets=(latest&&latest.targets)||[]; document.getElementById('targets').innerHTML=targets.length?targets.map(t=>`<tr><td class="mono">${t.id}</td><td>${t.kind}</td><td>${chip(t.ok,t.ok?'synced':'failed')}</td><td>${(t.files||[])[0]?.model_count ?? '—'}</td></tr>`).join(''):'<tr><td class="muted" colspan="4">No targets in latest receipt</td></tr>';
+ const events=(s.recent_events||[]).slice(0,8); document.getElementById('events').innerHTML=events.length?events.map(e=>`<tr><td class="mono">${e.event_type||e.type||'event'}</td><td class="muted">${JSON.stringify(e.payload||e).slice(0,140)}</td></tr>`).join(''):'<tr><td class="muted" colspan="2">No events</td></tr>';
+}
+load().catch(e=>{document.getElementById('service').innerHTML=chip(false,'Error');document.getElementById('serviceSub').textContent=e.message});
+</script>
+</body></html>"""
 
 
 def _model_metadata(record: dict[str, Any]) -> dict[str, Any]:
@@ -79,9 +130,13 @@ class LMOHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if path == "/":
+            _html_response(self, 200, _dashboard_html())
+            return
         if path == "/admin/status":
             active = self.server.store.active_lease()
             memory = macos_memory_status()
+            fleet = parse_fleet_sync_config(self.server.config.fleet_sync)
             _json_response(self, 200, {
                 "ok": True,
                 "host": "enterprise",
@@ -92,6 +147,20 @@ class LMOHandler(BaseHTTPRequestHandler):
                 "models": self.server.store.load_catalog(),
                 "recent_events": self.server.store.recent_events(20),
                 "idle_reaper": {"enabled": self.server.idle_reaper_interval > 0, "interval_seconds": self.server.idle_reaper_interval},
+                "fleet_sync": {
+                    "target_count": len(fleet.targets),
+                    "latest_receipt_path": str(fleet.latest_receipt_path),
+                    "latest": read_latest_fleet_receipt(fleet.latest_receipt_path),
+                },
+            })
+            return
+        if path == "/admin/fleet-sync":
+            fleet = parse_fleet_sync_config(self.server.config.fleet_sync)
+            _json_response(self, 200, {
+                "ok": True,
+                "target_count": len(fleet.targets),
+                "latest_receipt_path": str(fleet.latest_receipt_path),
+                "latest": read_latest_fleet_receipt(fleet.latest_receipt_path),
             })
             return
         if path == "/admin/catalog":

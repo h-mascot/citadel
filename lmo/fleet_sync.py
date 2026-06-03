@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+import urllib.request
+
+try:  # Hermes config is YAML. Keep Citadel core stdlib-only for non-Hermes paths.
+    import yaml  # type: ignore
+except Exception:  # pragma: no cover - exercised only on hosts without PyYAML
+    yaml = None  # type: ignore
+
+from .catalog import discover_catalog
+from .config import LMOConfig
+
+
+@dataclass(frozen=True)
+class FleetTarget:
+    id: str
+    kind: str
+    host: str = "local"
+    ssh_host: str | None = None
+    config_path: str = ""
+    models_path: str | None = None
+    enabled: bool = True
+    python: str = "python3"
+
+
+@dataclass(frozen=True)
+class FleetSyncConfig:
+    proxy_base_url: str = "http://127.0.0.1:18100/v1"
+    health_url: str = "http://127.0.0.1:18100/admin/status"
+    latest_receipt_path: Path = Path("~/.citadel/fleet-sync/latest.json").expanduser()
+    backup_dir: Path = Path("~/.citadel/backups/fleet-sync").expanduser()
+    targets: list[FleetTarget] = field(default_factory=list)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return sha256_bytes(text.encode("utf-8"))
+
+
+def redacted_path(path: str) -> str:
+    return path.replace(str(Path.home()), "~")
+
+
+def openclaw_model_block(record: dict[str, Any]) -> dict[str, Any]:
+    context_window = int(record.get("context_window") or 32768)
+    max_tokens = int(record.get("max_output_tokens") or min(context_window, 32768))
+    return {
+        "id": record["id"],
+        "name": record["id"],
+        "api": "openai-completions",
+        "reasoning": False,
+        "input": ["text"],
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        "contextWindow": context_window,
+        "maxTokens": min(max_tokens, context_window),
+        "metadata": {
+            "source": "citadel",
+            "routeProvider": record.get("provider"),
+            "routeModel": record.get("route_model"),
+            "contextSource": record.get("context_source"),
+            "maxOutputSource": record.get("max_output_source"),
+        },
+    }
+
+
+def openclaw_provider_block(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, Any]:
+    return {
+        "api": "openai-completions",
+        "apiKey": "citadel-local",
+        "baseUrl": proxy_base_url,
+        "models": [openclaw_model_block(r) for r in records],
+        "timeoutSeconds": 1800,
+    }
+
+
+def hermes_provider_block(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, Any]:
+    return {
+        "api_key": "citadel-local",
+        "base_url": proxy_base_url,
+        "models": [r["id"] for r in records],
+    }
+
+
+def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, Any]) -> dict[str, Any]:
+    """Upsert Citadel into OpenClaw's real provider registry shapes.
+
+    OpenClaw uses `models.providers` in full gateway configs and top-level
+    `providers` in per-agent model registries. Preserve everything else.
+    """
+    if not isinstance(config, dict):
+        raise ValueError("openclaw_config_must_be_json_object")
+    updated = copy.deepcopy(config)
+    if isinstance(updated.get("models"), dict):
+        providers = updated.setdefault("models", {}).setdefault("providers", {})
+        if not isinstance(providers, dict):
+            raise ValueError("unsupported_openclaw_models_providers_shape")
+        providers["citadel"] = provider_block
+        return updated
+    providers = updated.setdefault("providers", {})
+    if not isinstance(providers, dict):
+        raise ValueError("unsupported_openclaw_providers_shape")
+    providers["citadel"] = provider_block
+    return updated
+
+
+def merge_hermes_provider(config: dict[str, Any], provider_block: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(config, dict):
+        raise ValueError("hermes_config_must_be_mapping")
+    updated = copy.deepcopy(config)
+    providers = updated.setdefault("providers", {})
+    if not isinstance(providers, dict):
+        raise ValueError("unsupported_hermes_providers_shape")
+    providers["citadel"] = provider_block
+    return updated
+
+
+def parse_fleet_sync_config(raw: dict[str, Any] | None) -> FleetSyncConfig:
+    raw = raw or {}
+    targets = []
+    for item in raw.get("targets", []) or []:
+        target = FleetTarget(**item)
+        if target.enabled:
+            targets.append(target)
+    return FleetSyncConfig(
+        proxy_base_url=raw.get("proxy_base_url", "http://127.0.0.1:18100/v1"),
+        health_url=raw.get("health_url", "http://127.0.0.1:18100/admin/status"),
+        latest_receipt_path=Path(raw.get("latest_receipt_path", "~/.citadel/fleet-sync/latest.json")).expanduser(),
+        backup_dir=Path(raw.get("backup_dir", "~/.citadel/backups/fleet-sync")).expanduser(),
+        targets=targets,
+    )
+
+
+def gateway_health(url: str, timeout: float = 10.0) -> dict[str, Any]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            body = r.read(4096).decode("utf-8", "ignore")
+            parsed: Any
+            try:
+                parsed = json.loads(body)
+            except Exception:
+                parsed = body[:500]
+            return {"ok": 200 <= r.status < 500, "status": r.status, "url": url, "body": parsed}
+    except Exception as exc:  # noqa: BLE001 - operator receipt
+        return {"ok": False, "url": url, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _run_python(target: FleetTarget, code: str, args: list[str], input_text: str | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    if target.host == "local" and not target.ssh_host:
+        cmd = [target.python, "-c", code, *args]
+    else:
+        ssh = target.ssh_host or target.host
+        remote = " ".join([shlex.quote(target.python), "-c", shlex.quote(code), *[shlex.quote(a) for a in args]])
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ssh, remote]
+    return subprocess.run(cmd, input=input_text, text=True, capture_output=True, timeout=timeout, check=False)
+
+
+_READ_CODE = """
+import pathlib, sys
+p=pathlib.Path(sys.argv[1]).expanduser()
+print(p.read_text())
+"""
+
+_WRITE_CODE = """
+import json, os, pathlib, shutil, sys, time
+path=pathlib.Path(sys.argv[1]).expanduser()
+backup_dir=pathlib.Path(sys.argv[2]).expanduser()
+content=sys.stdin.read()
+backup_dir.mkdir(parents=True, exist_ok=True)
+ts=time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+backup=backup_dir / f'{path.name}.{ts}.{os.getpid()}.bak'
+shutil.copy2(path, backup)
+tmp=path.with_name(f'.{path.name}.citadel-tmp-{os.getpid()}')
+tmp.write_text(content, encoding='utf-8')
+os.replace(tmp, path)
+print(json.dumps({'backup_path': str(backup), 'bytes_written': len(content.encode('utf-8'))}, sort_keys=True))
+"""
+
+
+def read_target_file(target: FleetTarget, path: str) -> str:
+    proc = _run_python(target, _READ_CODE, [path], timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or f"read failed: {path}").strip())
+    return proc.stdout
+
+
+def write_target_file(target: FleetTarget, path: str, content: str, backup_dir: str) -> dict[str, Any]:
+    proc = _run_python(target, _WRITE_CODE, [path, backup_dir], input_text=content, timeout=45)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or f"write failed: {path}").strip())
+    return json.loads(proc.stdout)
+
+
+def render_json(data: dict[str, Any]) -> str:
+    return json.dumps(data, indent=2, sort_keys=True) + "\n"
+
+
+def render_yaml(data: dict[str, Any]) -> str:
+    if yaml is None:
+        raise RuntimeError("PyYAML is required to sync Hermes config")
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: FleetSyncConfig, *, dry_run: bool) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "id": target.id,
+        "kind": target.kind,
+        "host": target.ssh_host or target.host,
+        "ok": False,
+        "dry_run": dry_run,
+        "files": [],
+    }
+    try:
+        if target.kind == "openclaw":
+            provider = openclaw_provider_block(records, fleet.proxy_base_url)
+            paths = [target.config_path]
+            if target.models_path and target.models_path not in paths:
+                paths.append(target.models_path)
+            for path in paths:
+                original_text = read_target_file(target, path)
+                updated = merge_openclaw_provider(json.loads(original_text), provider)
+                rendered = render_json(updated)
+                file_receipt = {
+                    "path": redacted_path(path),
+                    "sha256_before": sha256_text(original_text),
+                    "sha256_after_expected": sha256_text(rendered),
+                    "changed": sha256_text(original_text) != sha256_text(rendered),
+                    "model_count": len(provider["models"]),
+                }
+                if not dry_run:
+                    backup_dir = str((fleet.backup_dir / target.id) if target.host == "local" and not target.ssh_host else Path(f"~/.citadel/backups/fleet-sync/{target.id}"))
+                    write_info = write_target_file(target, path, rendered, backup_dir)
+                    reread = read_target_file(target, path)
+                    file_receipt.update({
+                        "sha256_after": sha256_text(reread),
+                        "backup_path": redacted_path(write_info["backup_path"]),
+                        "verified": "citadel" in reread and fleet.proxy_base_url in reread,
+                    })
+                result["files"].append(file_receipt)
+        elif target.kind == "hermes":
+            provider = hermes_provider_block(records, fleet.proxy_base_url)
+            original_text = read_target_file(target, target.config_path)
+            if yaml is None:
+                raise RuntimeError("PyYAML is required to sync Hermes config")
+            parsed = yaml.safe_load(original_text) or {}
+            updated = merge_hermes_provider(parsed, provider)
+            rendered = render_yaml(updated)
+            file_receipt = {
+                "path": redacted_path(target.config_path),
+                "sha256_before": sha256_text(original_text),
+                "sha256_after_expected": sha256_text(rendered),
+                "changed": sha256_text(original_text) != sha256_text(rendered),
+                "model_count": len(provider["models"]),
+            }
+            if not dry_run:
+                backup_dir = str(fleet.backup_dir / target.id)
+                write_info = write_target_file(target, target.config_path, rendered, backup_dir)
+                reread = read_target_file(target, target.config_path)
+                file_receipt.update({
+                    "sha256_after": sha256_text(reread),
+                    "backup_path": redacted_path(write_info["backup_path"]),
+                    "verified": "citadel" in reread and fleet.proxy_base_url in reread,
+                })
+            result["files"].append(file_receipt)
+        else:
+            raise ValueError(f"unsupported_target_kind:{target.kind}")
+        result["ok"] = all(f.get("verified", True if dry_run else False) for f in result["files"])
+    except Exception as exc:  # noqa: BLE001 - receipt must survive partial fleet failures
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        result["ok"] = False
+    return result
+
+
+def read_latest_fleet_receipt(path: Path) -> dict[str, Any] | None:
+    try:
+        if not path.exists():
+            return None
+        return json.loads(path.read_text())
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"failed_to_read_latest_receipt:{type(exc).__name__}: {exc}", "path": str(path)}
+
+
+def sync_fleet(cfg: LMOConfig, fleet: FleetSyncConfig, *, dry_run: bool, receipt_out: Path | None = None) -> dict[str, Any]:
+    records = [r.to_dict() for r in discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots) if r.routeable]
+    health = gateway_health(fleet.health_url)
+    receipt: dict[str, Any] = {
+        "operation": "sync_fleet",
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "dry_run": dry_run,
+        "proxy_base_url": fleet.proxy_base_url,
+        "health": health,
+        "model_count": len(records),
+        "model_ids_sample": [r["id"] for r in records[:10]],
+        "targets": [],
+    }
+    if not records:
+        receipt["ok"] = False
+        receipt["error"] = "no_routeable_exposed_models"
+    elif health.get("ok") is not True:
+        receipt["ok"] = False
+        receipt["error"] = "citadel_health_check_failed"
+    else:
+        receipt["targets"] = [sync_one_target(target, records, fleet, dry_run=dry_run) for target in fleet.targets]
+        receipt["ok"] = bool(receipt["targets"]) and all(t.get("ok") for t in receipt["targets"])
+    out = receipt_out or fleet.latest_receipt_path
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+    return receipt
