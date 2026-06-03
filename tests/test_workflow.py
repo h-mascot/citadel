@@ -347,8 +347,10 @@ class ServerCase(unittest.TestCase):
 
     def test_fleet_merge_shapes_cover_openclaw_and_hermes(self):
         provider={"api":"openai-completions","apiKey":"citadel-local","baseUrl":"http://x/v1","models":[{"id":"m"}]}
-        full=merge_openclaw_provider({"models":{"providers":{"old":{}}}}, provider)
+        full=merge_openclaw_provider({"models":{"providers":{"old":{}}},"agents":{"defaults":{"models":{"old/model":{}}}}}, provider)
         self.assertEqual(full["models"]["providers"]["citadel"]["baseUrl"], "http://x/v1")
+        self.assertIn("citadel/m", full["agents"]["defaults"]["models"])
+        self.assertIn("old/model", full["agents"]["defaults"]["models"])
         agent=merge_openclaw_provider({"providers":{"old":{}}}, provider)
         self.assertEqual(agent["providers"]["citadel"]["models"][0]["id"], "m")
         hermes=merge_hermes_provider({"providers":{"old":{}}}, {"base_url":"http://x/v1","api_key":"citadel-local","models":["m"]})

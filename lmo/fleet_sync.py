@@ -103,6 +103,21 @@ def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, An
         if not isinstance(providers, dict):
             raise ValueError("unsupported_openclaw_models_providers_shape")
         providers["citadel"] = provider_block
+        # Gateway model override policy is checked against agents.defaults.models,
+        # not just models.providers or the picker registry. Add Citadel refs there
+        # so `--gateway --model citadel/<model-id>` is allowed after restart.
+        agents = updated.setdefault("agents", {})
+        if not isinstance(agents, dict):
+            raise ValueError("unsupported_openclaw_agents_shape")
+        defaults = agents.setdefault("defaults", {})
+        if not isinstance(defaults, dict):
+            raise ValueError("unsupported_openclaw_agents_defaults_shape")
+        allowed_models = defaults.setdefault("models", {})
+        if not isinstance(allowed_models, dict):
+            raise ValueError("unsupported_openclaw_agents_defaults_models_shape")
+        for model in provider_block.get("models", []) or []:
+            if isinstance(model, dict) and model.get("id"):
+                allowed_models.setdefault(f"citadel/{model['id']}", {})
         return updated
     providers = updated.setdefault("providers", {})
     if not isinstance(providers, dict):
