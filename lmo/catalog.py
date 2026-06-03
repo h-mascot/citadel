@@ -211,9 +211,11 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
     endpoint_metadata = parse_models_metadata(payload or {})
     if error or payload is None:
         if endpoint.static_models:
+            allowed_models = set(endpoint.allowed_models)
+            static_models = [m for m in endpoint.static_models if not allowed_models or m in allowed_models]
             return [
                 _record(endpoint, model_id, policy, healthy=False, loaded=False, state="cold", error=error, now=now, model_roots=model_roots)
-                for model_id in endpoint.static_models
+                for model_id in static_models
             ]
         return [ModelRecord(
             id=f"{endpoint.name}:unreachable",
@@ -231,12 +233,17 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
             checked_at=now,
         )]
     discovered_ids = set(parse_models_payload(payload))
+    allowed_models = set(endpoint.allowed_models)
+    if allowed_models:
+        discovered_ids &= allowed_models
     records: list[ModelRecord] = [
         _record(endpoint, model_id, policy, healthy=True, loaded=True, state="ready", error=None, now=now, endpoint_metadata=endpoint_metadata.get(model_id), model_roots=model_roots)
         for model_id in sorted(discovered_ids)
     ]
     external_static_ready = bool(endpoint.auth_header or endpoint.api_key_env or endpoint.api_key_command)
     for model_id in endpoint.static_models:
+        if allowed_models and model_id not in allowed_models:
+            continue
         if model_id not in discovered_ids:
             records.append(_record(
                 endpoint,

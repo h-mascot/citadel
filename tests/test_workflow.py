@@ -144,6 +144,29 @@ class ServerCase(unittest.TestCase):
         self.assertEqual(records[0].state, "ready")
         self.assertTrue(records[0].healthy)
 
+    def test_allowed_models_filters_discovered_and_static_records(self):
+        records=discover_catalog([EndpointConfig(
+            name="pioneer",
+            base_url=self.base,
+            static_models=["static-extra", "hidden-static"],
+            allowed_models=["medium-model", "static-extra"],
+            auth_header=True,
+        )], {"default": Policy()})
+        self.assertEqual([r.id for r in records], ["pioneer/medium-model", "pioneer/static-extra"])
+        self.assertTrue(all(r.provider == "pioneer" for r in records))
+
+    def test_state_store_prunes_models_missing_from_latest_catalog(self):
+        store=StateStore(Path(self.tmp.name)/"state.sqlite")
+        try:
+            first=discover_catalog([EndpointConfig(name="fake", base_url=self.base)], {"default": Policy()})
+            store.save_catalog(first)
+            self.assertEqual({r["id"] for r in store.load_catalog()}, {"fake/tiny-model", "fake/medium-model"})
+            second=discover_catalog([EndpointConfig(name="fake", base_url=self.base, allowed_models=["medium-model"])], {"default": Policy()})
+            store.save_catalog(second)
+            self.assertEqual({r["id"] for r in store.load_catalog()}, {"fake/medium-model"})
+        finally:
+            store.close()
+
     def test_state_store_enforces_single_active_benchmark_lease(self):
         store=StateStore(Path(self.tmp.name)/"state.sqlite")
         first=store.acquire_lease("bench", "fake/tiny")

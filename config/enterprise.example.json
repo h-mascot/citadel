@@ -73,6 +73,7 @@
       "kind": "openai",
       "enabled": true,
       "static_models": ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "deepseek-ai/DeepSeek-V4-Flash"],
+      "allowed_models": ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "deepseek-ai/DeepSeek-V4-Flash"],
       "api_key_command": "ssh ada /home/henrymascot/clawd/scripts/pioneer-api-key-json.sh",
       "api_key_json_key": "PIONEER_API_KEY",
       "auth_header": true,

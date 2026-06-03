@@ -98,7 +98,13 @@ class StateStore:
 
     def save_catalog(self, records: list[ModelRecord]) -> None:
         now = time.time()
+        model_ids = {r.id for r in records}
         with self.conn:
+            if model_ids:
+                placeholders = ",".join("?" for _ in model_ids)
+                self.conn.execute(f"delete from model_snapshots where model_id not in ({placeholders})", tuple(model_ids))
+            else:
+                self.conn.execute("delete from model_snapshots")
             for r in records:
                 payload = r.to_dict()
                 existing = self._existing_payload(r.id)

@@ -13,6 +13,7 @@ class EndpointConfig:
     kind: str = "openai"
     enabled: bool = True
     static_models: list[str] = field(default_factory=list)
+    allowed_models: list[str] = field(default_factory=list)
     api_key_env: str | None = None
     api_key_command: str | None = None
     api_key_json_key: str | None = None
