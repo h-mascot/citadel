@@ -51,6 +51,25 @@ class Policy:
 
 
 @dataclass(frozen=True)
+class ModelAlias:
+    id: str
+    target: str
+    description: str = ""
+    expose: bool = True
+    fail_closed: bool = True
+
+
+@dataclass(frozen=True)
+class CanaryConfig:
+    id: str
+    model: str
+    prompt: str = "Reply exactly: CITADEL_OK"
+    expect_contains: str = "CITADEL_OK"
+    max_tokens: int = 64
+    timeout_seconds: float = 60.0
+
+
+@dataclass(frozen=True)
 class LMOConfig:
     state_path: Path
     receipt_dir: Path
@@ -59,6 +78,15 @@ class LMOConfig:
     ram_gate: dict[str, float]
     model_roots: list[Path]
     idle_reaper_interval_seconds: float = 30.0
+    max_body_bytes: int = 1_000_000
+    admin_api_key_env: str | None = None
+    proxy_api_key_env: str | None = None
+    model_aliases: dict[str, ModelAlias] = field(default_factory=dict)
+    trace_enabled: bool = True
+    trace_payload_hashes: bool = True
+    trace_retention_limit: int = 10_000
+    canaries: list[CanaryConfig] = field(default_factory=list)
+    canary_interval_seconds: float = 0.0
     openclaw_config_path: Path | None = None
     fleet_sync: dict[str, Any] = field(default_factory=dict)
 
@@ -69,6 +97,26 @@ def _expand_path(value: str | None, default: str) -> Path:
 
 def _optional_path(value: str | None) -> Path | None:
     return Path(value).expanduser() if value else None
+
+
+def _parse_aliases(raw: Any) -> dict[str, ModelAlias]:
+    aliases: dict[str, ModelAlias] = {}
+    for alias_id, value in (raw or {}).items():
+        if isinstance(value, str):
+            aliases[alias_id] = ModelAlias(id=alias_id, target=value)
+        elif isinstance(value, dict):
+            aliases[alias_id] = ModelAlias(id=alias_id, **{k: v for k, v in value.items() if k != "id"})
+    return aliases
+
+
+def _parse_canaries(raw: Any) -> list[CanaryConfig]:
+    canaries: list[CanaryConfig] = []
+    for idx, value in enumerate(raw or []):
+        if isinstance(value, str):
+            canaries.append(CanaryConfig(id=value, model=value))
+        elif isinstance(value, dict):
+            canaries.append(CanaryConfig(id=value.get("id") or value.get("model") or f"canary-{idx}", **{k: v for k, v in value.items() if k != "id"}))
+    return canaries
 
 
 def load_config(path: str | Path | None) -> LMOConfig:
@@ -89,6 +137,15 @@ def load_config(path: str | Path | None) -> LMOConfig:
         ram_gate=data.get("ram_gate", {"min_free_gb": 5.0, "warn_free_gb": 12.0}),
         model_roots=[Path(p).expanduser() for p in data.get("model_roots", [])],
         idle_reaper_interval_seconds=float(data.get("idle_reaper_interval_seconds", 30.0)),
+        max_body_bytes=int(data.get("max_body_bytes", 1_000_000)),
+        admin_api_key_env=data.get("admin_api_key_env"),
+        proxy_api_key_env=data.get("proxy_api_key_env"),
+        model_aliases=_parse_aliases(data.get("model_aliases") or data.get("aliases")),
+        trace_enabled=bool(data.get("trace_enabled", True)),
+        trace_payload_hashes=bool(data.get("trace_payload_hashes", True)),
+        trace_retention_limit=int(data.get("trace_retention_limit", 10_000)),
+        canaries=_parse_canaries(data.get("canaries")),
+        canary_interval_seconds=float(data.get("canary_interval_seconds", 0.0)),
         openclaw_config_path=_optional_path(data.get("openclaw_config_path")),
         fleet_sync=data.get("fleet_sync", {}) or {},
     )

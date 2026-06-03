@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
@@ -14,6 +16,7 @@ import urllib.error
 import urllib.request
 
 from lmo.catalog import ModelRecord, discover_catalog, parse_models_payload
+from lmo.auth import AuthCache
 from lmo.config import EndpointConfig, Policy, load_config
 from lmo.fleet_sync import merge_hermes_provider, merge_openclaw_provider, openclaw_provider_blocks, parse_fleet_sync_config, sync_fleet
 from lmo.server import create_server
@@ -24,6 +27,7 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
     gate_path: str | None = None
     last_headers: dict[str, str] = {}
     last_body: dict = {}
+    sleep_seconds: float = 0.0
 
     def log_message(self, *args):
         pass
@@ -44,6 +48,8 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
         body=json.loads(self.rfile.read(n).decode()) if n else {}
         type(self).last_headers = {k: v for k, v in self.headers.items()}
         type(self).last_body = body
+        if type(self).sleep_seconds:
+            time.sleep(type(self).sleep_seconds)
         if self.path == "/v1/chat/completions" and self.enabled():
             self._send({"id":"fake","choices":[{"message":{"role":"assistant","content":"ok:"+body.get("model","")}}]})
         elif self.path == "/v1/responses" and self.enabled():
@@ -108,6 +114,7 @@ class ServerCase(unittest.TestCase):
         FakeOpenAIHandler.gate_path = None
         FakeOpenAIHandler.last_headers = {}
         FakeOpenAIHandler.last_body = {}
+        FakeOpenAIHandler.sleep_seconds = 0.0
         self.fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAIHandler)
         self.fake_thread=threading.Thread(target=self.fake.serve_forever, daemon=True); self.fake_thread.start()
         self.base=f"http://127.0.0.1:{self.fake.server_port}/v1"
@@ -118,6 +125,7 @@ class ServerCase(unittest.TestCase):
         FakeOpenAIHandler.gate_path = None
         FakeOpenAIHandler.last_headers = {}
         FakeOpenAIHandler.last_body = {}
+        FakeOpenAIHandler.sleep_seconds = 0.0
 
     def test_parse_models_payload_accepts_openai_shapes(self):
         self.assertEqual(parse_models_payload({"data":[{"id":"b"},{"id":"a"},"c"]}), ["a","b","c"])
@@ -209,6 +217,57 @@ class ServerCase(unittest.TestCase):
         self.assertTrue(store.acquire_lease("other", "fake/tiny")["ok"])
         store.close()
 
+    def test_state_store_serializes_concurrent_benchmark_lease_acquisition(self):
+        store=StateStore(Path(self.tmp.name)/"state.sqlite")
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+                results=list(pool.map(lambda i: store.acquire_lease(f"holder-{i}", "fake/tiny"), range(20)))
+            self.assertEqual(sum(1 for r in results if r.get("ok")), 1)
+            self.assertEqual(sum(1 for r in results if not r.get("ok") and r.get("reason") == "lease_active"), 19)
+        finally:
+            store.close()
+
+    def test_auth_cache_singleflights_concurrent_secret_resolution(self):
+        count_path=Path(self.tmp.name)/"auth-count.txt"
+        secret_script=Path(self.tmp.name)/"slow-secret.py"
+        secret_script.write_text("""
+import json, os, time
+from pathlib import Path
+p=Path(__import__('sys').argv[1])
+time.sleep(0.15)
+with open(p, 'a') as f:
+    f.write(str(os.getpid()) + '\\n')
+print(json.dumps({'values': {'API_KEY': 'test-token'}}))
+""".strip())
+        endpoint=EndpointConfig(name="slow", base_url=self.base, api_key_command=f"{sys.executable} {secret_script} {count_path}", api_key_json_key="API_KEY", auth_header=True, auth_cache_ttl_seconds=60)
+        cache=AuthCache()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            keys=list(pool.map(lambda _: cache.resolve_api_key(endpoint), range(8)))
+        self.assertEqual(keys, ["test-token"] * 8)
+        self.assertEqual(len(count_path.read_text().splitlines()), 1)
+
+    def test_proxy_rejects_concurrent_requests_above_policy_limit(self):
+        FakeOpenAIHandler.sleep_seconds = 0.25
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":0}, "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True,"max_concurrent_requests":1}}}))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            def call(_):
+                req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        r.read(); return r.status
+                except urllib.error.HTTPError as exc:
+                    exc.read(); return exc.code
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                codes=list(pool.map(call, range(8)))
+            self.assertEqual(codes.count(200), 1, codes)
+            self.assertEqual(codes.count(429), 7, codes)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
     def _server_from_config(self, cfg_path: Path):
         cfg=load_config(cfg_path)
         store=StateStore(cfg.state_path)
@@ -246,6 +305,232 @@ class ServerCase(unittest.TestCase):
                 updated = store.get_model("fake/tiny-model")
             self.assertEqual(updated["active_requests"], 0)
             self.assertGreaterEqual(updated["request_count"], 2)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_config_parses_aliases_tracing_and_canaries(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(Path(self.tmp.name)/"state.sqlite"),
+            "model_aliases": {"citadel/code": {"target": "fake/tiny-model", "description": "code lane"}},
+            "trace_enabled": True,
+            "trace_retention_limit": 123,
+            "canary_interval_seconds": 0,
+            "canaries": [{"id": "frontier", "model": "citadel/code", "expect_contains": "ok:"}],
+        }))
+        cfg=load_config(cfg_path)
+        self.assertEqual(cfg.model_aliases["citadel/code"].target, "fake/tiny-model")
+        self.assertEqual(cfg.model_aliases["citadel/code"].description, "code lane")
+        self.assertEqual(cfg.trace_retention_limit, 123)
+        self.assertEqual(cfg.canaries[0].id, "frontier")
+        self.assertEqual(cfg.canaries[0].model, "citadel/code")
+
+    def test_alias_routes_through_target_and_records_hash_only_trace(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "model_aliases": {"citadel/code": {"target": "fake/tiny-model", "description": "code lane"}},
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            with urllib.request.urlopen(root+"/v1/models") as r:
+                models=json.loads(r.read().decode())["data"]
+            alias=next(m for m in models if m["id"] == "citadel/code")
+            self.assertTrue(alias["metadata"]["alias"])
+            self.assertEqual(alias["metadata"]["target"], "fake/tiny-model")
+            payload={"model":"citadel/code","messages":[{"role":"user","content":"secret prompt should not be stored"}]}
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json", "X-Citadel-Caller":"unit-test"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+                trace_id=r.headers.get("X-Citadel-Trace-Id")
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+            self.assertTrue(trace_id)
+            traces=store.recent_traces()
+            self.assertEqual(traces[0]["trace_id"], trace_id)
+            self.assertEqual(traces[0]["model_requested"], "citadel/code")
+            self.assertEqual(traces[0]["model_resolved"], "fake/tiny-model")
+            self.assertEqual(traces[0]["alias_target"], "fake/tiny-model")
+            self.assertEqual(traces[0]["caller"], "unit-test")
+            self.assertIn("prompt_hash", traces[0])
+            self.assertNotIn("secret prompt", json.dumps(traces[0]))
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_trace_save_failure_is_best_effort_and_does_not_leave_model_busy(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "model_aliases": {"citadel/fast": "fake/tiny-model"},
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"max_concurrent_requests": 1, "expose_to_openclaw":True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        def broken_save_trace(*args, **kwargs):
+            raise RuntimeError("sqlite temporarily unavailable")
+        store.save_trace = broken_save_trace  # type: ignore[method-assign]
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"citadel/fast","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+            updated=store.get_model("fake/tiny-model")
+            self.assertIsNotNone(updated)
+            assert updated is not None
+            self.assertEqual(updated["active_requests"], 0)
+            self.assertEqual(updated["state"], "idle")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_trace_payload_hashes_false_omits_prompt_and_response_hashes(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "trace_payload_hashes": False,
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"no hash please"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                json.loads(r.read().decode())
+            trace=store.recent_traces()[0]
+            self.assertEqual(trace["payload_mode"], "metadata_only")
+            self.assertNotIn("prompt_hash", trace)
+            self.assertNotIn("response_hash", trace)
+            self.assertNotIn("no hash please", json.dumps(trace))
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_admin_canary_run_updates_route_health_without_background_worker(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "model_aliases": {"citadel/fast": "fake/tiny-model"},
+            "canaries": [{"id": "fast", "model": "citadel/fast", "prompt": "hi", "expect_contains": "ok:tiny-model", "max_tokens": 16}],
+            "canary_interval_seconds": 0,
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            req=urllib.request.Request(root+"/admin/canaries/run", data=b"{}", headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["data"][0]["id"], "fast")
+            self.assertTrue(out["data"][0]["trace_id"])
+            health=store.route_health()
+            self.assertEqual(health[0]["route_id"], "fast")
+            self.assertTrue(health[0]["ok"])
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_configured_auth_fails_closed_when_env_token_missing(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        os.environ.pop("CITADEL_TEST_MISSING_TOKEN", None)
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":0}, "admin_api_key_env":"CITADEL_TEST_MISSING_TOKEN", "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/admin/status")
+            self.assertEqual(ctx.exception.code, 401)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_configured_admin_and_proxy_auth_require_bearer_token(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        os.environ["CITADEL_TEST_ADMIN_TOKEN"] = "admin-token"
+        os.environ["CITADEL_TEST_PROXY_TOKEN"] = "proxy-token"
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":0}, "admin_api_key_env":"CITADEL_TEST_ADMIN_TOKEN", "proxy_api_key_env":"CITADEL_TEST_PROXY_TOKEN", "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(root+"/admin/status")
+            self.assertEqual(ctx.exception.code, 401)
+            req=urllib.request.Request(root+"/admin/status", headers={"Authorization":"Bearer admin-token"})
+            with urllib.request.urlopen(req) as r:
+                self.assertEqual(json.loads(r.read().decode())["ok"], True)
+            payload={"model":"fake/tiny-model","messages":[{"role":"user","content":"hi"}]}
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 401)
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json", "Authorization":"Bearer proxy-token"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+            os.environ.pop("CITADEL_TEST_ADMIN_TOKEN", None)
+            os.environ.pop("CITADEL_TEST_PROXY_TOKEN", None)
+
+    def test_proxy_returns_structured_errors_for_invalid_and_oversized_bodies(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":0}, "max_body_bytes":20, "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            bad=urllib.request.Request(root+"/v1/chat/completions", data=b"{not-json", headers={"Content-Type":"application/json"}, method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad)
+            self.assertEqual(ctx.exception.code, 400)
+            self.assertEqual(json.loads(ctx.exception.read().decode())["error"]["type"], "invalid_json")
+            big=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"this body is too large"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(big)
+            self.assertEqual(ctx.exception.code, 413)
+            self.assertEqual(json.loads(ctx.exception.read().decode())["error"]["type"], "body_too_large")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_endpoint_api_key_does_not_send_auth_header_unless_enabled(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        secret_script=Path(self.tmp.name)/"secret.py"
+        secret_script.write_text("import sys; print('should-not-run', file=sys.stderr); raise SystemExit(9)")
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":0}, "endpoints":[{"name":"fake","base_url":self.base,"enabled":True,"api_key_command": f"{sys.executable} {secret_script}","auth_header":False}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+            self.assertIsNone(FakeOpenAIHandler.last_headers.get("Authorization"))
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_auth_errors_are_redacted_from_catalog_state(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        secret_script=Path(self.tmp.name)/"bad-secret.py"
+        secret_script.write_text("import sys; print('SECRET=abc123', file=sys.stderr); raise SystemExit(7)")
+        cfg_path.write_text(json.dumps({"state_path": str(state_path), "ram_gate":{"min_free_gb":0}, "endpoints":[{"name":"fake","base_url":self.base,"enabled":True,"api_key_command": f"{sys.executable} {secret_script}","api_key_json_key":"API_KEY","auth_header":True}], "policies":{"default":{"expose_to_openclaw":True}}}))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            errors=json.dumps(store.load_catalog())
+            self.assertIn("api_key_command_failed:7", errors)
+            self.assertNotIn("abc123", errors)
+            self.assertNotIn("SECRET", errors)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 

@@ -58,6 +58,44 @@
     "min_free_gb": 5,
     "warn_free_gb": 12
   },
+  "trace_enabled": true,
+  "trace_payload_hashes": true,
+  "trace_retention_limit": 10000,
+  "model_aliases": {
+    "citadel/frontier": {
+      "target": "azure-openai-responses/gpt-5.5",
+      "description": "Default high-quality frontier lane for Enterprise Crew work"
+    },
+    "citadel/code": {
+      "target": "azure-openai-responses/gpt-5.3-codex",
+      "description": "Code-specialized lane; callers can swap centrally without agent config churn"
+    },
+    "citadel/fast": {
+      "target": "azure-openai-responses/gpt-5.4-mini",
+      "description": "Lower-latency everyday lane"
+    },
+    "citadel/reviewer": {
+      "target": "azure-openai-responses/gpt-5.5",
+      "description": "Strict review lane with trace receipts"
+    }
+  },
+  "canary_interval_seconds": 0,
+  "canaries": [
+    {
+      "id": "frontier",
+      "model": "citadel/frontier",
+      "prompt": "Reply exactly: CITADEL_OK",
+      "expect_contains": "CITADEL_OK",
+      "max_tokens": 64
+    },
+    {
+      "id": "code",
+      "model": "citadel/code",
+      "prompt": "Reply exactly: CITADEL_OK",
+      "expect_contains": "CITADEL_OK",
+      "max_tokens": 64
+    }
+  ],
   "model_roots": [
     "/Users/enterprise/models",
     "/Users/enterprise/omlx-models"

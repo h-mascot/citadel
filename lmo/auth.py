@@ -32,9 +32,14 @@ def resolve_api_key(endpoint: EndpointConfig) -> str | None:
             return value
     if not endpoint.api_key_command:
         return None
-    proc = subprocess.run(endpoint.api_key_command, shell=True, text=True, capture_output=True, timeout=15, check=False)
+    try:
+        proc = subprocess.run(endpoint.api_key_command, shell=True, text=True, capture_output=True, timeout=15, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("api_key_command_timeout") from exc
+    except Exception as exc:
+        raise RuntimeError(f"api_key_command_error:{type(exc).__name__}") from exc
     if proc.returncode != 0:
-        raise RuntimeError(f"api_key_command_failed:{proc.returncode}:{proc.stderr.strip()[:200]}")
+        raise RuntimeError(f"api_key_command_failed:{proc.returncode}")
     raw = proc.stdout.strip()
     if not raw:
         return None
@@ -52,11 +57,12 @@ def resolve_api_key(endpoint: EndpointConfig) -> str | None:
 
 def auth_headers(endpoint: EndpointConfig) -> dict[str, str]:
     headers = dict(endpoint.headers)
+    if not (endpoint.auth_header and endpoint.auth_header_name):
+        return headers
     key = resolve_api_key(endpoint)
     if not key:
         return headers
-    if endpoint.auth_header_name:
-        headers[endpoint.auth_header_name] = f"{endpoint.auth_header_prefix}{key}"
+    headers[endpoint.auth_header_name] = f"{endpoint.auth_header_prefix}{key}"
     return headers
 
 
@@ -72,6 +78,7 @@ class AuthCache:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._keys: dict[tuple[str, str | None, str | None, str | None], tuple[float, str | None]] = {}
+        self._key_locks: dict[tuple[str, str | None, str | None, str | None], threading.Lock] = {}
 
     def _cache_key(self, endpoint: EndpointConfig) -> tuple[str, str | None, str | None, str | None]:
         return (endpoint.name, endpoint.api_key_env, endpoint.api_key_command, endpoint.api_key_json_key)
@@ -86,15 +93,24 @@ class AuthCache:
             cached = self._keys.get(cache_key)
             if cached and cached[0] > now:
                 return cached[1]
-        key = resolve_api_key(endpoint)
-        with self._lock:
-            self._keys[cache_key] = (time.time() + ttl, key)
-        return key
+            key_lock = self._key_locks.setdefault(cache_key, threading.Lock())
+        with key_lock:
+            now = time.time()
+            with self._lock:
+                cached = self._keys.get(cache_key)
+                if cached and cached[0] > now:
+                    return cached[1]
+            key = resolve_api_key(endpoint)
+            with self._lock:
+                self._keys[cache_key] = (time.time() + ttl, key)
+            return key
 
     def auth_headers(self, endpoint: EndpointConfig) -> dict[str, str]:
         headers = dict(endpoint.headers)
+        if not (endpoint.auth_header and endpoint.auth_header_name):
+            return headers
         key = self.resolve_api_key(endpoint)
-        if key and endpoint.auth_header_name:
+        if key:
             headers[endpoint.auth_header_name] = f"{endpoint.auth_header_prefix}{key}"
         return headers
 

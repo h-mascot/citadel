@@ -39,6 +39,33 @@ create table if not exists receipts (
   kind text not null,
   payload text not null
 );
+create table if not exists traces (
+  trace_id text primary key,
+  ts real not null,
+  caller text,
+  path text not null,
+  model_requested text,
+  model_resolved text,
+  upstream_model text,
+  status integer,
+  latency_ms integer,
+  ok integer not null,
+  error_type text,
+  prompt_hash text,
+  response_hash text,
+  input_tokens integer,
+  output_tokens integer,
+  payload text not null
+);
+create index if not exists idx_traces_ts on traces(ts desc);
+create index if not exists idx_traces_model_requested on traces(model_requested);
+create table if not exists route_health (
+  route_id text primary key,
+  ts real not null,
+  ok integer not null,
+  latency_ms integer,
+  payload text not null
+);
 """
 
 RUNTIME_FIELDS = {
@@ -82,15 +109,73 @@ class StateStore:
             return [{"id": r["id"], "ts": r["ts"], "kind": r["kind"], "payload": json.loads(r["payload"])} for r in rows]
 
     def save_receipt(self, kind: str, payload: dict[str, Any]) -> str:
-        receipt_id = payload.get("receipt_id") or str(uuid.uuid4())
-        payload = {**payload, "receipt_id": receipt_id}
-        self.conn.execute(
-            "insert or replace into receipts (receipt_id, ts, kind, payload) values (?, ?, ?, ?)",
-            (receipt_id, time.time(), kind, json.dumps(payload, sort_keys=True)),
-        )
-        self.conn.commit()
-        self.record_event("receipt_saved", {"kind": kind, "receipt_id": receipt_id})
-        return receipt_id
+        with self._lock:
+            receipt_id = payload.get("receipt_id") or str(uuid.uuid4())
+            payload = {**payload, "receipt_id": receipt_id}
+            self.conn.execute(
+                "insert or replace into receipts (receipt_id, ts, kind, payload) values (?, ?, ?, ?)",
+                (receipt_id, time.time(), kind, json.dumps(payload, sort_keys=True)),
+            )
+            self.conn.commit()
+            self.record_event("receipt_saved", {"kind": kind, "receipt_id": receipt_id})
+            return receipt_id
+
+    def save_trace(self, trace: dict[str, Any], retention_limit: int = 10_000) -> str:
+        with self._lock:
+            trace_id = str(trace["trace_id"])
+            payload = dict(trace)
+            ts = float(payload.get("ts") or time.time())
+            usage_obj = payload.get("usage")
+            usage = usage_obj if isinstance(usage_obj, dict) else {}
+            self.conn.execute(
+                """insert or replace into traces
+                (trace_id, ts, caller, path, model_requested, model_resolved, upstream_model, status, latency_ms, ok, error_type, prompt_hash, response_hash, input_tokens, output_tokens, payload)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    trace_id,
+                    ts,
+                    payload.get("caller"),
+                    payload.get("path") or "",
+                    payload.get("model_requested"),
+                    payload.get("model_resolved"),
+                    payload.get("upstream_model"),
+                    payload.get("status"),
+                    payload.get("latency_ms"),
+                    1 if payload.get("ok") else 0,
+                    payload.get("error_type"),
+                    payload.get("prompt_hash"),
+                    payload.get("response_hash"),
+                    usage.get("input_tokens") or usage.get("prompt_tokens"),
+                    usage.get("output_tokens") or usage.get("completion_tokens"),
+                    json.dumps(payload, sort_keys=True),
+                ),
+            )
+            if retention_limit > 0:
+                self.conn.execute(
+                    "delete from traces where trace_id not in (select trace_id from traces order by ts desc limit ?)",
+                    (retention_limit,),
+                )
+            self.conn.commit()
+            return trace_id
+
+    def recent_traces(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute("select payload from traces order by ts desc limit ?", (limit,)).fetchall()
+            return [json.loads(row["payload"]) for row in rows]
+
+    def save_route_health(self, route_id: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            data = {**payload, "route_id": route_id}
+            self.conn.execute(
+                "insert or replace into route_health (route_id, ts, ok, latency_ms, payload) values (?, ?, ?, ?, ?)",
+                (route_id, float(data.get("ts") or time.time()), 1 if data.get("ok") else 0, data.get("latency_ms"), json.dumps(data, sort_keys=True)),
+            )
+            self.conn.commit()
+
+    def route_health(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute("select payload from route_health order by ts desc").fetchall()
+            return [json.loads(row["payload"]) for row in rows]
 
     def _existing_payload(self, model_id: str) -> dict[str, Any] | None:
         row = self.conn.execute("select payload from model_snapshots where model_id=?", (model_id,)).fetchone()
@@ -99,7 +184,7 @@ class StateStore:
     def save_catalog(self, records: list[ModelRecord]) -> None:
         now = time.time()
         model_ids = {r.id for r in records}
-        with self.conn:
+        with self._lock, self.conn:
             if model_ids:
                 placeholders = ",".join("?" for _ in model_ids)
                 self.conn.execute(f"delete from model_snapshots where model_id not in ({placeholders})", tuple(model_ids))
@@ -129,39 +214,49 @@ class StateStore:
         self.record_event("catalog_saved", {"count": len(records)})
 
     def load_catalog(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute("select payload from model_snapshots order by model_id").fetchall()
-        return [json.loads(row["payload"]) for row in rows]
+        with self._lock:
+            rows = self.conn.execute("select payload from model_snapshots order by model_id").fetchall()
+            return [json.loads(row["payload"]) for row in rows]
 
     def get_model(self, model_id: str) -> dict[str, Any] | None:
-        return self._existing_payload(model_id)
+        with self._lock:
+            return self._existing_payload(model_id)
 
     def update_model_payload(self, model_id: str, **fields: Any) -> dict[str, Any] | None:
-        payload = self._existing_payload(model_id)
-        if not payload:
-            return None
-        payload.update(fields)
-        payload["checked_at"] = time.time()
-        self.conn.execute(
-            "update model_snapshots set payload=?, checked_at=? where model_id=?",
-            (json.dumps(payload, sort_keys=True), payload["checked_at"], model_id),
-        )
-        self.conn.commit()
-        self.record_event("model_state_updated", {"model_id": model_id, "fields": sorted(fields)})
-        return payload
-
-    def begin_request(self, model_id: str) -> dict[str, Any] | None:
         with self._lock:
             payload = self._existing_payload(model_id)
             if not payload:
                 return None
+            payload.update(fields)
+            payload["checked_at"] = time.time()
+            self.conn.execute(
+                "update model_snapshots set payload=?, checked_at=? where model_id=?",
+                (json.dumps(payload, sort_keys=True), payload["checked_at"], model_id),
+            )
+            self.conn.commit()
+            self.record_event("model_state_updated", {"model_id": model_id, "fields": sorted(fields)})
+            return payload
+
+    def try_begin_request(self, model_id: str, max_concurrent_requests: int) -> dict[str, Any]:
+        with self._lock:
+            payload = self._existing_payload(model_id)
+            if not payload:
+                return {"ok": False, "reason": "model_not_found"}
+            active_before = int(payload.get("active_requests", 0) or 0)
+            if active_before >= max_concurrent_requests:
+                return {"ok": False, "reason": "model_busy", "active_requests": active_before, "max_concurrent_requests": max_concurrent_requests, "payload": payload}
             now = time.time()
-            active = int(payload.get("active_requests", 0) or 0) + 1
+            active = active_before + 1
             count = int(payload.get("request_count", 0) or 0) + 1
             payload.update({"active_requests": active, "request_count": count, "last_request_started_at": now, "state": "busy"})
             self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
             self.conn.commit()
             self.record_event("request_started", {"model_id": model_id, "active_requests": active})
-            return payload
+            return {"ok": True, "payload": payload}
+
+    def begin_request(self, model_id: str) -> dict[str, Any] | None:
+        result = self.try_begin_request(model_id, 10**9)
+        return result.get("payload") if result.get("ok") else None
 
     def end_request(self, model_id: str, *, ok: bool, error: str | None = None) -> dict[str, Any] | None:
         with self._lock:
@@ -208,41 +303,47 @@ class StateStore:
         return candidates
 
     def active_lease(self, now: float | None = None) -> dict[str, Any] | None:
-        now = now or time.time()
-        row = self.conn.execute(
-            "select * from benchmark_leases where released_at is null and expires_at > ? order by acquired_at asc limit 1",
-            (now,),
-        ).fetchone()
-        return dict(row) if row else None
+        with self._lock:
+            now = now or time.time()
+            row = self.conn.execute(
+                "select * from benchmark_leases where released_at is null and expires_at > ? order by acquired_at asc limit 1",
+                (now,),
+            ).fetchone()
+            return dict(row) if row else None
 
     def acquire_lease(self, holder: str, model_id: str | None = None, ttl_seconds: int = 3600) -> dict[str, Any]:
-        now = time.time()
-        existing = self.active_lease(now)
-        if existing:
-            return {"ok": False, "reason": "lease_active", "lease": existing}
-        lease = {
-            "lease_id": str(uuid.uuid4()),
-            "holder": holder,
-            "model_id": model_id,
-            "acquired_at": now,
-            "expires_at": now + ttl_seconds,
-            "released_at": None,
-        }
-        self.conn.execute(
-            "insert into benchmark_leases (lease_id, holder, model_id, acquired_at, expires_at, released_at) values (?, ?, ?, ?, ?, ?)",
-            (lease["lease_id"], holder, model_id, lease["acquired_at"], lease["expires_at"], None),
-        )
-        self.conn.commit()
-        self.record_event("lease_acquired", lease)
-        return {"ok": True, "lease": lease}
+        with self._lock:
+            now = time.time()
+            row = self.conn.execute(
+                "select * from benchmark_leases where released_at is null and expires_at > ? order by acquired_at asc limit 1",
+                (now,),
+            ).fetchone()
+            if row:
+                return {"ok": False, "reason": "lease_active", "lease": dict(row)}
+            lease = {
+                "lease_id": str(uuid.uuid4()),
+                "holder": holder,
+                "model_id": model_id,
+                "acquired_at": now,
+                "expires_at": now + ttl_seconds,
+                "released_at": None,
+            }
+            self.conn.execute(
+                "insert into benchmark_leases (lease_id, holder, model_id, acquired_at, expires_at, released_at) values (?, ?, ?, ?, ?, ?)",
+                (lease["lease_id"], holder, model_id, lease["acquired_at"], lease["expires_at"], None),
+            )
+            self.conn.commit()
+            self.record_event("lease_acquired", lease)
+            return {"ok": True, "lease": lease}
 
     def release_lease(self, lease_id: str) -> dict[str, Any]:
-        now = time.time()
-        cur = self.conn.execute(
-            "update benchmark_leases set released_at=? where lease_id=? and released_at is null",
-            (now, lease_id),
-        )
-        self.conn.commit()
-        ok = cur.rowcount == 1
-        self.record_event("lease_released" if ok else "lease_release_miss", {"lease_id": lease_id})
-        return {"ok": ok, "lease_id": lease_id}
+        with self._lock:
+            now = time.time()
+            cur = self.conn.execute(
+                "update benchmark_leases set released_at=? where lease_id=? and released_at is null",
+                (now, lease_id),
+            )
+            self.conn.commit()
+            ok = cur.rowcount == 1
+            self.record_event("lease_released" if ok else "lease_release_miss", {"lease_id": lease_id})
+            return {"ok": ok, "lease_id": lease_id}
