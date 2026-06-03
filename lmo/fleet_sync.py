@@ -68,13 +68,6 @@ def openclaw_model_block(record: dict[str, Any]) -> dict[str, Any]:
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
         "contextWindow": context_window,
         "maxTokens": min(max_tokens, context_window),
-        "metadata": {
-            "source": "citadel",
-            "routeProvider": record.get("provider"),
-            "routeModel": record.get("route_model"),
-            "contextSource": record.get("context_source"),
-            "maxOutputSource": record.get("max_output_source"),
-        },
     }
 
 
