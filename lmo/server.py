@@ -7,10 +7,10 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from .catalog import discover_catalog
-from .auth import auth_headers
+from .auth import auth_headers, resolve_api_key
 from .config import EndpointConfig, LMOConfig, Policy
 from .fleet_sync import parse_fleet_sync_config, read_latest_fleet_receipt
 from .ram import evaluate_ram_gate, macos_memory_status
@@ -108,6 +108,78 @@ def _model_object(record: dict[str, Any]) -> dict[str, Any]:
         "maxTokens": record.get("max_output_tokens"),
         "metadata": metadata,
     }
+
+
+def _message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, dict):
+                if part.get("type") in {"text", "input_text", None} and part.get("text") is not None:
+                    parts.append(str(part.get("text")))
+                elif part.get("content") is not None:
+                    parts.append(str(part.get("content")))
+            elif part is not None:
+                parts.append(str(part))
+        return "\n".join(parts)
+    return "" if content is None else str(content)
+
+
+def _chat_text(body: dict[str, Any]) -> str:
+    chunks = []
+    for message in body.get("messages") or []:
+        if isinstance(message, dict):
+            role = message.get("role") or "user"
+            text = _message_text(message.get("content"))
+            if text:
+                chunks.append(f"{role}: {text}")
+    return "\n".join(chunks)
+
+
+def _openai_chat_response(record: dict[str, Any], content: str, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "id": f"citadel-{int(time.time() * 1000)}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": record["route_model"],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+        "usage": usage or {},
+    }
+
+
+def _extract_responses_text(payload: dict[str, Any]) -> str:
+    if isinstance(payload.get("output_text"), str):
+        return payload["output_text"]
+    texts: list[str] = []
+    for item in payload.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        for part in item.get("content") or []:
+            if isinstance(part, dict):
+                text = part.get("text") or part.get("output_text")
+                if text:
+                    texts.append(str(text))
+    return "".join(texts)
+
+
+def _extract_google_text(payload: dict[str, Any]) -> str:
+    texts: list[str] = []
+    for cand in payload.get("candidates") or []:
+        content = cand.get("content") if isinstance(cand, dict) else None
+        for part in (content or {}).get("parts") or []:
+            if isinstance(part, dict) and part.get("text") is not None:
+                texts.append(str(part.get("text")))
+    return "".join(texts)
+
+
+def _extract_anthropic_text(payload: dict[str, Any]) -> str:
+    texts: list[str] = []
+    for part in payload.get("content") or []:
+        if isinstance(part, dict) and part.get("text") is not None:
+            texts.append(str(part.get("text")))
+    return "".join(texts)
 
 
 class LMOHandler(BaseHTTPRequestHandler):
@@ -308,20 +380,97 @@ class LMOHandler(BaseHTTPRequestHandler):
         error: str | None = None
         try:
             endpoint = self._endpoint_for(record)
-            upstream_body = self._prepare_upstream_body(body, record, endpoint)
-            url = record["endpoint"].rstrip("/") + "/" + upstream_path
+            kind = (endpoint.kind if endpoint else "openai").lower()
             headers = {"Content-Type": "application/json"}
             if endpoint:
                 headers.update(auth_headers(endpoint))
-            req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
-                response = r.read()
-                ok = 200 <= r.status < 300
-                self.send_response(r.status)
-                self.send_header("Content-Type", r.headers.get("Content-Type", "application/json"))
-                self.send_header("Content-Length", str(len(response)))
-                self.end_headers()
-                self.wfile.write(response)
+            if kind in {"openai-responses", "azure-openai-responses"}:
+                input_messages = []
+                for message in body.get("messages") or []:
+                    if isinstance(message, dict):
+                        role = "system" if message.get("role") == "developer" else message.get("role", "user")
+                        input_messages.append({"role": role, "content": _message_text(message.get("content"))})
+                upstream_body: dict[str, Any] = {"model": record["route_model"], "input": input_messages or _chat_text(body)}
+                if body.get("max_tokens") is not None:
+                    upstream_body["max_output_tokens"] = body.get("max_tokens")
+                if body.get("temperature") is not None and not (endpoint and (endpoint.compat.get("supportsTemperature") is False or endpoint.compat.get("supports_temperature") is False)):
+                    upstream_body["temperature"] = body.get("temperature")
+                if endpoint and endpoint.params:
+                    upstream_body = {**endpoint.params, **upstream_body}
+                url = record["endpoint"].rstrip("/") + "/responses"
+                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                    payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+                response_obj = _openai_chat_response(record, _extract_responses_text(payload), payload.get("usage") or {})
+                ok = True
+                _json_response(self, 200, response_obj)
+            elif kind == "google-generative-ai":
+                key = resolve_api_key(endpoint) if endpoint else None
+                if not key:
+                    raise RuntimeError("missing_google_api_key")
+                contents = []
+                system_parts = []
+                for message in body.get("messages") or []:
+                    if not isinstance(message, dict):
+                        continue
+                    role = message.get("role", "user")
+                    text = _message_text(message.get("content"))
+                    if role in {"system", "developer"}:
+                        system_parts.append({"text": text})
+                    elif text:
+                        contents.append({"role": "model" if role == "assistant" else "user", "parts": [{"text": text}]})
+                upstream_body: dict[str, Any] = {"contents": contents or [{"role": "user", "parts": [{"text": _chat_text(body)}]}]}
+                if system_parts:
+                    upstream_body["systemInstruction"] = {"parts": system_parts}
+                generation_config: dict[str, Any] = {}
+                if body.get("max_tokens") is not None:
+                    generation_config["maxOutputTokens"] = body.get("max_tokens")
+                if body.get("temperature") is not None:
+                    generation_config["temperature"] = body.get("temperature")
+                if generation_config:
+                    upstream_body["generationConfig"] = generation_config
+                url = record["endpoint"].rstrip("/") + f"/models/{record['route_model']}:generateContent?" + urlencode({"key": key})
+                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                    payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+                ok = True
+                _json_response(self, 200, _openai_chat_response(record, _extract_google_text(payload), payload.get("usageMetadata") or {}))
+            elif kind == "anthropic-messages":
+                messages = []
+                system_text = []
+                for message in body.get("messages") or []:
+                    if not isinstance(message, dict):
+                        continue
+                    role = message.get("role", "user")
+                    text = _message_text(message.get("content"))
+                    if role in {"system", "developer"}:
+                        system_text.append(text)
+                    elif text:
+                        messages.append({"role": "assistant" if role == "assistant" else "user", "content": text})
+                upstream_body = {"model": record["route_model"], "messages": messages or [{"role": "user", "content": _chat_text(body)}], "max_tokens": int(body.get("max_tokens") or 1024)}
+                if system_text:
+                    upstream_body["system"] = "\n".join(system_text)
+                if body.get("temperature") is not None:
+                    upstream_body["temperature"] = body.get("temperature")
+                url_base = record["endpoint"].rstrip("/")
+                url = url_base + ("/messages" if url_base.endswith("/v1") else "/v1/messages")
+                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                    payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+                ok = True
+                _json_response(self, 200, _openai_chat_response(record, _extract_anthropic_text(payload), payload.get("usage") or {}))
+            else:
+                upstream_body = self._prepare_upstream_body(body, record, endpoint)
+                url = record["endpoint"].rstrip("/") + "/" + upstream_path
+                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                    response = r.read()
+                    ok = 200 <= r.status < 300
+                    self.send_response(r.status)
+                    self.send_header("Content-Type", r.headers.get("Content-Type", "application/json"))
+                    self.send_header("Content-Length", str(len(response)))
+                    self.end_headers()
+                    self.wfile.write(response)
         except urllib.error.HTTPError as exc:
             response = exc.read()
             error = f"HTTPError:{exc.code}"

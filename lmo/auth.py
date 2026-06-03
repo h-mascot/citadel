@@ -49,9 +49,10 @@ def resolve_api_key(endpoint: EndpointConfig) -> str | None:
 
 
 def auth_headers(endpoint: EndpointConfig) -> dict[str, str]:
+    headers = dict(endpoint.headers)
     key = resolve_api_key(endpoint)
     if not key:
-        return {}
-    if endpoint.auth_header:
-        return {"Authorization": f"Bearer {key}"}
-    return {"Authorization": f"Bearer {key}"}
+        return headers
+    if endpoint.auth_header_name:
+        headers[endpoint.auth_header_name] = f"{endpoint.auth_header_prefix}{key}"
+    return headers

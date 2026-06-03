@@ -198,6 +198,23 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
         return _discover_ollama_endpoint(endpoint, policy, model_roots)
 
     now = time.time()
+    if endpoint.static_only:
+        external_static_ready = bool(endpoint.auth_header or endpoint.api_key_env or endpoint.api_key_command)
+        return [
+            _record(
+                endpoint,
+                model_id,
+                policy,
+                healthy=external_static_ready,
+                loaded=external_static_ready,
+                state="ready" if external_static_ready else "cold",
+                error=None if external_static_ready else "static_only_missing_auth",
+                now=now,
+                model_roots=model_roots,
+            )
+            for model_id in endpoint.static_models
+            if not endpoint.allowed_models or model_id in set(endpoint.allowed_models)
+        ]
     url = endpoint.base_url.rstrip("/") + "/models"
     try:
         headers = auth_headers(endpoint)

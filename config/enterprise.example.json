@@ -54,35 +54,186 @@
       }
     ]
   },
-  "ram_gate": {"min_free_gb": 5, "warn_free_gb": 12},
-  "model_roots": ["/Users/enterprise/models", "/Users/enterprise/omlx-models"],
+  "ram_gate": {
+    "min_free_gb": 5,
+    "warn_free_gb": 12
+  },
+  "model_roots": [
+    "/Users/enterprise/models",
+    "/Users/enterprise/omlx-models"
+  ],
   "endpoints": [
-    {"name": "omlx", "base_url": "http://127.0.0.1:18000/v1", "kind": "openai", "enabled": true},
-    {"name": "vmlx", "base_url": "http://127.0.0.1:18080/v1", "kind": "openai", "enabled": true},
+    {
+      "name": "omlx",
+      "base_url": "http://127.0.0.1:18000/v1",
+      "kind": "openai",
+      "enabled": true
+    },
+    {
+      "name": "vmlx",
+      "base_url": "http://127.0.0.1:18080/v1",
+      "kind": "openai",
+      "enabled": true
+    },
     {
       "name": "rapid-mlx",
       "base_url": "http://127.0.0.1:18083/v1",
       "kind": "openai",
       "enabled": true,
-      "static_models": ["qwen35-2b-mlx4"]
+      "static_models": [
+        "qwen35-2b-mlx4"
+      ]
     },
-    {"name": "ollama", "base_url": "http://127.0.0.1:11434/v1", "kind": "ollama", "enabled": true},
+    {
+      "name": "ollama",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "kind": "ollama",
+      "enabled": true
+    },
+    {
+      "name": "azure-openai-responses",
+      "base_url": "https://henry-keys-eastus2-2e652.openai.azure.com/openai/v1",
+      "kind": "azure-openai-responses",
+      "enabled": true,
+      "static_only": true,
+      "static_models": [
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.4-pro",
+        "gpt-5.4-mini",
+        "gpt-5.3-codex"
+      ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh azure-openai-responses AZURE_OPENAI_API_KEY",
+      "api_key_json_key": "AZURE_OPENAI_API_KEY",
+      "auth_header": true,
+      "auth_header_name": "api-key",
+      "auth_header_prefix": "",
+      "params": {
+        "store": false
+      },
+      "compat": {
+        "supportsTemperature": false
+      }
+    },
+    {
+      "name": "zai",
+      "base_url": "https://api.z.ai/api/coding/paas/v4",
+      "kind": "openai",
+      "enabled": true,
+      "static_only": true,
+      "static_models": [
+        "glm-5.1",
+        "glm-5",
+        "glm-4.7",
+        "glm-5-turbo"
+      ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh zai GLM_API_KEY",
+      "api_key_json_key": "GLM_API_KEY",
+      "auth_header": true,
+      "headers": {
+        "Accept-Language": "en-US,en"
+      }
+    },
+    {
+      "name": "kimi-code",
+      "base_url": "https://api.kimi.com/coding/v1",
+      "kind": "openai",
+      "enabled": true,
+      "static_only": true,
+      "static_models": [
+        "kimi-for-coding"
+      ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh kimi-code KIMI_API_KEY",
+      "api_key_json_key": "KIMI_API_KEY",
+      "auth_header": true,
+      "headers": {
+        "User-Agent": "KimiCLI/0.77"
+      },
+      "compat": {
+        "supportsDeveloperRole": false
+      }
+    },
+    {
+      "name": "google",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "kind": "google-generative-ai",
+      "enabled": true,
+      "static_only": true,
+      "static_models": [
+        "gemini-3.1-pro-preview",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash"
+      ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh GOOGLE_API_KEY",
+      "api_key_json_key": "GOOGLE_API_KEY",
+      "auth_header_name": ""
+    },
+    {
+      "name": "xai",
+      "base_url": "https://api.x.ai/v1",
+      "kind": "openai",
+      "enabled": true,
+      "static_only": true,
+      "static_models": [
+        "grok-3",
+        "grok-3-fast"
+      ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh xai XAI_API_KEY",
+      "api_key_json_key": "XAI_API_KEY",
+      "auth_header": true
+    },
+    {
+      "name": "minimax",
+      "base_url": "https://api.minimax.io/anthropic",
+      "kind": "anthropic-messages",
+      "enabled": true,
+      "static_only": true,
+      "static_models": [
+        "MiniMax-M3",
+        "MiniMax-M2.5"
+      ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh minimax MINIMAX_API_KEY",
+      "api_key_json_key": "MINIMAX_API_KEY",
+      "auth_header": true
+    },
     {
       "name": "pioneer",
       "base_url": "https://api.pioneer.ai/v1",
       "kind": "openai",
       "enabled": true,
-      "static_models": ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "deepseek-ai/DeepSeek-V4-Flash"],
-      "allowed_models": ["claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "deepseek-ai/DeepSeek-V4-Flash"],
+      "static_models": [
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "deepseek-ai/DeepSeek-V4-Flash"
+      ],
+      "allowed_models": [
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "deepseek-ai/DeepSeek-V4-Flash"
+      ],
       "api_key_command": "ssh ada /home/henrymascot/clawd/scripts/pioneer-api-key-json.sh",
       "api_key_json_key": "PIONEER_API_KEY",
       "auth_header": true,
-      "params": {"store": false},
-      "compat": {"requiresStringContent": true, "strictMessageKeys": true, "supportsDeveloperRole": false}
+      "params": {
+        "store": false
+      },
+      "compat": {
+        "requiresStringContent": true,
+        "strictMessageKeys": true,
+        "supportsDeveloperRole": false
+      }
     }
   ],
   "policies": {
-    "default": {"idle_ttl_seconds": 1200, "max_concurrent_requests": 1, "benchmark_eligible": false, "expose_to_openclaw": false},
+    "default": {
+      "idle_ttl_seconds": 1200,
+      "max_concurrent_requests": 1,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false
+    },
     "omlx": {
       "idle_ttl_seconds": 1200,
       "max_concurrent_requests": 1,
@@ -131,6 +282,72 @@
       "expose_to_openclaw": true,
       "context_window": 200000,
       "max_output_tokens": 16384,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "azure-openai-responses": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 1000000,
+      "max_output_tokens": 70000,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "zai": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 128000,
+      "max_output_tokens": 16384,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "kimi-code": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 262144,
+      "max_output_tokens": 32768,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "google": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "xai": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 131072,
+      "max_output_tokens": 131072,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "minimax": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 1000000,
+      "max_output_tokens": 8192,
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120
     }

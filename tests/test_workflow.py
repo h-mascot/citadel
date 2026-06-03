@@ -46,6 +46,10 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
         type(self).last_body = body
         if self.path == "/v1/chat/completions" and self.enabled():
             self._send({"id":"fake","choices":[{"message":{"role":"assistant","content":"ok:"+body.get("model","")}}]})
+        elif self.path == "/v1/responses" and self.enabled():
+            self._send({"id":"fake-response","output_text":"ok-response:"+body.get("model","")})
+        elif self.path.startswith("/v1beta/models/") and self.path.endswith(":generateContent?key=test-token") and self.enabled():
+            self._send({"candidates":[{"content":{"parts":[{"text":"ok-google"}]}}]})
         elif self.path == "/v1/completions" and self.enabled():
             self._send({"id":"fake-completion","choices":[{"text":"ok-completion:"+body.get("model","")}]} )
         else:
@@ -250,6 +254,49 @@ class ServerCase(unittest.TestCase):
             self.assertEqual(FakeOpenAIHandler.last_body.get("store"), False)
             self.assertEqual(FakeOpenAIHandler.last_body["messages"][0], {"role":"system","content":"dev"})
             self.assertEqual(FakeOpenAIHandler.last_body["messages"][1], {"role":"user","content":"hi"})
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_openai_responses_adapter_returns_chat_shape(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"responses","base_url":self.base,"kind":"openai-responses","enabled":True,"static_only":True,"static_models":["response-model"],"auth_header":True}],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"responses/response-model","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok-response:response-model")
+            self.assertEqual(FakeOpenAIHandler.last_body["model"], "response-model")
+            self.assertIn("input", FakeOpenAIHandler.last_body)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_google_adapter_returns_chat_shape(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        secret_script=Path(self.tmp.name)/"secret.py"
+        secret_script.write_text("import json; print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))")
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"google","base_url":self.base.replace('/v1','/v1beta'),"kind":"google-generative-ai","enabled":True,"static_only":True,"static_models":["gemini-test"],"api_key_command": f"{sys.executable} {secret_script}","api_key_json_key":"GOOGLE_API_KEY","auth_header_name":""}],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"google/gemini-test","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok-google")
+            self.assertIn("contents", FakeOpenAIHandler.last_body)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 

@@ -14,10 +14,14 @@ class EndpointConfig:
     enabled: bool = True
     static_models: list[str] = field(default_factory=list)
     allowed_models: list[str] = field(default_factory=list)
+    static_only: bool = False
     api_key_env: str | None = None
     api_key_command: str | None = None
     api_key_json_key: str | None = None
     auth_header: bool = False
+    auth_header_name: str = "Authorization"
+    auth_header_prefix: str = "Bearer "
+    headers: dict[str, str] = field(default_factory=dict)
     params: dict[str, Any] = field(default_factory=dict)
     compat: dict[str, Any] = field(default_factory=dict)
 
