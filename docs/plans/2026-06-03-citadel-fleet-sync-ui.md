@@ -23,14 +23,14 @@ Make Citadel the fleet model source of truth:
 
 ## Tasks
 
-- [ ] Inspect current Citadel code/test layout.
-- [ ] Implement sync receipt/status layer and tests.
-- [ ] Implement one-page UI and API endpoint.
-- [ ] Implement fleet sync script or CLI with backups/receipts.
-- [ ] Install daily launchd job.
-- [ ] Run immediate fleet sync.
-- [ ] Verify config readback on all agents.
-- [ ] Verify UI/API and Citadel route smoke.
+- [x] Inspect current Citadel code/test layout.
+- [x] Implement sync receipt/status layer and tests.
+- [x] Implement one-page UI and API endpoint.
+- [x] Implement fleet sync script or CLI with backups/receipts.
+- [x] Install daily launchd job.
+- [x] Run immediate fleet sync.
+- [x] Verify config readback on all agents.
+- [x] Verify UI/API and Citadel route smoke.
 
 ## Safety
 
@@ -42,3 +42,8 @@ Make Citadel the fleet model source of truth:
 ## Progress Log
 
 - Created plan.
+- Implemented `sync-fleet`, `/admin/fleet-sync`, and `/` dashboard.
+- Installed and ran LaunchAgent `ai.enterprise.citadel.fleet-sync`; latest receipt: `/Users/enterprise/.citadel/fleet-sync/latest.json`.
+- Verified all six targets report Citadel provider with 39 models.
+- Gate passed: `bash scripts/gate.sh`.
+- Committed and pushed code: `51ef85c feat: add Citadel fleet sync dashboard`.
