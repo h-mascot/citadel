@@ -20,6 +20,7 @@ try:  # Hermes config is YAML. Keep Citadel core stdlib-only for non-Hermes path
 except Exception:  # pragma: no cover - exercised only on hosts without PyYAML
     yaml = None  # type: ignore
 
+from .auth import AuthCache
 from .catalog import discover_catalog
 from .config import LMOConfig
 
@@ -434,8 +435,11 @@ def read_latest_fleet_receipt(path: Path) -> dict[str, Any] | None:
         return {"ok": False, "error": f"failed_to_read_latest_receipt:{type(exc).__name__}: {exc}", "path": str(path)}
 
 
-def sync_fleet(cfg: LMOConfig, fleet: FleetSyncConfig, *, dry_run: bool, receipt_out: Path | None = None) -> dict[str, Any]:
-    records = [r.to_dict() for r in discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots) if r.routeable]
+def sync_fleet(cfg: LMOConfig, fleet: FleetSyncConfig, *, dry_run: bool, receipt_out: Path | None = None, auth_cache: AuthCache | None = None) -> dict[str, Any]:
+    """Run the fleet sync. The same AuthCache is used for catalog discovery and
+    gateway-health probe so a CLI process can show cache hits in its receipt."""
+    cache = auth_cache or AuthCache()
+    records = [r.to_dict() for r in discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots, cache) if r.routeable]
     health = gateway_health(fleet.health_url)
     receipt: dict[str, Any] = {
         "operation": "sync_fleet",
@@ -445,6 +449,7 @@ def sync_fleet(cfg: LMOConfig, fleet: FleetSyncConfig, *, dry_run: bool, receipt
         "health": health,
         "model_count": len(records),
         "model_ids_sample": [r["id"] for r in records[:10]],
+        "auth_cache_stats": cache.stats(),
         "targets": [],
     }
     if not records:

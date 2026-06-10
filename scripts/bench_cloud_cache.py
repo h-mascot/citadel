@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from lmo.auth import AuthCache
 from lmo.config import load_config  # noqa: E402
 from scripts.bench_direct_vs_citadel import citadel_call, direct_call, error_summary, extract_text  # noqa: E402
 
@@ -26,9 +27,9 @@ MODELS = [
 ]
 
 
-def run_one(kind: str, record: dict, endpoint_by_name: dict):
+def run_one(kind: str, record: dict, endpoint_by_name: dict, cache: AuthCache):
     if kind == "direct":
-        return direct_call(endpoint_by_name[record["provider"]], record["route_model"])
+        return direct_call(endpoint_by_name[record["provider"]], record["route_model"], cache)
     return citadel_call(record["id"])
 
 
@@ -38,6 +39,7 @@ def main() -> int:
     with urllib.request.urlopen("http://100.104.229.62:18100/admin/catalog", timeout=10) as r:
         catalog = {r["id"]: r for r in json.loads(r.read().decode())["data"]}
     rows = []
+    cache = AuthCache()
     print("warming citadel cache", flush=True)
     for model in MODELS:
         if model in catalog:
@@ -54,7 +56,7 @@ def main() -> int:
     random.Random(42).shuffle(jobs)
     for i, (model, trial, kind) in enumerate(jobs, 1):
         record = catalog[model]
-        ms, status, payload = run_one(kind, record, endpoint_by_name)
+        ms, status, payload = run_one(kind, record, endpoint_by_name, cache)
         text = extract_text(payload)
         err = error_summary(payload) if not (200 <= status < 300) else ""
         row = {"model": model, "provider": record["provider"], "trial": trial, "route": kind, "ms": round(ms, 1), "status": status, "text": text, "error": err}

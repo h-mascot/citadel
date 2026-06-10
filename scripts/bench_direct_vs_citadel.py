@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import argparse
 import csv
 import json
+import random
 import statistics
 import sys
 import time
@@ -10,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from lmo.auth import auth_headers, resolve_api_key
+from lmo.auth import AuthCache, auth_headers, resolve_api_key
 from lmo.config import EndpointConfig, load_config
 
 PROMPT = "Reply exactly OK"
@@ -91,11 +93,11 @@ def error_summary(payload: dict[str, Any] | str) -> str:
     return ""
 
 
-def direct_call(endpoint: EndpointConfig, route_model: str) -> tuple[float, int, dict[str, Any] | str]:
+def direct_call(endpoint: EndpointConfig, route_model: str, cache: AuthCache) -> tuple[float, int, dict[str, Any] | str]:
     kind = endpoint.kind.lower()
     headers: dict[str, str] = {}
     if kind not in {"google-generative-ai"}:
-        headers.update(auth_headers(endpoint))
+        headers.update(cache.auth_headers(endpoint))
     if kind in {"openai-responses", "azure-openai-responses"}:
         body: dict[str, Any] = {
             "model": route_model,
@@ -105,7 +107,7 @@ def direct_call(endpoint: EndpointConfig, route_model: str) -> tuple[float, int,
         body = {**endpoint.params, **body}
         return post_json(endpoint.base_url.rstrip("/") + "/responses", body, headers)
     if kind == "google-generative-ai":
-        key = resolve_api_key(endpoint)
+        key = cache.resolve_api_key(endpoint)
         body = {
             "contents": [{"role": "user", "parts": [{"text": PROMPT}]}],
             "generationConfig": {"maxOutputTokens": MAX_TOKENS},
@@ -126,65 +128,183 @@ def citadel_call(model_id: str) -> tuple[float, int, dict[str, Any] | str]:
     return post_json(CITADEL_URL, {"model": model_id, "messages": [{"role": "user", "content": PROMPT}], "max_tokens": MAX_TOKENS})
 
 
-def main() -> int:
-    cfg_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("config/enterprise.example.json")
-    out_csv = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/tmp/citadel-direct-bench.csv")
-    out_json = out_csv.with_suffix(".json")
-    cfg = load_config(cfg_path)
-    endpoint_by_name = {e.name: e for e in cfg.endpoints}
-    with urllib.request.urlopen("http://100.104.229.62:18100/admin/catalog", timeout=10) as r:
-        records = json.loads(r.read().decode()).get("data", [])
-    records = [r for r in records if r.get("routeable")]
+def percentile(values: list[float], pct: float) -> float | None:
+    """Linear-interpolation percentile. Returns None for empty input."""
+    if not values:
+        return None
+    if len(values) == 1:
+        return float(values[0])
+    s = sorted(values)
+    k = (len(s) - 1) * pct
+    f = int(k)
+    c = min(f + 1, len(s) - 1)
+    if f == c:
+        return float(s[f])
+    return float(s[f] + (s[c] - s[f]) * (k - f))
+
+
+def build_jobs(models: list[str], trials: int, routes: tuple[str, ...] = ("direct", "citadel")) -> list[tuple[str, int, str]]:
+    jobs: list[tuple[str, int, str]] = []
+    for model in models:
+        for trial in range(1, trials + 1):
+            for route in routes:
+                jobs.append((model, trial, route))
+    return jobs
+
+
+def run_jobs(
+    jobs: list[tuple[str, int, str]],
+    catalog: dict[str, dict[str, Any]],
+    endpoint_by_name: dict[str, EndpointConfig],
+    cache: AuthCache,
+    *,
+    seed: int,
+    inter_call_sleep: float = 0.0,
+) -> list[dict[str, Any]]:
+    rng = random.Random(seed)
+    rng.shuffle(jobs)
     rows: list[dict[str, Any]] = []
-    for idx, record in enumerate(records, 1):
-        model_id = record["id"]
+    for i, (model, trial, kind) in enumerate(jobs, 1):
+        record = catalog.get(model)
+        if record is None:
+            rows.append({
+                "model": model, "trial": trial, "route": kind,
+                "ms": "", "status": "", "text": "", "error": "model_not_in_catalog",
+            })
+            continue
         provider = record["provider"]
         endpoint = endpoint_by_name.get(provider)
-        row: dict[str, Any] = {"model": model_id, "provider": provider, "direct_ms": "", "direct_status": "", "direct_text": "", "direct_error": "", "citadel_ms": "", "citadel_status": "", "citadel_text": "", "citadel_error": "", "delta_ms": ""}
-        print(f"[{idx}/{len(records)}] {model_id}", flush=True)
-        if endpoint is None:
-            row["direct_error"] = "missing_endpoint_config"
-        else:
-            try:
-                ms, status, payload = direct_call(endpoint, record["route_model"])
-                row["direct_ms"] = round(ms, 1)
-                row["direct_status"] = status
-                row["direct_text"] = extract_text(payload)
-                if not (200 <= status < 300):
-                    row["direct_error"] = error_summary(payload)
-            except Exception as exc:  # noqa: BLE001
-                row["direct_error"] = f"{type(exc).__name__}: {exc}"[:180]
+        text, err, ms, status = "", "", "", 0
         try:
-            ms, status, payload = citadel_call(model_id)
-            row["citadel_ms"] = round(ms, 1)
-            row["citadel_status"] = status
-            row["citadel_text"] = extract_text(payload)
-            if not (200 <= status < 300):
-                row["citadel_error"] = error_summary(payload)
+            if kind == "direct":
+                if endpoint is None:
+                    raise RuntimeError("missing_endpoint_config")
+                ms, status, payload = direct_call(endpoint, record["route_model"], cache)
+            else:
+                ms, status, payload = citadel_call(model)
+            text = extract_text(payload)
+            err = error_summary(payload) if not (200 <= status < 300) else ""
         except Exception as exc:  # noqa: BLE001
-            row["citadel_error"] = f"{type(exc).__name__}: {exc}"[:180]
-        if isinstance(row.get("direct_ms"), float) and isinstance(row.get("citadel_ms"), float):
-            row["delta_ms"] = round(float(row["citadel_ms"]) - float(row["direct_ms"]), 1)
+            err = f"{type(exc).__name__}: {exc}"[:180]
+            status = 0
+        ms_val = round(ms, 1) if isinstance(ms, (int, float)) else ""
+        row = {
+            "model": model,
+            "provider": provider,
+            "trial": trial,
+            "route": kind,
+            "ms": ms_val,
+            "status": status,
+            "text": text,
+            "error": err,
+        }
         rows.append(row)
-        out_csv.parent.mkdir(parents=True, exist_ok=True)
-        with out_csv.open("w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-            writer.writeheader(); writer.writerows(rows)
-        out_json.write_text(json.dumps(rows, indent=2) + "\n")
-    ok_rows = [r for r in rows if isinstance(r.get("direct_ms"), float) and isinstance(r.get("citadel_ms"), float) and not r.get("direct_error") and not r.get("citadel_error")]
-    deltas = [float(r["delta_ms"]) for r in ok_rows]
-    summary = {
+        print(f"[{i}/{len(jobs)}] {kind:7} {model:42} t{trial} {status} {ms_val}ms {text or err}", flush=True)
+        if inter_call_sleep > 0:
+            time.sleep(inter_call_sleep)
+    return rows
+
+
+def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute p50/p95 across rows where BOTH direct and citadel returned 200 for the same (model, trial)."""
+    by_pair: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
+    for r in rows:
+        if not isinstance(r.get("ms"), (int, float)):
+            continue
+        if not (200 <= int(r.get("status") or 0) < 300):
+            continue
+        slot = by_pair.setdefault((r["model"], r["trial"]), {})
+        slot[r["route"]] = r
+
+    direct_vals: list[float] = []
+    citadel_vals: list[float] = []
+    delta_vals: list[float] = []
+    pair_rows: list[dict[str, Any]] = []
+    for (model, trial), slot in by_pair.items():
+        d = slot.get("direct")
+        c = slot.get("citadel")
+        if not d or not c:
+            continue
+        dms = float(d["ms"])
+        cms = float(c["ms"])
+        direct_vals.append(dms)
+        citadel_vals.append(cms)
+        delta_vals.append(cms - dms)
+        pair_rows.append({"model": model, "trial": trial, "direct_ms": round(dms, 1), "citadel_ms": round(cms, 1), "delta_ms": round(cms - dms, 1)})
+
+    out: dict[str, Any] = {
         "rows": len(rows),
-        "both_ok": len(ok_rows),
-        "median_delta_ms": round(statistics.median(deltas), 1) if deltas else None,
-        "median_direct_ms": round(statistics.median(float(r["direct_ms"]) for r in ok_rows), 1) if ok_rows else None,
-        "median_citadel_ms": round(statistics.median(float(r["citadel_ms"]) for r in ok_rows), 1) if ok_rows else None,
-        "csv": str(out_csv),
-        "json": str(out_json),
+        "rows_200": sum(1 for r in rows if 200 <= int(r.get("status") or 0) < 300),
+        "pairs_both_200": len(direct_vals),
+        "p50_direct_ms": round(percentile(direct_vals, 0.50), 1) if direct_vals else None,
+        "p95_direct_ms": round(percentile(direct_vals, 0.95), 1) if direct_vals else None,
+        "p50_citadel_ms": round(percentile(citadel_vals, 0.50), 1) if citadel_vals else None,
+        "p95_citadel_ms": round(percentile(citadel_vals, 0.95), 1) if citadel_vals else None,
+        "p50_delta_ms": round(percentile(delta_vals, 0.50), 1) if delta_vals else None,
+        "p95_delta_ms": round(percentile(delta_vals, 0.95), 1) if delta_vals else None,
     }
-    print(json.dumps(summary, indent=2))
+    return out, pair_rows
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="bench_direct_vs_citadel")
+    p.add_argument("--config", default="config/enterprise.example.json")
+    p.add_argument("--trials", type=int, default=5, help="Number of trials per (model, route) pair")
+    p.add_argument("--seed", type=int, default=20260610)
+    p.add_argument("--models", nargs="*", help="Restrict to these catalog model IDs; default = all routeable")
+    p.add_argument("--out-csv", default=None, help="Per-trial CSV path; default output/<ts>.csv")
+    p.add_argument("--out-json", default=None, help="Per-trial JSON path; default alongside CSV")
+    p.add_argument("--inter-call-sleep", type=float, default=0.0)
+    args = p.parse_args(argv)
+
+    cfg = load_config(args.config)
+    endpoint_by_name = {e.name: e for e in cfg.endpoints}
+    with urllib.request.urlopen("http://100.104.229.62:18100/admin/catalog", timeout=10) as r:
+        catalog_list = json.loads(r.read().decode()).get("data", [])
+    catalog_list = [r for r in catalog_list if r.get("routeable")]
+    catalog = {r["id"]: r for r in catalog_list}
+
+    if args.models:
+        models = [m for m in args.models if m in catalog]
+    else:
+        models = sorted(catalog.keys())
+
+    cache = AuthCache()
+    jobs = build_jobs(models, args.trials)
+    rows = run_jobs(jobs, catalog, endpoint_by_name, cache, seed=args.seed, inter_call_sleep=args.inter_call_sleep)
+
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    out_csv = Path(args.out_csv) if args.out_csv else Path(f"output/bench-direct-vs-citadel-{ts}.csv")
+    out_json = Path(args.out_json) if args.out_json else out_csv.with_suffix(".json")
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = ["model", "provider", "trial", "route", "ms", "status", "text", "error"]
+    with out_csv.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    out_json.write_text(json.dumps(rows, indent=2) + "\n")
+
+    summary, pair_rows = summarize(rows)
+    summary["trials_per_pair"] = args.trials
+    summary["models"] = len(models)
+    summary["auth_cache_stats"] = cache.stats()
+    summary["csv"] = str(out_csv)
+    summary["json"] = str(out_json)
+    summary["pairs"] = pair_rows
+    summary["trials"] = rows  # full per-call rows for downstream consumption
+    out_json.write_text(json.dumps(summary, indent=2) + "\n")
+
+    one_line = (
+        f"BENCH pairs={summary['pairs_both_200']}/{len(models)} trials={args.trials} "
+        f"p50 direct={summary['p50_direct_ms']}ms citadel={summary['p50_citadel_ms']}ms delta={summary['p50_delta_ms']}ms | "
+        f"p95 direct={summary['p95_direct_ms']}ms citadel={summary['p95_citadel_ms']}ms delta={summary['p95_delta_ms']}ms | "
+        f"auth_cache hits={summary['auth_cache_stats']['hits']} misses={summary['auth_cache_stats']['misses']} "
+        f"invalidations={summary['auth_cache_stats']['invalidations']} cached_endpoints={summary['auth_cache_stats']['cached_endpoints']}"
+    )
+    print("SUMMARY", json.dumps(summary, indent=2))
+    print(one_line, flush=True)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

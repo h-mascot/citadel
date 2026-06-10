@@ -382,6 +382,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 "recent_events": self.server.store.recent_events(20),
                 "recent_traces": self.server.store.recent_traces(20),
                 "route_health": self.server.store.route_health(),
+                "auth_cache_stats": self.server.auth_cache.stats(),
                 "aliases": {name: {"target": alias.target, "description": alias.description, "expose": alias.expose} for name, alias in self.server.config.model_aliases.items()},
                 "canaries": {"count": len(self.server.config.canaries), "interval_seconds": self.server.canary_interval},
                 "idle_reaper": {"enabled": self.server.idle_reaper_interval > 0, "interval_seconds": self.server.idle_reaper_interval},

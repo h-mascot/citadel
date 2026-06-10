@@ -937,6 +937,138 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
+    def test_auth_cache_stats_track_hits_misses_invalidations(self):
+        cache = AuthCache()
+        secret_script = Path(self.tmp.name) / "secret.py"
+        secret_script.write_text(
+            "import json,sys\n"
+            "p=sys.argv[1]\n"
+            "n=int(open(p).read() or '0') if __import__('os').path.exists(p) else 0\n"
+            "open(p,'w').write(str(n+1))\n"
+            "print(json.dumps({'values':{'API_KEY':'tok-'+str(n+1)}}))\n"
+        )
+        count = Path(self.tmp.name) / "cnt.txt"
+        endpoint = EndpointConfig(
+            name="stat", base_url=self.base,
+            api_key_command=f"{sys.executable} {secret_script} {count}",
+            api_key_json_key="API_KEY", auth_header=True, auth_cache_ttl_seconds=60,
+        )
+        # first call -> miss
+        k1 = cache.resolve_api_key(endpoint)
+        # 3 more -> all hits
+        for _ in range(3):
+            cache.resolve_api_key(endpoint)
+        # invalidate, next call -> miss again
+        cache.invalidate(endpoint)
+        cache.resolve_api_key(endpoint)
+        stats = cache.stats()
+        self.assertEqual(stats["misses"], 2, stats)
+        self.assertEqual(stats["hits"], 3, stats)
+        self.assertEqual(stats["invalidations"], 1, stats)
+        self.assertEqual(stats["cached_endpoints"], 1, stats)
+        # invalidating unknown endpoint is a no-op but still increments
+        cache.invalidate(EndpointConfig(name="never", base_url="http://nope"))
+        self.assertEqual(cache.stats()["invalidations"], 2)
+
+    def test_sync_fleet_reports_auth_cache_stats_in_receipt(self):
+        latest_path = Path(self.tmp.name) / "latest.json"
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        openclaw_config = Path(self.tmp.name) / "openclaw.json"
+        openclaw_models = Path(self.tmp.name) / "models.json"
+        hermes_config = Path(self.tmp.name) / "hermes.yaml"
+        openclaw_config.write_text(json.dumps({"models": {"providers": {}}}))
+        openclaw_models.write_text(json.dumps({"providers": {}}))
+        hermes_config.write_text("providers:\n  existing:\n    models: []\n")
+        # Pre-write a minimal config so _server_from_config can boot the server.
+        # We will rewrite this once we know the bound port, then drive sync_fleet
+        # directly against the same config.
+        raw_config = {
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "endpoints": [{"name": "fake", "base_url": self.base, "enabled": True}],
+            "policies": {"default": {"expose_to_openclaw": True}},
+            "fleet_sync": {
+                "proxy_base_url": "http://127.0.0.1:0/v1",
+                "health_url": "http://127.0.0.1:0/admin/status",
+                "latest_receipt_path": str(latest_path),
+                "backup_dir": str(Path(self.tmp.name) / "backups"),
+                "targets": [
+                    {"id": "openclaw", "kind": "openclaw", "host": "local", "config_path": str(openclaw_config), "models_path": str(openclaw_models)},
+                    {"id": "hermes", "kind": "hermes", "host": "local", "config_path": str(hermes_config)},
+                ],
+            },
+        }
+        cfg_path.write_text(json.dumps(raw_config))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root = f"http://127.0.0.1:{srv.server_port}"
+            raw_config["fleet_sync"]["proxy_base_url"] = root + "/v1"
+            raw_config["fleet_sync"]["health_url"] = root + "/admin/status"
+            cfg_path.write_text(json.dumps(raw_config))
+            cfg = load_config(cfg_path)
+            cache = AuthCache()
+            receipt = sync_fleet(cfg, parse_fleet_sync_config(cfg.fleet_sync), dry_run=True, auth_cache=cache)
+            self.assertIn("auth_cache_stats", receipt)
+            self.assertIsInstance(receipt["auth_cache_stats"], dict)
+            self.assertIn("hits", receipt["auth_cache_stats"])
+            self.assertIn("misses", receipt["auth_cache_stats"])
+            self.assertIn("invalidations", receipt["auth_cache_stats"])
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_admin_status_reports_auth_cache_stats(self):
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "endpoints": [{"name": "fake", "base_url": self.base, "enabled": True}],
+            "policies": {"default": {"expose_to_openclaw": True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root = f"http://127.0.0.1:{srv.server_port}"
+            with urllib.request.urlopen(root + "/admin/status") as r:
+                body = json.loads(r.read().decode())
+            self.assertIn("auth_cache_stats", body)
+            self.assertIn("hits", body["auth_cache_stats"])
+            self.assertIn("misses", body["auth_cache_stats"])
+            self.assertIn("invalidations", body["auth_cache_stats"])
+            self.assertIn("cached_endpoints", body["auth_cache_stats"])
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_bench_summarize_p50_p95_only_for_both_ok_pairs(self):
+        from scripts.bench_direct_vs_citadel import summarize
+        rows = [
+            # model, trial, route, ms, status
+            {"model": "m1", "trial": 1, "route": "direct",  "ms": 100.0, "status": 200, "text": "ok", "error": ""},
+            {"model": "m1", "trial": 1, "route": "citadel", "ms": 110.0, "status": 200, "text": "ok", "error": ""},
+            {"model": "m1", "trial": 2, "route": "direct",  "ms": 200.0, "status": 200, "text": "ok", "error": ""},
+            {"model": "m1", "trial": 2, "route": "citadel", "ms": 150.0, "status": 200, "text": "ok", "error": ""},
+            # direct failed -> entire pair excluded
+            {"model": "m2", "trial": 1, "route": "direct",  "ms": 999.0, "status": 502, "text": "", "error": "x"},
+            {"model": "m2", "trial": 1, "route": "citadel", "ms": 120.0, "status": 200, "text": "ok", "error": ""},
+            # citadel failed -> entire pair excluded
+            {"model": "m2", "trial": 2, "route": "direct",  "ms": 300.0, "status": 200, "text": "ok", "error": ""},
+            {"model": "m2", "trial": 2, "route": "citadel", "ms": 999.0, "status": 504, "text": "", "error": "x"},
+        ]
+        summary, pairs = summarize(rows)
+        # Only (m1, t1) and (m1, t2) are both-200
+        self.assertEqual(summary["pairs_both_200"], 2)
+        self.assertEqual(summary["rows"], 8)
+        self.assertEqual(summary["rows_200"], 6)
+        # direct values for both-200 pairs: [100, 200]; p50 = 150, p95 ~ 195
+        self.assertEqual(summary["p50_direct_ms"], 150.0, summary)
+        self.assertIsNotNone(summary["p95_direct_ms"])
+        # citadel values: [110, 150]; p50 = 130
+        self.assertEqual(summary["p50_citadel_ms"], 130.0, summary)
+        # delta values: [10, -50]; p50 = -20
+        self.assertEqual(summary["p50_delta_ms"], -20.0, summary)
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual({(p["model"], p["trial"]) for p in pairs}, {("m1", 1), ("m1", 2)})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ import sys
 import time
 import urllib.request
 
+from .auth import AuthCache
 from .catalog import discover_catalog
 from .config import load_config
 from .fleet_sync import (
@@ -74,12 +75,14 @@ def _openclaw_model_block(record: dict) -> dict:
 
 def cmd_catalog(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    records = discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots)
+    cache = AuthCache()
+    records = discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots, cache)
     if args.save:
         store = StateStore(cfg.state_path)
         store.save_catalog(records)
         store.close()
-    print(json.dumps({"data": [r.to_dict() for r in records]}, indent=2, sort_keys=True))
+    payload = {"data": [r.to_dict() for r in records], "auth_cache_stats": cache.stats()}
+    print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
 
 
@@ -159,12 +162,13 @@ def cmd_model(args: argparse.Namespace) -> int:
 
 def cmd_sync_openclaw(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    records = discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots)
+    cache = AuthCache()
+    records = discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots, cache)
     exposed = [r.to_dict() for r in records if r.expose_to_openclaw and r.routeable]
     config_path = Path(args.openclaw_config or cfg.openclaw_config_path or "").expanduser() if (args.openclaw_config or cfg.openclaw_config_path) else None
     provider_block = openclaw_provider_block(exposed, args.proxy_base_url)
     provider_block_bytes = json.dumps(provider_block, indent=2, sort_keys=True).encode() + b"\n"
-    receipt = {
+    receipt: dict[str, Any] = {
         "operation": "sync_openclaw",
         "dry_run": args.dry_run,
         "applied": False,
@@ -178,6 +182,7 @@ def cmd_sync_openclaw(args: argparse.Namespace) -> int:
         "would_expose": exposed,
         "provider_block": provider_block,
         "provider_block_sha256": _sha256_bytes(provider_block_bytes),
+        "auth_cache_stats": cache.stats(),
         "gateway_smoke": _gateway_smoke(args.gateway_smoke_url, args.gateway_smoke_timeout),
         "rollback": "dry-run only: no files changed" if args.dry_run else None,
     }
@@ -250,10 +255,21 @@ def cmd_sync_openclaw(args: argparse.Namespace) -> int:
 
 
 def cmd_smoke(args: argparse.Namespace) -> int:
+    """Lightweight liveness check for the local Citadel gateway.
+
+    Resolves the running service's auth-cache stats too, so an operator running
+    `citadel smoke` twice in a row can see cache hits when `--include-auth-stats`
+    is set and the local Citadel is reachable on its admin/status endpoint.
+    """
+    from .fleet_sync import gateway_health  # local import to avoid cycle at module load
     root = args.base_url.rstrip("/")
-    result = {"base_url": root, "models": _gateway_smoke(root + "/v1/models", args.timeout)}
+    health = gateway_health(root + "/v1/models", args.timeout)
+    result: dict[str, Any] = {"base_url": root, "models": health, "auth_cache_stats": None}
+    if args.include_auth_stats:
+        status = gateway_health(root + "/admin/status", args.timeout)
+        result["auth_cache_stats"] = status.get("body", {}).get("auth_cache_stats") if isinstance(status.get("body"), dict) else None
     print(json.dumps(result, indent=2, sort_keys=True))
-    return 0 if result["models"].get("ok") else 1
+    return 0 if health.get("ok") else 1
 
 
 def cmd_sync_fleet(args: argparse.Namespace) -> int:
@@ -262,7 +278,8 @@ def cmd_sync_fleet(args: argparse.Namespace) -> int:
     if args.proxy_base_url:
         fleet = parse_fleet_sync_config({**cfg.fleet_sync, "proxy_base_url": args.proxy_base_url})
     receipt_path = Path(args.receipt_out).expanduser() if args.receipt_out else None
-    receipt = sync_fleet(cfg, fleet, dry_run=args.dry_run, receipt_out=receipt_path)
+    cache = AuthCache()
+    receipt = sync_fleet(cfg, fleet, dry_run=args.dry_run, receipt_out=receipt_path, auth_cache=cache)
     print(json.dumps(receipt, indent=2, sort_keys=True))
     return 0 if receipt.get("ok") else 2
 
@@ -309,6 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     smoke = sub.add_parser("smoke")
     smoke.add_argument("--base-url", default="http://127.0.0.1:18100")
     smoke.add_argument("--timeout", type=float, default=5.0)
+    smoke.add_argument("--include-auth-stats", action="store_true", help="Fetch /admin/status and report auth_cache_stats if present")
     smoke.set_defaults(func=cmd_smoke)
     fleet = sub.add_parser("sync-fleet")
     fleet.add_argument("--dry-run", action=argparse.BooleanOptionalAction, default=True)

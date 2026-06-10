@@ -73,12 +73,18 @@ class AuthCache:
     commands may cross SSH or a secret-provider CLI and cost hundreds of ms.
     Cache only the resolved key in memory, never in catalog/state, and rebuild
     headers from endpoint config on each request so static headers stay current.
+
+    Stats (hits / misses / invalidations) are kept for operator receipts and
+    benchmark accounting. They are process-local and reset on process restart.
     """
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._keys: dict[tuple[str, str | None, str | None, str | None], tuple[float, str | None]] = {}
         self._key_locks: dict[tuple[str, str | None, str | None, str | None], threading.Lock] = {}
+        self._hits = 0
+        self._misses = 0
+        self._invalidations = 0
 
     def _cache_key(self, endpoint: EndpointConfig) -> tuple[str, str | None, str | None, str | None]:
         return (endpoint.name, endpoint.api_key_env, endpoint.api_key_command, endpoint.api_key_json_key)
@@ -86,12 +92,15 @@ class AuthCache:
     def resolve_api_key(self, endpoint: EndpointConfig) -> str | None:
         ttl = float(endpoint.auth_cache_ttl_seconds or 0)
         if ttl <= 0:
-            return resolve_api_key(endpoint)
+            key = resolve_api_key(endpoint)
+            self._misses += 1
+            return key
         cache_key = self._cache_key(endpoint)
         now = time.time()
         with self._lock:
             cached = self._keys.get(cache_key)
             if cached and cached[0] > now:
+                self._hits += 1
                 return cached[1]
             key_lock = self._key_locks.setdefault(cache_key, threading.Lock())
         with key_lock:
@@ -99,10 +108,12 @@ class AuthCache:
             with self._lock:
                 cached = self._keys.get(cache_key)
                 if cached and cached[0] > now:
+                    self._hits += 1
                     return cached[1]
             key = resolve_api_key(endpoint)
             with self._lock:
                 self._keys[cache_key] = (time.time() + ttl, key)
+            self._misses += 1
             return key
 
     def auth_headers(self, endpoint: EndpointConfig) -> dict[str, str]:
@@ -117,3 +128,19 @@ class AuthCache:
     def invalidate(self, endpoint: EndpointConfig) -> None:
         with self._lock:
             self._keys.pop(self._cache_key(endpoint), None)
+            self._invalidations += 1
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "invalidations": self._invalidations,
+                "cached_endpoints": len(self._keys),
+            }
+
+    def reset_stats(self) -> None:
+        with self._lock:
+            self._hits = 0
+            self._misses = 0
+            self._invalidations = 0
