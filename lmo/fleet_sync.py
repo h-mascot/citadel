@@ -15,6 +15,9 @@ import time
 from typing import Any
 import urllib.request
 
+
+DEFAULT_FALLBACK_REPLACEMENTS: dict[str, str] = {}
+
 try:  # Hermes config is YAML. Keep Citadel core stdlib-only for non-Hermes paths.
     import yaml  # type: ignore
 except Exception:  # pragma: no cover - exercised only on hosts without PyYAML
@@ -43,6 +46,7 @@ class FleetSyncConfig:
     health_url: str = "http://127.0.0.1:18100/admin/status"
     latest_receipt_path: Path = Path("~/.citadel/fleet-sync/latest.json").expanduser()
     backup_dir: Path = Path("~/.citadel/backups/fleet-sync").expanduser()
+    fallback_replacements: dict[str, str] = field(default_factory=dict)
     targets: list[FleetTarget] = field(default_factory=list)
 
 
@@ -124,7 +128,7 @@ def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str)
         "google/gemini-3-flash-preview",
         "pioneer/claude-opus-4-*",
         "pioneer/deepseek-ai/deepseek-v4-flash",
-        "zai/glm-5.1",
+        "zai/glm-5.2",
         "minimax/minimax-m3",
         "xai/grok-3",
     ]))
@@ -134,7 +138,8 @@ def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str)
         "azure-openai-responses/gpt-5.4-mini",
         "google/gemini-3.1-pro-preview",
         "google/gemini-3-flash-preview",
-        "zai/glm-5.1",
+        "zai/glm-5.2",
+        "kimi-code/kimi-k2.7-code",
         "kimi-code/*",
         "minimax/minimax-m3",
         "xai/grok-3",
@@ -146,6 +151,7 @@ def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str)
 
     code = _dedupe_records(_select_records(records, [
         "azure-openai-responses/gpt-5.3-codex",
+        "kimi-code/kimi-k2.7-code",
         "kimi-code/*",
         "zai/*",
         "pioneer/deepseek-ai/*",
@@ -204,12 +210,69 @@ def hermes_provider_block(records: list[dict[str, Any]], proxy_base_url: str) ->
     }
 
 
-def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, Any] | dict[str, dict[str, Any]]) -> dict[str, Any]:
+def replace_model_refs(value: Any, replacements: dict[str, str]) -> tuple[Any, int]:  # pyright: ignore[reportAssignmentType]
+    """Recursively rewrite model references in routing/fallback config only.
+
+    This intentionally does not touch model/provider catalogs; those still carry
+    older siblings so operators can select them manually if needed.
+    """
+    if not replacements:
+        return copy.deepcopy(value), 0
+    if isinstance(value, str):
+        replacement = replacements.get(value)
+        if replacement is not None and replacement != value:
+            return replacement, 1
+        return value, 0
+    if isinstance(value, list):
+        changed = 0
+        list_out: list[Any] = []
+        for item in value:
+            new_item, item_changed = replace_model_refs(item, replacements)
+            list_out.append(new_item)
+            changed += item_changed
+        return list_out, changed
+    if isinstance(value, dict):
+        changed = 0
+        dict_out: dict[str, Any] = {}
+        for key, item in value.items():
+            new_item, item_changed = replace_model_refs(item, replacements)
+            dict_out[key] = new_item
+            changed += item_changed
+        return dict_out, changed
+    return copy.deepcopy(value), 0
+
+
+def dedupe_model_fallbacks(config: dict[str, Any]) -> None:
+    """Remove duplicate fallback refs while preserving order after rewrites."""
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            fallbacks = value.get("fallbacks")
+            if isinstance(fallbacks, list):
+                seen: set[str] = set()
+                deduped = []
+                for item in fallbacks:
+                    marker = item if isinstance(item, str) else json.dumps(item, sort_keys=True)
+                    if marker in seen:
+                        continue
+                    seen.add(marker)
+                    deduped.append(item)
+                value["fallbacks"] = deduped
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+    walk(config)
+
+
+def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, Any] | dict[str, dict[str, Any]], *, fallback_replacements: dict[str, str] | None = None) -> dict[str, Any]:
     """Upsert Citadel into OpenClaw's real provider registry shapes.
 
     OpenClaw uses `models.providers` in full gateway configs and top-level
     `providers` in per-agent model registries. Preserve non-Citadel providers,
     but replace stale Citadel buckets so old huge lists do not survive sync.
+    Optional fallback replacements rewrite routing refs only; provider/model
+    catalogs keep older siblings available.
     """
     if not isinstance(config, dict):
         raise ValueError("openclaw_config_must_be_json_object")
@@ -218,6 +281,12 @@ def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, An
     else:
         provider_blocks = provider_block  # type: ignore[assignment]
     updated = copy.deepcopy(config)
+    rewrites = fallback_replacements or DEFAULT_FALLBACK_REPLACEMENTS
+    routing = updated.get("agents")
+    if isinstance(routing, dict):
+        updated_routing, _changed = replace_model_refs(routing, rewrites)
+        updated["agents"] = updated_routing
+        dedupe_model_fallbacks(updated)
     if isinstance(updated.get("models"), dict):
         providers = updated.setdefault("models", {}).setdefault("providers", {})
         if not isinstance(providers, dict):
@@ -256,10 +325,23 @@ def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, An
     return updated
 
 
+
+
+def rewrite_hermes_routing_refs(config: dict[str, Any], replacements: dict[str, str]) -> dict[str, Any]:
+    """Rewrite Hermes routing aliases/defaults while preserving provider model lists."""
+    updated = copy.deepcopy(config)
+    if not replacements:
+        return updated
+    for key in ("model", "delegation", "auxiliary", "model_aliases"):
+        if key in updated:
+            rewritten, _changed = replace_model_refs(updated[key], replacements)
+            updated[key] = rewritten
+    return updated
+
 def merge_hermes_provider(config: dict[str, Any], provider_block: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("hermes_config_must_be_mapping")
-    updated = copy.deepcopy(config)
+    updated = rewrite_hermes_routing_refs(config, DEFAULT_FALLBACK_REPLACEMENTS)
     providers = updated.setdefault("providers", {})
     if not isinstance(providers, dict):
         raise ValueError("unsupported_hermes_providers_shape")
@@ -279,6 +361,7 @@ def parse_fleet_sync_config(raw: dict[str, Any] | None) -> FleetSyncConfig:
         health_url=raw.get("health_url", "http://127.0.0.1:18100/admin/status"),
         latest_receipt_path=Path(raw.get("latest_receipt_path", "~/.citadel/fleet-sync/latest.json")).expanduser(),
         backup_dir=Path(raw.get("backup_dir", "~/.citadel/backups/fleet-sync")).expanduser(),
+        fallback_replacements=dict(raw.get("fallback_replacements", {}) or {}),
         targets=targets,
     )
 
@@ -371,7 +454,7 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
                 paths.append(target.models_path)
             for path in paths:
                 original_text = read_target_file(target, path)
-                updated = merge_openclaw_provider(json.loads(original_text), provider_blocks)
+                updated = merge_openclaw_provider(json.loads(original_text), provider_blocks, fallback_replacements=fleet.fallback_replacements)
                 rendered = render_json(updated)
                 file_receipt = {
                     "path": redacted_path(path),
@@ -398,7 +481,14 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
             if yaml is None:
                 raise RuntimeError("PyYAML is required to sync Hermes config")
             parsed = yaml.safe_load(original_text) or {}
-            updated = merge_hermes_provider(parsed, provider)
+            previous_replacements = DEFAULT_FALLBACK_REPLACEMENTS.copy()
+            try:
+                DEFAULT_FALLBACK_REPLACEMENTS.clear()
+                DEFAULT_FALLBACK_REPLACEMENTS.update(fleet.fallback_replacements)
+                updated = merge_hermes_provider(parsed, provider)
+            finally:
+                DEFAULT_FALLBACK_REPLACEMENTS.clear()
+                DEFAULT_FALLBACK_REPLACEMENTS.update(previous_replacements)
             rendered = render_yaml(updated)
             file_receipt = {
                 "path": redacted_path(target.config_path),

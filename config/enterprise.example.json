@@ -52,7 +52,15 @@
         "config_path": "~/.openclaw-zora/openclaw.json",
         "models_path": "~/.openclaw-zora/agents/main/agent/models.json"
       }
-    ]
+    ],
+    "fallback_replacements": {
+      "zai/glm-5.1": "zai/glm-5.2",
+      "zai/glm-5": "zai/glm-5.2",
+      "zai/glm-4.7": "zai/glm-5.2",
+      "zai/glm-5-turbo": "zai/glm-5.2",
+      "kimi-code/kimi-for-coding": "kimi-code/kimi-k2.7-code",
+      "moonshot/kimi-k2.7-code": "kimi-code/kimi-k2.7-code"
+    }
   },
   "ram_gate": {
     "min_free_gb": 5,
@@ -61,14 +69,19 @@
   "trace_enabled": true,
   "trace_payload_hashes": true,
   "trace_retention_limit": 10000,
+  "concurrency_floor": 1,
+  "storm_429_threshold": 3,
+  "storm_429_window_seconds": 5,
+  "storm_cooldown_seconds": 5,
+  "upstream_timeout_seconds": 300,
   "model_aliases": {
     "citadel/frontier": {
       "target": "azure-openai-responses/gpt-5.5",
       "description": "Default high-quality frontier lane for Enterprise Crew work"
     },
     "citadel/code": {
-      "target": "azure-openai-responses/gpt-5.3-codex",
-      "description": "Code-specialized lane; callers can swap centrally without agent config churn"
+      "target": "kimi-code/kimi-k2.7-code",
+      "description": "Code-specialized lane; prefers Kimi K2.7 Code via the kimi-code endpoint while older Kimi models remain in the catalog."
     },
     "citadel/fast": {
       "target": "azure-openai-responses/gpt-5.4-mini",
@@ -77,7 +90,16 @@
     "citadel/reviewer": {
       "target": "azure-openai-responses/gpt-5.5",
       "description": "Strict review lane with trace receipts"
-    }
+    },
+    "citadel/fable": {
+      "target": "pioneer/claude-fable-5",
+      "description": "Fable via Pioneer if Pioneer accepts claude-fable-5; added after removing Azure Foundry from Citadel."
+    },
+    "glm5.2": "zai/glm-5.2",
+    "glm52": "zai/glm-5.2",
+    "k2.7code": "kimi-code/kimi-k2.7-code",
+    "kimi2.7code": "kimi-code/kimi-k2.7-code",
+    "kimi27code": "kimi-code/kimi-k2.7-code"
   },
   "canary_interval_seconds": 0,
   "canaries": [
@@ -160,6 +182,7 @@
       "enabled": true,
       "static_only": true,
       "static_models": [
+        "glm-5.2",
         "glm-5.1",
         "glm-5",
         "glm-4.7",
@@ -179,6 +202,7 @@
       "enabled": true,
       "static_only": true,
       "static_models": [
+        "kimi-k2.7-code",
         "kimi-for-coding"
       ],
       "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh kimi-code KIMI_API_KEY",
@@ -241,15 +265,19 @@
       "kind": "openai",
       "enabled": true,
       "static_models": [
+        "claude-fable-5",
         "claude-opus-4-8",
         "claude-opus-4-7",
         "claude-opus-4-6",
+        "claude-sonnet-4-6",
         "deepseek-ai/DeepSeek-V4-Flash"
       ],
       "allowed_models": [
+        "claude-fable-5",
         "claude-opus-4-8",
         "claude-opus-4-7",
         "claude-opus-4-6",
+        "claude-sonnet-4-6",
         "deepseek-ai/DeepSeek-V4-Flash"
       ],
       "api_key_command": "ssh ada /home/henrymascot/clawd/scripts/pioneer-api-key-json.sh",
@@ -318,8 +346,8 @@
       "max_concurrent_requests": 2,
       "benchmark_eligible": false,
       "expose_to_openclaw": true,
-      "context_window": 200000,
-      "max_output_tokens": 16384,
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120
     },
@@ -327,6 +355,17 @@
       "idle_ttl_seconds": 1200,
       "keep_resident": true,
       "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 1000000,
+      "max_output_tokens": 70000,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "azure-openai-responses/gpt-5.5": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 6,
       "benchmark_eligible": false,
       "expose_to_openclaw": true,
       "context_window": 1000000,

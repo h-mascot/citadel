@@ -15,7 +15,7 @@ from urllib.parse import urlencode, urlparse
 
 from .catalog import discover_catalog
 from .auth import AuthCache
-from .config import CanaryConfig, EndpointConfig, LMOConfig, ModelAlias, Policy
+from .config import CanaryConfig, Compat, EndpointConfig, LMOConfig, ModelAlias, Policy
 from .fleet_sync import parse_fleet_sync_config, read_latest_fleet_receipt
 from .ram import evaluate_ram_gate, macos_memory_status
 from .residency import ensure_ready, health_check, load_model, unload_record, warm_model
@@ -50,6 +50,33 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[s
     body = json.dumps(payload, sort_keys=True).encode()
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json")
+    if headers:
+        for key, value in headers.items():
+            handler.send_header(key, value)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def _sse_response(handler: "BaseHTTPRequestHandler", events: list[dict[str, Any]], headers: dict[str, str] | None = None) -> None:
+    """Write OpenAI chat-completions SSE events and a final [DONE] frame.
+
+    Citadel uses this for ``/v1/chat/completions`` requests that arrive with
+    ``stream=true`` but whose upstream (e.g. openai-responses) is being
+    driven non-streaming internally. The non-streaming response is
+    converted to a single content chunk + a stop chunk, which is enough
+    for OpenAI-compatible clients (and Hermes) to read it as a normal
+    chat-completion stream.
+    """
+    body = b"".join(
+        (b"data: " + json.dumps(ev, sort_keys=True).encode() + b"\n\n")
+        for ev in events
+    ) + b"data: [DONE]\n\n"
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Connection", "keep-alive")
+    handler.send_header("X-Accel-Buffering", "no")
     if headers:
         for key, value in headers.items():
             handler.send_header(key, value)
@@ -108,14 +135,20 @@ load().catch(e=>{document.getElementById('service').innerHTML=chip(false,'Error'
 </body></html>"""
 
 
-def _model_metadata(record: dict[str, Any]) -> dict[str, Any]:
+def _model_metadata(record: dict[str, Any], *, max_concurrent_requests: int | None = None) -> dict[str, Any]:
+    active_requests = int(record.get("active_requests", 0) or 0)
+    available_concurrency = None
+    if max_concurrent_requests is not None:
+        available_concurrency = max(0, int(max_concurrent_requests) - active_requests)
     return {
         "configured": record.get("configured"),
         "routeable": record.get("routeable"),
         "loaded": record.get("loaded"),
         "healthy": record.get("healthy"),
         "runtime_state": record.get("state"),
-        "active_requests": record.get("active_requests", 0),
+        "active_requests": active_requests,
+        "max_concurrent_requests": max_concurrent_requests,
+        "available_concurrency": available_concurrency,
         "last_used_at": record.get("last_used_at"),
         "benchmark_eligible": record.get("benchmark_eligible"),
         "registry_exposed": record.get("expose_to_openclaw"),
@@ -127,8 +160,8 @@ def _model_metadata(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _model_object(record: dict[str, Any]) -> dict[str, Any]:
-    metadata = _model_metadata(record)
+def _model_object(record: dict[str, Any], *, max_concurrent_requests: int | None = None) -> dict[str, Any]:
+    metadata = _model_metadata(record, max_concurrent_requests=max_concurrent_requests)
     return {
         "id": record["id"],
         "object": "model",
@@ -137,11 +170,17 @@ def _model_object(record: dict[str, Any]) -> dict[str, Any]:
         "contextWindow": record.get("context_window"),
         "max_output_tokens": record.get("max_output_tokens"),
         "maxTokens": record.get("max_output_tokens"),
+        "max_concurrent_requests": max_concurrent_requests,
+        "available_concurrency": metadata.get("available_concurrency"),
         "metadata": metadata,
     }
 
 
-def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None) -> dict[str, Any]:
+def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max_concurrent_requests: int | None = None) -> dict[str, Any]:
+    active_requests = int((target or {}).get("active_requests", 0) or 0)
+    available_concurrency = None
+    if max_concurrent_requests is not None:
+        available_concurrency = max(0, int(max_concurrent_requests) - active_requests)
     return {
         "id": alias.id,
         "object": "model",
@@ -150,6 +189,8 @@ def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None) -> dic
         "contextWindow": target.get("context_window") if target else None,
         "max_output_tokens": target.get("max_output_tokens") if target else None,
         "maxTokens": target.get("max_output_tokens") if target else None,
+        "max_concurrent_requests": max_concurrent_requests,
+        "available_concurrency": available_concurrency,
         "metadata": {
             "alias": True,
             "target": alias.target,
@@ -159,6 +200,9 @@ def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None) -> dic
             "provider": target.get("provider") if target else None,
             "runtime_state": target.get("state") if target else None,
             "healthy": target.get("healthy") if target else False,
+            "active_requests": active_requests,
+            "max_concurrent_requests": max_concurrent_requests,
+            "available_concurrency": available_concurrency,
         },
     }
 
@@ -211,19 +255,51 @@ def _openai_chat_response(record: dict[str, Any], content: str, usage: dict[str,
     }
 
 
-def _extract_responses_text(payload: dict[str, Any]) -> str:
-    if isinstance(payload.get("output_text"), str):
-        return payload["output_text"]
-    texts: list[str] = []
-    for item in payload.get("output") or []:
+def _extract_responses_result(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    """Extract (text, tool_calls) from a Responses-API payload.
+
+    Citadel drives the Responses API non-streaming internally and converts
+    the result back to chat-completion shape. The Responses API separates
+    text (``type=message``) and function calls (``type=function_call``) into
+    distinct output items, while chat-completions packs them into a single
+    assistant ``message`` with optional ``tool_calls``. This helper bridges
+    the two shapes.
+    """
+    if isinstance(payload.get("output_text"), str) and not payload.get("output"):
+        return payload["output_text"], []
+    text_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    for idx, item in enumerate(payload.get("output") or []):
         if not isinstance(item, dict):
             continue
-        for part in item.get("content") or []:
-            if isinstance(part, dict):
-                text = part.get("text") or part.get("output_text")
-                if text:
-                    texts.append(str(text))
-    return "".join(texts)
+        kind = item.get("type")
+        if kind in {"message", None} or (kind and "message" in str(kind)):
+            for part in item.get("content") or []:
+                if isinstance(part, dict):
+                    text = part.get("text") or part.get("output_text")
+                    if text:
+                        text_parts.append(str(text))
+        elif kind == "function_call":
+            name = item.get("name") or ""
+            raw_args = item.get("arguments")
+            if not isinstance(raw_args, str):
+                raw_args = json.dumps(raw_args) if raw_args is not None else "{}"
+            call_id = item.get("call_id") or item.get("id") or f"call_{idx}"
+            tool_calls.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": raw_args},
+                }
+            )
+    return "".join(text_parts), tool_calls
+
+
+def _extract_responses_text(payload: dict[str, Any]) -> str:
+    """Backwards-compatible text-only helper. New code should prefer
+    ``_extract_responses_result``."""
+    text, _ = _extract_responses_result(payload)
+    return text
 
 
 def _extract_google_text(payload: dict[str, Any]) -> str:
@@ -242,6 +318,363 @@ def _extract_anthropic_text(payload: dict[str, Any]) -> str:
         if isinstance(part, dict) and part.get("text") is not None:
             texts.append(str(part.get("text")))
     return "".join(texts)
+
+
+def _translate_tool(chat_tool: Any) -> dict[str, Any] | None:
+    """Translate a chat-completions tool descriptor to Responses-API shape.
+
+    Returns ``None`` when the descriptor is not a usable tool. Citadel never
+    raises on a bad descriptor; it just drops it to keep the upstream call
+    usable for the rest of the request.
+    """
+    if not isinstance(chat_tool, dict):
+        return None
+    if chat_tool.get("type") == "function" and isinstance(chat_tool.get("function"), dict):
+        fn = chat_tool["function"]
+        out: dict[str, Any] = {
+            "type": "function",
+            "name": fn.get("name") or "",
+            "parameters": fn.get("parameters") or {},
+        }
+        if fn.get("description") is not None:
+            out["description"] = fn.get("description")
+        if "strict" in fn:
+            out["strict"] = fn.get("strict")
+        return out
+    if isinstance(chat_tool.get("name"), str):
+        out = {
+            "type": chat_tool.get("type") or "function",
+            "name": chat_tool.get("name"),
+        }
+        if chat_tool.get("description") is not None:
+            out["description"] = chat_tool.get("description")
+        if chat_tool.get("parameters") is not None:
+            out["parameters"] = chat_tool.get("parameters")
+        if "strict" in chat_tool:
+            out["strict"] = chat_tool.get("strict")
+        return out
+    return None
+
+
+def _translate_tool_choice(chat_tool_choice: Any) -> str | dict[str, Any] | None:
+    """Translate chat-completions ``tool_choice`` to Responses-API shape.
+
+    Chat Completions encodes forced function selection as
+    ``{"type":"function","function":{"name":"fn"}}``. The Responses API
+    expects the selected function name at the top level. Pass through string
+    modes such as ``auto``/``none``/``required`` and already-normalized dicts.
+    """
+    if chat_tool_choice is None:
+        return None
+    if isinstance(chat_tool_choice, str):
+        return chat_tool_choice
+    if not isinstance(chat_tool_choice, dict):
+        return None
+    if chat_tool_choice.get("type") == "function" and isinstance(chat_tool_choice.get("function"), dict):
+        name = chat_tool_choice["function"].get("name")
+        if isinstance(name, str) and name:
+            return {"type": "function", "name": name}
+    if isinstance(chat_tool_choice.get("name"), str):
+        return chat_tool_choice
+    return None
+
+
+def _compat(endpoint: "EndpointConfig | None") -> "Compat":
+    """Typed view of `endpoint.compat`. Returns a default Compat if the
+    endpoint is None (e.g. alias without a backing endpoint).
+    """
+    if endpoint is None:
+        return Compat()
+    return Compat.from_dict(endpoint.compat)
+
+
+# Fable 5 hardening (2026-06-17): structured upstream-error classification.
+# Replaces the bare `except urllib.error.HTTPError` and `except Exception`
+# paths that previously forwarded the upstream body verbatim. Now every
+# upstream failure is rewritten into a stable, agent-friendly shape:
+#   { status, error_type, retryable, retry_after_ms, hint, upstream_status }
+# The same shape is used to set `X-Citadel-Error-Type`,
+# `X-Citadel-Retry-After-Ms`, and `X-Citadel-Upstream-Status` headers so
+# agents can self-tune backoff, distinguish content-filter (400) from
+# upstream-overload (429) from timeout (504), and know when to fall back.
+def _classify_upstream_exception(
+    exc: BaseException,
+    *,
+    default_timeout: float = 300.0,
+    body_bytes: bytes | None = None,
+) -> dict[str, Any]:
+    """Map an exception raised by ``urllib.request.urlopen`` to a structured
+    error dict. Always returns at least ``status``, ``error_type``, and
+    ``retryable``. The full error payload for the agent is the dict in
+    ``payload``.
+    """
+    # urllib wraps the underlying socket error; socket.timeout is a builtin
+    # TimeoutError on 3.10+, so we test for the bases explicitly.
+    if isinstance(exc, TimeoutError) or getattr(exc, "name", "") == "timeout":
+        return {
+            "status": 504,
+            "error_type": "upstream_timeout",
+            "retryable": True,
+            "retry_after_ms": 1500,
+            "hint": "upstream_timeout; reduce max_tokens or fall back to a faster lane",
+            "upstream_status": 0,
+        }
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(exc.code)
+        # Azure content-filter 400 is NOT retriable; the prompt triggered
+        # Azure OpenAI's content management policy. Forwarding it unchanged
+        # used to make agents retry the same prompt 3 times and then fail.
+        source = body_bytes
+        if source is None:
+            try:
+                source = exc.read() or b""
+            except Exception:
+                source = b""
+        body_lower = source.decode("utf-8", "ignore").lower()
+        retry_after_ms = 2000
+        retry_after = exc.headers.get("Retry-After") if getattr(exc, "headers", None) else None
+        if retry_after:
+            try:
+                retry_after_ms = max(1000, int(float(retry_after) * 1000))
+            except ValueError:
+                retry_after_ms = 2000
+        if code == 400 and ("content" in body_lower and ("filter" in body_lower or "policy" in body_lower or "respons" in body_lower)):
+            return {
+                "status": 400,
+                "error_type": "content_filter",
+                "retryable": False,
+                "retry_after_ms": 0,
+                "hint": "prompt triggered upstream content filter; rephrase or use a different model",
+                "upstream_status": code,
+            }
+        if code == 404:
+            return {
+                "status": 404,
+                "error_type": "model_not_found",
+                "retryable": False,
+                "retry_after_ms": 0,
+                "hint": "upstream returned 404 for this model/path; check endpoint base_url and model id",
+                "upstream_status": code,
+            }
+        if code == 408:
+            return {
+                "status": 504,
+                "error_type": "upstream_request_timeout",
+                "retryable": True,
+                "retry_after_ms": 2000,
+                "hint": "upstream timed out; reduce payload size or fall back",
+                "upstream_status": code,
+            }
+        if code == 413:
+            return {
+                "status": 413,
+                "error_type": "upstream_body_too_large",
+                "retryable": False,
+                "retry_after_ms": 0,
+                "hint": "request body too large for upstream; segment or compress prompt",
+                "upstream_status": code,
+            }
+        if code == 429:
+            return {
+                "status": 429,
+                "error_type": "upstream_rate_limited",
+                "retryable": True,
+                "retry_after_ms": retry_after_ms,
+                "hint": "upstream rate limit; back off and consider falling back",
+                "upstream_status": code,
+            }
+        if code in (401, 403):
+            return {
+                "status": 503,
+                "error_type": "upstream_auth_failed",
+                "retryable": False,
+                "retry_after_ms": 0,
+                "hint": "upstream auth rejected credentials; check api_key_command",
+                "upstream_status": code,
+            }
+        if 500 <= code < 600:
+            return {
+                "status": 502,
+                "error_type": "upstream_5xx",
+                "retryable": True,
+                "retry_after_ms": 1500,
+                "hint": "upstream 5xx; retry with backoff",
+                "upstream_status": code,
+            }
+        # 4xx other: pass through but mark non-retriable so the agent
+        # doesn't tight-loop on a bad request.
+        return {
+            "status": code,
+            "error_type": "upstream_4xx",
+            "retryable": False,
+            "retry_after_ms": 0,
+            "hint": f"upstream returned {code}; not retriable",
+            "upstream_status": code,
+        }
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, TimeoutError):
+            return {
+                "status": 504,
+                "error_type": "upstream_timeout",
+                "retryable": True,
+                "retry_after_ms": 1500,
+                "hint": f"upstream timed out after ~{int(default_timeout)}s; reduce max_tokens or fall back to a faster lane",
+                "upstream_status": 0,
+            }
+        return {
+            "status": 502,
+            "error_type": "upstream_unreachable",
+            "retryable": True,
+            "retry_after_ms": 2000,
+            "hint": f"upstream URL error: {getattr(exc, 'reason', exc)}",
+            "upstream_status": 0,
+        }
+    if isinstance(exc, (ConnectionError, OSError)):
+        return {
+            "status": 502,
+            "error_type": "upstream_connection_error",
+            "retryable": True,
+            "retry_after_ms": 2000,
+            "hint": f"upstream connection error: {exc}",
+            "upstream_status": 0,
+        }
+    return {
+        "status": 502,
+        "error_type": "upstream_failed",
+        "retryable": True,
+        "retry_after_ms": 1500,
+        "hint": f"unexpected upstream error: {type(exc).__name__}: {exc}",
+        "upstream_status": 0,
+    }
+
+
+def _write_classified_error(handler: "BaseHTTPRequestHandler", classification: dict[str, Any], *, model: str, trace_id: str, stage: str = "proxy", extra: dict[str, Any] | None = None) -> None:
+    """Emit a structured error response + diagnostic headers.
+
+    The body shape is stable across every error class so agents can
+    pattern-match on ``error.type``. The ``recommendation`` and
+    ``retry_after_ms`` fields are also surfaced as response headers
+    ``X-Citadel-Error-Type``, ``X-Citadel-Retry-After-Ms``,
+    ``X-Citadel-Upstream-Status`` so an agent that does not parse JSON
+    still gets the hint.
+    """
+    payload: dict[str, Any] = {
+        "type": classification["error_type"],
+        "message": classification.get("hint") or classification["error_type"],
+        "model": model,
+        "stage": stage,
+        "retryable": bool(classification.get("retryable")),
+        "retry_after_ms": int(classification.get("retry_after_ms") or 0),
+        "recommendation": "retry" if classification.get("retryable") else "fallback",
+    }
+    if classification.get("upstream_status"):
+        payload["upstream_status"] = int(classification["upstream_status"])
+    if extra:
+        payload.update(extra)
+    body = {"error": payload}
+    headers = {
+        "X-Citadel-Trace-Id": trace_id,
+        "X-Citadel-Error-Type": str(classification["error_type"]),
+        "X-Citadel-Retry-After-Ms": str(int(classification.get("retry_after_ms") or 0)),
+    }
+    if classification.get("upstream_status"):
+        headers["X-Citadel-Upstream-Status"] = str(int(classification["upstream_status"]))
+    if classification.get("retryable") and classification.get("retry_after_ms"):
+        headers["Retry-After"] = str(max(1, int((int(classification["retry_after_ms"]) + 999) // 1000)))
+    _json_response(handler, int(classification["status"]), body, headers=headers)
+
+
+def _effective_max_concurrent(policy_max: int, alias: "ModelAlias | None", floor: int) -> int:
+    """Resolve the effective per-alias concurrency cap.
+
+    Order: alias override → policy → fleet floor.
+    Fable 5 hardening (2026-06-17).
+    """
+    if alias is not None and alias.max_concurrent_requests is not None:
+        return max(1, int(alias.max_concurrent_requests))
+    return max(1, int(policy_max), int(floor))
+
+
+def _responses_input_items(messages: list[Any]) -> list[dict[str, Any]]:
+    """Translate chat-completions messages to Responses-API input items.
+
+    Handles ``role: tool`` (function_call_output), assistant ``tool_calls``
+    (function_call), and the regular text message roles. The Responses API
+    rejects ``role: tool`` outright, so we must rewrite tool turns before
+    sending the request upstream. ``messages`` is allowed to be ``None``.
+    """
+    items: list[dict[str, Any]] = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role") or "user"
+        if role == "tool":
+            tool_call_id = message.get("tool_call_id")
+            if isinstance(tool_call_id, str) and tool_call_id:
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": tool_call_id,
+                        "output": _message_text(message.get("content")),
+                    }
+                )
+            continue
+        if role == "assistant":
+            assistant_calls: list[dict[str, Any]] = []
+            for idx, call in enumerate(message.get("tool_calls") or []):
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                name = fn.get("name") if isinstance(fn, dict) else None
+                raw_args = fn.get("arguments") if isinstance(fn, dict) else None
+                if not isinstance(raw_args, str):
+                    raw_args = json.dumps(raw_args) if raw_args is not None else "{}"
+                call_id = call.get("id") if isinstance(call.get("id"), str) and call.get("id") else f"call_{idx}"
+                assistant_calls.append(
+                    {
+                        "type": "function_call",
+                        "name": name or "",
+                        "arguments": raw_args,
+                        "call_id": call_id,
+                    }
+                )
+            items.extend(assistant_calls)
+            # If we emitted function_call items, the Responses API expects
+            # the assistant text (if any) to be paired with those calls in
+            # a single message entry. We only emit a separate message when
+            # there is no tool_call on this assistant turn.
+            if not assistant_calls:
+                text = _message_text(message.get("content"))
+                if text:
+                    items.append(
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": text}],
+                        }
+                    )
+        elif role == "user":
+            text = _message_text(message.get("content"))
+            if text:
+                items.append(
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    }
+                )
+        elif role in {"system", "developer"}:
+            text = _message_text(message.get("content"))
+            if text:
+                items.append(
+                    {
+                        "type": "message",
+                        "role": "system",
+                        "content": [{"type": "input_text", "text": text}],
+                    }
+                )
+    return items
 
 
 class LMOHandler(BaseHTTPRequestHandler):
@@ -274,7 +707,14 @@ class LMOHandler(BaseHTTPRequestHandler):
         if n < 0:
             raise BodyReadError(400, "invalid_content_length", "Content-Length must be non-negative")
         if n > int(self.server.config.max_body_bytes):
-            raise BodyReadError(413, "body_too_large", f"request body exceeds {self.server.config.max_body_bytes} bytes")
+            # Fable 5 hardening (2026-06-17): include the configured cap
+            # and an actionable hint so the agent can compress/segment.
+            max_bytes = int(self.server.config.max_body_bytes)
+            raise BodyReadError(
+                413,
+                "body_too_large",
+                f"request body exceeds {max_bytes} bytes; compress or segment the prompt and retry",
+            ) from None
         if n <= 0:
             return {}
         try:
@@ -337,12 +777,11 @@ class LMOHandler(BaseHTTPRequestHandler):
         if endpoint and endpoint.params:
             upstream_body = {**endpoint.params, **upstream_body}
         upstream_body["model"] = record["route_model"]
-        compat = endpoint.compat if endpoint else {}
-        if compat.get("supportsDeveloperRole") is False or compat.get("supports_developer_role") is False:
+        if not _compat(endpoint).supports_developer_role:
             for message in upstream_body.get("messages") or []:
                 if isinstance(message, dict) and message.get("role") == "developer":
                     message["role"] = "system"
-        if compat.get("requiresStringContent") or compat.get("requires_string_content"):
+        if _compat(endpoint).requires_string_content:
             for message in upstream_body.get("messages") or []:
                 if isinstance(message, dict) and not isinstance(message.get("content"), str):
                     content = message.get("content")
@@ -350,7 +789,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                         message["content"] = "\n".join(str(part.get("text") if isinstance(part, dict) and "text" in part else part) for part in content)
                     else:
                         message["content"] = "" if content is None else str(content)
-        if compat.get("strictMessageKeys") or compat.get("strict_message_keys"):
+        if _compat(endpoint).strict_message_keys:
             allowed = {"role", "content", "name"}
             for idx, message in enumerate(upstream_body.get("messages") or []):
                 if isinstance(message, dict):
@@ -409,6 +848,26 @@ class LMOHandler(BaseHTTPRequestHandler):
                 return
             _json_response(self, 200, {"ok": True, "data": self.server.store.recent_traces(100)})
             return
+        if path.startswith("/admin/traces/"):
+            if not self._require_admin_auth():
+                return
+            trace_id = path[len("/admin/traces/"):].strip()
+            if not trace_id:
+                _json_response(self, 400, {"error": "missing_trace_id"})
+                return
+            payload = self.server.store.get_trace(trace_id)
+            if payload is None:
+                _json_response(self, 404, {"error": "trace_not_found", "trace_id": trace_id})
+                return
+            related = self.server.store.related_traces(
+                payload.get("model_requested") or "",
+                around_ts=float(payload.get("ts") or 0.0),
+            )
+            # Drop the requested trace itself from `related` to avoid a
+            # duplicate of the main payload.
+            related = [r for r in related if r.get("trace_id") != trace_id]
+            _json_response(self, 200, {"ok": True, "data": payload, "related": related})
+            return
         if path == "/admin/route-health":
             if not self._require_admin_auth():
                 return
@@ -423,15 +882,27 @@ class LMOHandler(BaseHTTPRequestHandler):
             if not self._require_proxy_auth():
                 return
             catalog = self.server.store.load_catalog()
-            models = [
-                _model_object(r)
-                for r in catalog
-                if r.get("routeable")
-            ]
+            models = []
+            for record in catalog:
+                if not record.get("routeable"):
+                    continue
+                policy = self._policy_for(record)
+                effective_max = _effective_max_concurrent(
+                    policy.max_concurrent_requests,
+                    None,
+                    self.server.config.concurrency_floor,
+                )
+                models.append(_model_object(record, max_concurrent_requests=effective_max))
             for alias in self.server.config.model_aliases.values():
                 if alias.expose:
                     target = next((r for r in catalog if r.get("id") == alias.target or r.get("route_model") == alias.target), None)
-                    models.append(_alias_model_object(alias, target))
+                    target_policy = self._policy_for(target) if target else self.server.config.policies["default"]
+                    effective_max = _effective_max_concurrent(
+                        target_policy.max_concurrent_requests,
+                        alias,
+                        self.server.config.concurrency_floor,
+                    )
+                    models.append(_alias_model_object(alias, target, max_concurrent_requests=effective_max))
             _json_response(self, 200, {"object": "list", "data": models})
             return
         _json_response(self, 404, {"error": "not_found", "path": path})
@@ -478,7 +949,45 @@ class LMOHandler(BaseHTTPRequestHandler):
                 return
             _json_response(self, 404, {"error": "not_found", "path": path})
         except BodyReadError as exc:
-            _json_response(self, exc.status, {"error": {"type": exc.error_type, "message": exc.message}})
+            # Fable 5 hardening (2026-06-17): record a trace + emit Citadel
+            # diagnostic headers on body-read errors so 413/400 are
+            # visible in /admin/traces and the agent can correlate.
+            trace_id = str(uuid.uuid4())
+            try:
+                self.server.store.record_event(
+                    "body_read_error",
+                    {
+                        "trace_id": trace_id,
+                        "path": path,
+                        "status": exc.status,
+                        "error_type": exc.error_type,
+                        "model": self.headers.get("X-OpenClaw-Model") or "unknown",
+                    },
+                )
+            except Exception:
+                pass
+            extra_headers = {
+                "X-Citadel-Trace-Id": trace_id,
+                "X-Citadel-Error-Type": exc.error_type,
+                "X-Citadel-Max-Body-Bytes": str(int(self.server.config.max_body_bytes)),
+            }
+            if exc.status == 413:
+                # Tell the agent it can retry by reducing body size.
+                extra_headers["X-Citadel-Retry-After-Ms"] = "0"
+            _json_response(
+                self,
+                exc.status,
+                {
+                    "error": {
+                        "type": exc.error_type,
+                        "message": exc.message,
+                        "max_body_bytes": int(self.server.config.max_body_bytes),
+                        "retryable": exc.status == 413,
+                        "recommendation": "compress_or_segment" if exc.status == 413 else "fix_request",
+                    }
+                },
+                headers=extra_headers,
+            )
 
     def _admin_model_action(self, path: str) -> None:
         parts = path.split("/")
@@ -532,6 +1041,12 @@ class LMOHandler(BaseHTTPRequestHandler):
             return
         trace.update({"model_resolved": record["id"], "upstream_model": record.get("route_model")})
         policy = self._policy_for(record)
+        effective_max_concurrent = _effective_max_concurrent(
+            policy.max_concurrent_requests,
+            alias,
+            self.server.config.concurrency_floor,
+        )
+        trace["max_concurrent_requests"] = effective_max_concurrent
         if not (record.get("healthy") and record.get("loaded") and record.get("state") in {"ready", "idle", "busy"}):
             gate = evaluate_ram_gate(macos_memory_status(), self.server.config.ram_gate)
             if not gate.get("ok"):
@@ -551,11 +1066,66 @@ class LMOHandler(BaseHTTPRequestHandler):
                     return
                 self.server.store.update_model_payload(record["id"], healthy=True, loaded=True, state="ready", error=None, last_load_result=result)
                 record = self._find_record(record["id"]) or record
-        begin_result = self.server.store.try_begin_request(record["id"], policy.max_concurrent_requests)
+        throttle_gate = self.server.store.evaluate_throttle_gate(
+            record["id"],
+            self.server.config.storm_429_threshold,
+            self.server.config.storm_cooldown_seconds,
+            window_seconds=self.server.config.storm_429_window_seconds,
+        )
+        if throttle_gate.get("throttled"):
+            retry_after_ms = int(float(throttle_gate.get("retry_after_seconds") or 0.0) * 1000)
+            trace.update({"status": 503, "ok": False, "error_type": "model_throttled", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _write_classified_error(
+                self,
+                {
+                    "status": 503,
+                    "error_type": "model_throttled",
+                    "retryable": True,
+                    "retry_after_ms": retry_after_ms,
+                    "hint": "recent 429 storm detected; backing off this model briefly to let the upstream drain",
+                    "upstream_status": 429,
+                },
+                model=requested,
+                trace_id=trace["trace_id"],
+                stage="throttle_gate",
+                extra={
+                    "recent_429_count": int(throttle_gate.get("recent_429_count") or 0),
+                    "max_concurrent_requests": effective_max_concurrent,
+                    "available_concurrency": max(0, effective_max_concurrent - int(record.get("active_requests", 0) or 0)),
+                },
+            )
+            return
+        begin_result = self.server.store.try_begin_request(record["id"], effective_max_concurrent)
         if not begin_result.get("ok"):
+            storm = self.server.store.record_429(
+                record["id"],
+                window_seconds=self.server.config.storm_429_window_seconds,
+                threshold=self.server.config.storm_429_threshold,
+                cooldown_seconds=self.server.config.storm_cooldown_seconds,
+            )
             trace.update({"status": 429, "ok": False, "error_type": "model_busy", "latency_ms": int((time.time() - started) * 1000)})
             self._save_trace(trace)
-            _json_response(self, 429, {"error": {"type": "model_busy", "model": requested, "active_requests": begin_result.get("active_requests", 0), "max_concurrent_requests": policy.max_concurrent_requests}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+            _write_classified_error(
+                self,
+                {
+                    "status": 429,
+                    "error_type": "model_busy",
+                    "retryable": True,
+                    "retry_after_ms": max(1000, int(float(storm.get("retry_after_seconds") or 0.0) * 1000)),
+                    "hint": "Citadel concurrency gate is full for this model; back off briefly",
+                    "upstream_status": 429,
+                },
+                model=requested,
+                trace_id=trace["trace_id"],
+                stage="concurrency_gate",
+                extra={
+                    "active_requests": int(begin_result.get("active_requests", 0) or 0),
+                    "max_concurrent_requests": effective_max_concurrent,
+                    "available_concurrency": 0,
+                    "recent_429_count": int(storm.get("recent_429_count") or 0),
+                },
+            )
             return
         ok = False
         error: str | None = None
@@ -563,30 +1133,97 @@ class LMOHandler(BaseHTTPRequestHandler):
         try:
             endpoint = self._endpoint_for(record)
             kind = (endpoint.kind if endpoint else "openai").lower()
+            compat = _compat(endpoint)
             headers = {"Content-Type": "application/json"}
             if endpoint and kind != "google-generative-ai":
                 headers.update(self.server.auth_cache.auth_headers(endpoint))
             if kind in {"openai-responses", "azure-openai-responses"}:
-                input_messages = []
-                for message in body.get("messages") or []:
-                    if isinstance(message, dict):
-                        role = "system" if message.get("role") == "developer" else message.get("role", "user")
-                        input_messages.append({"role": role, "content": _message_text(message.get("content"))})
-                upstream_body: dict[str, Any] = {"model": record["route_model"], "input": input_messages or _chat_text(body)}
+                input_items = _responses_input_items(body.get("messages") or [])
+                if not input_items:
+                    input_items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": _chat_text(body)}]}]
+                upstream_body: dict[str, Any] = {"model": record["route_model"], "input": input_items}
                 if body.get("max_tokens") is not None:
                     upstream_body["max_output_tokens"] = body.get("max_tokens")
-                if body.get("temperature") is not None and not (endpoint and (endpoint.compat.get("supportsTemperature") is False or endpoint.compat.get("supports_temperature") is False)):
+                if body.get("temperature") is not None and compat.supports_temperature:
                     upstream_body["temperature"] = body.get("temperature")
+                chat_tools = body.get("tools")
+                if isinstance(chat_tools, list) and chat_tools:
+                    translated = [t for t in (_translate_tool(t) for t in chat_tools) if t is not None]
+                    if translated:
+                        upstream_body["tools"] = translated
+                chat_tool_choice = _translate_tool_choice(body.get("tool_choice"))
+                if chat_tool_choice is not None:
+                    upstream_body["tool_choice"] = chat_tool_choice
+                if body.get("parallel_tool_calls") is not None:
+                    upstream_body["parallel_tool_calls"] = body.get("parallel_tool_calls")
                 if endpoint and endpoint.params:
                     upstream_body = {**endpoint.params, **upstream_body}
                 url = record["endpoint"].rstrip("/") + "/responses"
                 req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
                 with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
-                response_obj = _openai_chat_response(record, _extract_responses_text(payload), payload.get("usage") or {})
+                content, tool_calls = _extract_responses_result(payload)
+                usage = payload.get("usage") or {}
+                response_obj = _openai_chat_response(record, content, usage)
+                if tool_calls:
+                    response_obj["choices"][0]["message"]["tool_calls"] = tool_calls
+                    response_obj["choices"][0]["finish_reason"] = "tool_calls"
                 ok = True
                 trace.update({"status": 200, "usage": response_obj.get("usage") or {}, **self._trace_response_hash(response_obj)})
-                _json_response(self, 200, response_obj, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+                if body.get("stream"):
+                    completion_id = "citadel-" + str(int(time.time() * 1000))
+                    base_delta: dict[str, Any] = {"role": "assistant"}
+                    if content:
+                        base_delta["content"] = content
+                    if tool_calls:
+                        base_delta["tool_calls"] = [
+                            {
+                                "index": idx,
+                                "id": tc["id"],
+                                "type": "function",
+                                "function": {"name": tc["function"]["name"], "arguments": ""},
+                            }
+                            for idx, tc in enumerate(tool_calls)
+                        ]
+                    # R4 (Fable 10x): compute `created` once per request so all
+                    # SSE chunks in this stream share the same timestamp.
+                    stream_created = int(time.time())
+                    base_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": stream_created,
+                        "model": record["route_model"],
+                        "choices": [{"index": 0, "delta": base_delta}],
+                    }
+                    intermediate_chunks: list[dict[str, Any]] = []
+                    for idx, tc in enumerate(tool_calls):
+                        intermediate_chunks.append(
+                            {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": stream_created,
+                                "model": record["route_model"],
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"tool_calls": [{"index": idx, "function": {"arguments": tc["function"]["arguments"]}}]},
+                                    }
+                                ],
+                            }
+                        )
+                    final_reason = "tool_calls" if tool_calls else "stop"
+                    stop_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": stream_created,
+                        "model": record["route_model"],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": final_reason}],
+                    }
+                    if usage:
+                        stop_chunk["usage"] = usage
+                    _sse_response(self, [base_chunk, *intermediate_chunks, stop_chunk], headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+                else:
+                    _json_response(self, 200, response_obj, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
             elif kind == "google-generative-ai":
                 key = self.server.auth_cache.resolve_api_key(endpoint) if endpoint else None
                 if not key:
@@ -666,20 +1303,44 @@ class LMOHandler(BaseHTTPRequestHandler):
                     self.wfile.write(response)
         except urllib.error.HTTPError as exc:
             response = exc.read()
-            error = f"HTTPError:{exc.code}"
-            trace.update({"status": exc.code, "error_type": "HTTPError", **self._trace_response_hash(response)})
             if endpoint and exc.code in {401, 403}:
                 self.server.auth_cache.invalidate(endpoint)
-            self.send_response(exc.code)
-            self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
-            self.send_header("X-Citadel-Trace-Id", trace["trace_id"])
-            self.send_header("Content-Length", str(len(response)))
-            self.end_headers()
-            self.wfile.write(response)
+            classification = _classify_upstream_exception(
+                exc,
+                default_timeout=self.server.proxy_timeout,
+                body_bytes=response,
+            )
+            extra = {
+                "max_concurrent_requests": effective_max_concurrent,
+                "available_concurrency": max(0, effective_max_concurrent - int((self.server.store.get_model(record["id"]) or {}).get("active_requests", 0) or 0)),
+            }
+            if int(exc.code) == 429:
+                storm = self.server.store.record_429(
+                    record["id"],
+                    window_seconds=self.server.config.storm_429_window_seconds,
+                    threshold=self.server.config.storm_429_threshold,
+                    cooldown_seconds=self.server.config.storm_cooldown_seconds,
+                )
+                extra["recent_429_count"] = int(storm.get("recent_429_count") or 0)
+            error = f"{classification['error_type']}:{classification.get('upstream_status') or exc.code}"
+            trace.update({"status": int(classification["status"]), "error_type": classification["error_type"], **self._trace_response_hash(response)})
+            _write_classified_error(self, classification, model=requested, trace_id=trace["trace_id"], extra=extra)
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            _json_response(self, 502, {"error": {"type": "upstream_failed", "model": requested, "stage": "proxy", "detail": error}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+            classification = _classify_upstream_exception(exc, default_timeout=self.server.proxy_timeout)
+            error = f"{classification['error_type']}:{type(exc).__name__}: {exc}"[:1000]
+            trace.update({"status": int(classification["status"]), "error_type": classification["error_type"]})
+            _write_classified_error(
+                self,
+                classification,
+                model=requested,
+                trace_id=trace["trace_id"],
+                extra={
+                    "max_concurrent_requests": effective_max_concurrent,
+                    "available_concurrency": max(0, effective_max_concurrent - int((self.server.store.get_model(record["id"]) or {}).get("active_requests", 0) or 0)),
+                },
+            )
         finally:
+            self.server.store.end_request(record["id"], ok=ok, error=error)
             trace.update({
                 "status": trace.get("status") or (200 if ok else 502),
                 "ok": ok,
@@ -687,7 +1348,6 @@ class LMOHandler(BaseHTTPRequestHandler):
                 "latency_ms": int((time.time() - started) * 1000),
             })
             self._save_trace(trace)
-            self.server.store.end_request(record["id"], ok=ok, error=error)
 
 
 class LMOHTTPServer(ThreadingHTTPServer):
@@ -710,6 +1370,17 @@ class LMOHTTPServer(ThreadingHTTPServer):
         if self.canary_interval > 0 and self.config.canaries:
             self.canary_thread = threading.Thread(target=self._canary_loop, daemon=True)
             self.canary_thread.start()
+        # Fable 5 L2: retention prune on a background thread. Default
+        # 60s, 10k traces. The prune is cheap; we don't expose the
+        # interval as config yet.
+        self._retention_interval = 60.0
+        self._retention_limit = int(
+            getattr(config, "trace_retention_limit", 10_000) or 10_000
+        )
+        self.retention_thread = threading.Thread(
+            target=self._retention_loop, daemon=True
+        )
+        self.retention_thread.start()
 
     def server_close(self) -> None:
         self.stop_event.set()
@@ -717,6 +1388,8 @@ class LMOHTTPServer(ThreadingHTTPServer):
             self.reaper_thread.join(timeout=2)
         if self.canary_thread and self.canary_thread.is_alive():
             self.canary_thread.join(timeout=2)
+        if hasattr(self, "retention_thread") and self.retention_thread.is_alive():
+            self.retention_thread.join(timeout=2)
         super().server_close()
 
     def _idle_reaper_loop(self) -> None:
@@ -726,6 +1399,19 @@ class LMOHTTPServer(ThreadingHTTPServer):
     def _canary_loop(self) -> None:
         while not self.stop_event.wait(self.canary_interval):
             self.run_canaries_once()
+
+    def _retention_loop(self) -> None:
+        """Fable 5 L2 (2026-06-12): prune `traces` table on a background
+        thread every 60s. The request hot path no longer pays the
+        10k-row subquery cost on every insert.
+        """
+        # Sleep on the same stop_event so server_close() wakes us.
+        while not self.stop_event.wait(self._retention_interval):
+            try:
+                self.store.prune_traces(self._retention_limit)
+            except Exception:  # noqa: BLE001
+                # Retention is best-effort; never crash the daemon.
+                pass
 
     def _local_base_url(self) -> str:
         host, port = self.server_address[:2]
@@ -775,4 +1461,4 @@ def create_server(host: str, port: int, config: LMOConfig, store: StateStore, *,
     auth_cache = AuthCache()
     records = discover_catalog(config.endpoints, config.policies, config.model_roots, auth_cache)
     store.save_catalog(records)
-    return LMOHTTPServer((host, port), config, store, verbose=verbose, auth_cache=auth_cache)
+    return LMOHTTPServer((host, port), config, store, verbose=verbose, proxy_timeout=float(config.upstream_timeout_seconds), auth_cache=auth_cache)

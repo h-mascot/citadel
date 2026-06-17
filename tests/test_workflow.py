@@ -28,6 +28,9 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
     last_headers: dict[str, str] = {}
     last_body: dict = {}
     sleep_seconds: float = 0.0
+    forced_error_status: int | None = None
+    forced_error_body: dict | None = None
+    forced_error_headers: dict[str, str] = {}
 
     def log_message(self, *args):
         pass
@@ -50,6 +53,13 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
         type(self).last_body = body
         if type(self).sleep_seconds:
             time.sleep(type(self).sleep_seconds)
+        if type(self).forced_error_status is not None:
+            self._send_status(
+                int(type(self).forced_error_status),
+                type(self).forced_error_body or {"error": {"message": "forced upstream error"}},
+                headers=type(self).forced_error_headers,
+            )
+            return
         if self.path == "/v1/chat/completions" and self.enabled():
             self._send({"id":"fake","choices":[{"message":{"role":"assistant","content":"ok:"+body.get("model","")}}]})
         elif self.path == "/v1/responses" and self.enabled():
@@ -65,6 +75,16 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
         data=json.dumps(obj).encode()
         self.send_response(200)
         self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers(); self.wfile.write(data)
+
+    def _send_status(self, status: int, obj: dict, headers: dict[str, str] | None = None):
+        data=json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type","application/json")
+        if headers:
+            for key, value in headers.items():
+                self.send_header(key, value)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers(); self.wfile.write(data)
 
@@ -115,6 +135,9 @@ class ServerCase(unittest.TestCase):
         FakeOpenAIHandler.last_headers = {}
         FakeOpenAIHandler.last_body = {}
         FakeOpenAIHandler.sleep_seconds = 0.0
+        FakeOpenAIHandler.forced_error_status = None
+        FakeOpenAIHandler.forced_error_body = None
+        FakeOpenAIHandler.forced_error_headers = {}
         self.fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAIHandler)
         self.fake_thread=threading.Thread(target=self.fake.serve_forever, daemon=True); self.fake_thread.start()
         self.base=f"http://127.0.0.1:{self.fake.server_port}/v1"
@@ -126,6 +149,9 @@ class ServerCase(unittest.TestCase):
         FakeOpenAIHandler.last_headers = {}
         FakeOpenAIHandler.last_body = {}
         FakeOpenAIHandler.sleep_seconds = 0.0
+        FakeOpenAIHandler.forced_error_status = None
+        FakeOpenAIHandler.forced_error_body = None
+        FakeOpenAIHandler.forced_error_headers = {}
 
     def test_parse_models_payload_accepts_openai_shapes(self):
         self.assertEqual(parse_models_payload({"data":[{"id":"b"},{"id":"a"},"c"]}), ["a","b","c"])
@@ -264,7 +290,119 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 codes=list(pool.map(call, range(8)))
             self.assertEqual(codes.count(200), 1, codes)
-            self.assertEqual(codes.count(429), 7, codes)
+            self.assertEqual(codes.count(429) + codes.count(503), 7, codes)
+            self.assertGreaterEqual(codes.count(429), 1, codes)
+            self.assertGreaterEqual(codes.count(503), 1, codes)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_alias_override_changes_concurrency_limit_and_models_metadata(self):
+        FakeOpenAIHandler.sleep_seconds = 0.25
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "model_aliases": {"citadel/frontier": {"target": "fake/tiny-model", "max_concurrent_requests": 3}},
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True,"max_concurrent_requests":1}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            with urllib.request.urlopen(root+"/v1/models") as r:
+                models=json.loads(r.read().decode())["data"]
+            alias=next(m for m in models if m["id"] == "citadel/frontier")
+            self.assertEqual(alias["max_concurrent_requests"], 3)
+            self.assertEqual(alias["available_concurrency"], 3)
+            self.assertEqual(alias["metadata"]["max_concurrent_requests"], 3)
+            self.assertEqual(alias["metadata"]["available_concurrency"], 3)
+
+            def call(_):
+                req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"citadel/frontier","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        r.read(); return r.status
+                except urllib.error.HTTPError as exc:
+                    exc.read(); return exc.code
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                codes=list(pool.map(call, range(4)))
+            self.assertEqual(codes.count(200), 3, codes)
+            self.assertEqual(codes.count(429), 1, codes)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_model_busy_429_records_storm_and_precheck_returns_503(self):
+        FakeOpenAIHandler.sleep_seconds = 0.3
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "storm_429_threshold": 1,
+            "storm_cooldown_seconds": 2.0,
+            "storm_429_window_seconds": 5.0,
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True,"max_concurrent_requests":1}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                in_flight = pool.submit(lambda: urllib.request.urlopen(req, timeout=5).read())
+                time.sleep(0.05)
+                with self.assertRaises(urllib.error.HTTPError) as busy_ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(busy_ctx.exception.code, 429)
+                busy_body=json.loads(busy_ctx.exception.read().decode())
+                self.assertEqual(busy_body["error"]["type"], "model_busy")
+                self.assertEqual(busy_ctx.exception.headers["X-Citadel-Error-Type"], "model_busy")
+                with self.assertRaises(urllib.error.HTTPError) as throttled_ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(throttled_ctx.exception.code, 503)
+                throttled_body=json.loads(throttled_ctx.exception.read().decode())
+                self.assertEqual(throttled_body["error"]["type"], "model_throttled")
+                self.assertEqual(throttled_ctx.exception.headers["X-Citadel-Error-Type"], "model_throttled")
+                self.assertGreaterEqual(int(throttled_ctx.exception.headers["Retry-After"]), 1)
+                in_flight.result(timeout=5)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_upstream_429_is_classified_and_followed_by_throttle_gate(self):
+        FakeOpenAIHandler.forced_error_status = 429
+        FakeOpenAIHandler.forced_error_body = {"error": {"message": "too many requests"}}
+        FakeOpenAIHandler.forced_error_headers = {"Retry-After": "1"}
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "storm_429_threshold": 1,
+            "storm_cooldown_seconds": 2.0,
+            "storm_429_window_seconds": 5.0,
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True,"max_concurrent_requests":4}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as rate_ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(rate_ctx.exception.code, 429)
+            rate_body=json.loads(rate_ctx.exception.read().decode())
+            self.assertEqual(rate_body["error"]["type"], "upstream_rate_limited")
+            self.assertEqual(rate_ctx.exception.headers["X-Citadel-Error-Type"], "upstream_rate_limited")
+            self.assertEqual(rate_ctx.exception.headers["X-Citadel-Upstream-Status"], "429")
+            with self.assertRaises(urllib.error.HTTPError) as throttled_ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(throttled_ctx.exception.code, 503)
+            throttled_body=json.loads(throttled_ctx.exception.read().decode())
+            self.assertEqual(throttled_body["error"]["type"], "model_throttled")
+            self.assertEqual(throttled_ctx.exception.headers["X-Citadel-Error-Type"], "model_throttled")
+            self.assertGreaterEqual(int(throttled_ctx.exception.headers["Retry-After"]), 1)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
@@ -350,7 +488,11 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
                 trace_id=r.headers.get("X-Citadel-Trace-Id")
             self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
             self.assertTrue(trace_id)
+            deadline = time.time() + 2
             traces=store.recent_traces()
+            while not traces and time.time() < deadline:
+                time.sleep(0.02)
+                traces=store.recent_traces()
             self.assertEqual(traces[0]["trace_id"], trace_id)
             self.assertEqual(traces[0]["model_requested"], "citadel/code")
             self.assertEqual(traces[0]["model_resolved"], "fake/tiny-model")
@@ -405,7 +547,12 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
             req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"no hash please"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
             with urllib.request.urlopen(req) as r:
                 json.loads(r.read().decode())
-            trace=store.recent_traces()[0]
+            deadline = time.time() + 2
+            traces=store.recent_traces()
+            while not traces and time.time() < deadline:
+                time.sleep(0.02)
+                traces=store.recent_traces()
+            trace=traces[0]
             self.assertEqual(trace["payload_mode"], "metadata_only")
             self.assertNotIn("prompt_hash", trace)
             self.assertNotIn("response_hash", trace)
@@ -659,6 +806,451 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
             self.assertIn("input", FakeOpenAIHandler.last_body)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_openai_responses_adapter_translates_tool_messages_and_tools(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"responses","base_url":self.base,"kind":"openai-responses","enabled":True,"static_only":True,"static_models":["response-model"],"auth_header":True}],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            payload={
+                "model":"responses/response-model",
+                "messages":[
+                    {"role":"user","content":"what is the weather in Lagos?"},
+                    {"role":"assistant","content":"","tool_calls":[
+                        {"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Lagos\"}"}},
+                    ]},
+                    {"role":"tool","tool_call_id":"call_1","content":"31C sunny"},
+                ],
+                "tools":[
+                    {"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},
+                ],
+                "tool_choice":"auto",
+            }
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok-response:response-model")
+            upstream = FakeOpenAIHandler.last_body
+            self.assertEqual(upstream["model"], "response-model")
+            input_items = upstream["input"]
+            types = [i.get("type") for i in input_items]
+            self.assertEqual(types, ["message", "function_call", "function_call_output"], types)
+            fc = next(i for i in input_items if i["type"] == "function_call")
+            self.assertEqual(fc["name"], "get_weather")
+            self.assertEqual(fc["call_id"], "call_1")
+            self.assertIn("Lagos", fc["arguments"])
+            fco = next(i for i in input_items if i["type"] == "function_call_output")
+            self.assertEqual(fco["call_id"], "call_1")
+            self.assertEqual(fco["output"], "31C sunny")
+            self.assertEqual(upstream["tools"], [
+                {"type":"function","name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}},
+            ])
+            self.assertEqual(upstream.get("tool_choice"), "auto")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_openai_responses_adapter_translates_forced_function_tool_choice(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"responses","base_url":self.base,"kind":"openai-responses","enabled":True,"static_only":True,"static_models":["response-model"],"auth_header":True}],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            payload={
+                "model":"responses/response-model",
+                "messages":[{"role":"user","content":"what is the weather in Lagos?"}],
+                "tools":[
+                    {"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},
+                ],
+                "tool_choice":{"type":"function","function":{"name":"get_weather"}},
+            }
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                json.loads(r.read().decode())
+            upstream = FakeOpenAIHandler.last_body
+            self.assertEqual(upstream.get("tool_choice"), {"type":"function","name":"get_weather"})
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_openai_responses_adapter_drops_orphan_tool_message(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"responses","base_url":self.base,"kind":"openai-responses","enabled":True,"static_only":True,"static_models":["response-model"],"auth_header":True}],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            payload={
+                "model":"responses/response-model",
+                "messages":[
+                    {"role":"user","content":"hi"},
+                    {"role":"tool","content":"x"},
+                ],
+            }
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                out=json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok-response:response-model")
+            upstream = FakeOpenAIHandler.last_body
+            types = [i.get("type") for i in upstream["input"]]
+            self.assertNotIn("function_call_output", types)
+            self.assertNotIn("tool", types)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+
+    def test_proxy_openai_responses_adapter_assistant_text_uses_output_text(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"responses","base_url":self.base,"kind":"openai-responses","enabled":True,"static_only":True,"static_models":["response-model"],"auth_header":True}],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            payload={
+                "model":"responses/response-model",
+                "messages":[
+                    {"role":"user","content":"say hi and call a function"},
+                    # assistant has BOTH text and tool_calls
+                    {"role":"assistant","content":"Hi! Calling get_weather.","tool_calls":[
+                        {"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Lagos\"}"}},
+                    ]},
+                    {"role":"tool","tool_call_id":"call_1","content":"31C sunny"},
+                ],
+            }
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                json.loads(r.read().decode())
+            upstream = FakeOpenAIHandler.last_body
+            input_items = upstream["input"]
+            types = [i.get("type") for i in input_items]
+            # First message is user→input_text, then function_call, then function_call_output
+            self.assertEqual(types, ["message", "function_call", "function_call_output"], types)
+            # The user message must use input_text content type
+            user_msg = next(i for i in input_items if i.get("type") == "message")
+            self.assertEqual(user_msg["role"], "user")
+            self.assertEqual(user_msg["content"][0]["type"], "input_text")
+            fc = next(i for i in input_items if i["type"] == "function_call")
+            self.assertEqual(fc["name"], "get_weather")
+            fco = next(i for i in input_items if i["type"] == "function_call_output")
+            self.assertEqual(fco["call_id"], "call_1")
+            self.assertEqual(fco["output"], "31C sunny")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_openai_responses_adapter_pure_assistant_text_uses_output_text(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"responses","base_url":self.base,"kind":"openai-responses","enabled":True,"static_only":True,"static_models":["response-model"],"auth_header":True}],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            payload={
+                "model":"responses/response-model",
+                "messages":[
+                    {"role":"user","content":"hi"},
+                    # pure assistant text (no tool_calls) - historically translated to input_text, must be output_text now
+                    {"role":"assistant","content":"hello back"},
+                    {"role":"user","content":"and goodbye"},
+                ],
+            }
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                json.loads(r.read().decode())
+            upstream = FakeOpenAIHandler.last_body
+            msgs = [i for i in upstream["input"] if i.get("type") == "message"]
+            self.assertEqual(len(msgs), 3, msgs)
+            self.assertEqual(msgs[1]["role"], "assistant")
+            self.assertEqual(msgs[1]["content"][0]["type"], "output_text", msgs[1])
+            self.assertEqual(msgs[1]["content"][0]["text"], "hello back")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+
+
+    # --- Fable 5 Phase 1 tests (R2 / R5 / O1 / L2) ---
+
+    def test_compat_dataclass_reads_camel_case(self):
+        from lmo.config import Compat
+        c = Compat.from_dict({"supportsTemperature": False, "requiresStringContent": True})
+        self.assertFalse(c.supports_temperature)
+        self.assertTrue(c.requires_string_content)
+        self.assertTrue(c.supports_developer_role)
+        self.assertFalse(c.strict_message_keys)
+
+    def test_compat_dataclass_reads_snake_case(self):
+        from lmo.config import Compat
+        c = Compat.from_dict({"supports_temperature": False, "strict_message_keys": True})
+        self.assertFalse(c.supports_temperature)
+        self.assertTrue(c.strict_message_keys)
+
+    def test_compat_dataclass_camel_case_takes_precedence(self):
+        from lmo.config import Compat
+        # Both keys present: camelCase wins.
+        c = Compat.from_dict({"supportsTemperature": False, "supports_temperature": True})
+        self.assertFalse(c.supports_temperature)
+
+    def test_compat_dataclass_defaults_to_true(self):
+        from lmo.config import Compat
+        c = Compat.from_dict({})
+        self.assertTrue(c.supports_temperature)
+        self.assertTrue(c.supports_developer_role)
+        self.assertFalse(c.requires_string_content)
+        self.assertFalse(c.strict_message_keys)
+
+    def test_compat_dataclass_none_safe(self):
+        from lmo.config import Compat
+        c = Compat.from_dict(None)
+        self.assertTrue(c.supports_temperature)
+
+    def test_state_store_prune_traces(self):
+        # Insert N+5 traces with increasing ts; prune to N; assert N+5 is
+        # reduced to N.
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "endpoints": [],
+            "policies": {"default": {}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            base_ts = time.time()
+            for i in range(15):
+                store.save_trace({
+                    "trace_id": f"t{i:02d}",
+                    "ts": base_ts + i,
+                    "caller": "test",
+                    "path": "/v1/chat/completions",
+                    "model_requested": "fake/test",
+                    "model_resolved": "fake/test",
+                    "upstream_model": "test",
+                    "status": 200,
+                    "ok": True,
+                    "latency_ms": 1,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                })
+            deleted = store.prune_traces(10)
+            self.assertEqual(deleted, 5)
+            remaining = store.recent_traces(100)
+            self.assertEqual(len(remaining), 10)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_state_store_prune_traces_disabled(self):
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "endpoints": [],
+            "policies": {"default": {}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            self.assertEqual(store.prune_traces(0), 0)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_state_store_get_trace_by_id(self):
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "endpoints": [],
+            "policies": {"default": {}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            base_ts = time.time()
+            for i in range(3):
+                store.save_trace({
+                    "trace_id": f"t{i:02d}",
+                    "ts": base_ts + i,
+                    "model_requested": "fake/test",
+                    "ok": True,
+                    "status": 200,
+                    "latency_ms": 1,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                })
+            t = store.get_trace("t01")
+            self.assertIsNotNone(t)
+            self.assertEqual(t["trace_id"], "t01")
+            self.assertIsNone(store.get_trace("nonexistent"))
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_state_store_related_traces(self):
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "endpoints": [],
+            "policies": {"default": {}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            base_ts = time.time()
+            for i, model in enumerate(["a/x", "a/x", "b/y", "a/x", "a/x"]):
+                store.save_trace({
+                    "trace_id": f"t{i:02d}",
+                    "ts": base_ts + i * 5,
+                    "model_requested": model,
+                    "ok": True,
+                    "status": 200,
+                    "latency_ms": 1,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                })
+            related = store.related_traces("a/x", around_ts=base_ts + 5, window_seconds=15, limit=10)
+            # Traces with model="a/x" within [base-10, base+20]:
+            #   t00 (a/x, base+0), t01 (a/x, base+5), t03 (a/x, base+15),
+            #   t04 (a/x, base+20). t02 is "b/y" and is filtered out.
+            model_ids = [r["model_requested"] for r in related]
+            self.assertEqual(model_ids, ["a/x", "a/x", "a/x", "a/x"])
+            trace_ids = [r["trace_id"] for r in related]
+            self.assertEqual(trace_ids, ["t04", "t03", "t01", "t00"])  # DESC by ts
+            # Sanity: b/y is filtered out.
+            self.assertNotIn("t02", trace_ids)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_static_only_with_failing_api_key_command_is_cold(self):
+        # Fable 5 R5: a static_only endpoint with a broken api_key_command
+        # should be marked `cold` with `auth_unresolved:...` so the
+        # operator sees the failure immediately.
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "endpoints": [{
+                "name": "broken",
+                "base_url": "http://127.0.0.1:1",
+                "kind": "openai-responses",
+                "enabled": True,
+                "static_only": True,
+                "static_models": ["m"],
+                "api_key_command": "false",  # exits 1, returns empty
+                "auth_header": True,
+            }],
+            "policies": {"default": {"expose_to_openclaw": True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            records = store.load_catalog()
+            self.assertEqual(len(records), 1)
+            rec = records[0]
+            self.assertEqual(rec["state"], "cold")
+            self.assertIsNotNone(rec.get("error"))
+            self.assertIn("auth_unresolved", rec["error"])
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_static_only_with_only_auth_header_is_ready(self):
+        # Backward-compat: a static_only endpoint with `auth_header: True`
+        # and no api_key_* is the legacy "trust the operator" config. The
+        # eager probe (R5) should NOT second-guess this.
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "endpoints": [{
+                "name": "legacy",
+                "base_url": "http://127.0.0.1:1",
+                "kind": "openai-responses",
+                "enabled": True,
+                "static_only": True,
+                "static_models": ["m"],
+                "auth_header": True,
+            }],
+            "policies": {"default": {"expose_to_openclaw": True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            records = store.load_catalog()
+            self.assertEqual(len(records), 1)
+            rec = records[0]
+            self.assertEqual(rec["state"], "ready")
+            self.assertIsNone(rec.get("error"))
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_extract_responses_result_returns_text_and_tool_calls(self):
+        # Build a fake Responses API payload with a message + a function_call.
+        payload = {
+            "output": [
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "calling now"}],
+                },
+                {
+                    "type": "function_call",
+                    "name": "get_weather",
+                    "call_id": "call_abc",
+                    "arguments": "{\"city\": \"Lagos\"}",
+                },
+            ]
+        }
+        from lmo.server import _extract_responses_result
+        text, tool_calls = _extract_responses_result(payload)
+        self.assertEqual(text, "calling now")
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0]["id"], "call_abc")
+        self.assertEqual(tool_calls[0]["function"]["name"], "get_weather")
+        self.assertIn("Lagos", tool_calls[0]["function"]["arguments"])
+
+    def test_extract_responses_result_text_only_payload(self):
+        payload = {"output_text": "hello"}
+        from lmo.server import _extract_responses_result
+        text, tool_calls = _extract_responses_result(payload)
+        self.assertEqual(text, "hello")
+        self.assertEqual(tool_calls, [])
+
+    def test_extract_responses_result_tool_call_only_payload(self):
+        payload = {
+            "output": [
+                {
+                    "type": "function_call",
+                    "name": "terminal",
+                    "call_id": "call_xyz",
+                    "arguments": "{\"command\":\"ls\"}",
+                }
+            ]
+        }
+        from lmo.server import _extract_responses_result
+        text, tool_calls = _extract_responses_result(payload)
+        self.assertEqual(text, "")
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0]["function"]["name"], "terminal")
 
     def test_proxy_google_adapter_returns_chat_shape(self):
         cfg_path=Path(self.tmp.name)/"config.json"

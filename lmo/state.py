@@ -78,6 +78,8 @@ RUNTIME_FIELDS = {
     "last_unload_result",
     "last_probe",
     "last_error_at",
+    "recent_429_ts",
+    "throttled_until",
 }
 
 
@@ -150,17 +152,79 @@ class StateStore:
                     json.dumps(payload, sort_keys=True),
                 ),
             )
-            if retention_limit > 0:
-                self.conn.execute(
-                    "delete from traces where trace_id not in (select trace_id from traces order by ts desc limit ?)",
-                    (retention_limit,),
-                )
+            # Fable 5 L2 (2026-06-12): retention prune moved out of the
+            # request hot path into a background thread (see
+            # `LMOHTTPServer._retention_loop`). The hot path now only
+            # inserts; the prune runs every 60s.
             self.conn.commit()
             return trace_id
+
+    def prune_traces(self, retention_limit: int = 10_000) -> int:
+        """Delete traces beyond the retention limit. Returns rowcount.
+
+        Called from a background thread. Cheap: uses
+        `ts < (SELECT ts FROM traces ORDER BY ts DESC LIMIT 1 OFFSET ?)`
+        so the subquery materializes only the boundary row.
+        """
+        if retention_limit <= 0:
+            return 0
+        with self._lock:
+            # Keep the N newest; delete everything older than the
+            # Nth-newest. With N=10 and 15 traces, OFFSET 9 LIMIT 1
+            # returns the 10th-newest row, and `ts <` keeps it and
+            # the 9 newer, deleting the 5 older.
+            cursor = self.conn.execute(
+                "delete from traces where ts < ("
+                "  select ts from traces order by ts desc limit 1 offset ?"
+                ")",
+                (retention_limit - 1,),
+            )
+            self.conn.commit()
+            return cursor.rowcount
 
     def recent_traces(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute("select payload from traces order by ts desc limit ?", (limit,)).fetchall()
+            return [json.loads(row["payload"]) for row in rows]
+
+    def get_trace(self, trace_id: str) -> dict[str, Any] | None:
+        """Fetch a single trace by id. Returns None if not found.
+
+        Fable 5 O1 (2026-06-12): operators previously had to grep the
+        SQLite file when they had a `X-Citadel-Trace-Id` from a failed
+        client request.
+        """
+        with self._lock:
+            row = self.conn.execute(
+                "select payload from traces where trace_id = ? order by ts desc limit 1",
+                (trace_id,),
+            ).fetchone()
+            return json.loads(row["payload"]) if row else None
+
+    def related_traces(
+        self,
+        model_requested: str,
+        *,
+        around_ts: float,
+        window_seconds: float = 60.0,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Traces for the same model within ±window_seconds of `around_ts`.
+
+        Used by the `/admin/traces/<id>` endpoint to surface context:
+        "this trace failed; here are the previous N attempts for the
+        same model around the same time".
+        """
+        with self._lock:
+            lo = around_ts - window_seconds
+            hi = around_ts + window_seconds
+            rows = self.conn.execute(
+                "select payload from traces "
+                "where json_extract(payload, '$.model_requested') = ? "
+                "and ts between ? and ? "
+                "order by ts desc limit ?",
+                (model_requested, lo, hi, limit + 1),
+            ).fetchall()
             return [json.loads(row["payload"]) for row in rows]
 
     def save_route_health(self, route_id: str, payload: dict[str, Any]) -> None:
@@ -253,6 +317,79 @@ class StateStore:
             self.conn.commit()
             self.record_event("request_started", {"model_id": model_id, "active_requests": active})
             return {"ok": True, "payload": payload}
+
+    def record_429(
+        self,
+        model_id: str,
+        *,
+        window_seconds: float = 5.0,
+        threshold: int = 3,
+        cooldown_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        """Append a 429 timestamp to the model's sliding-window ring.
+
+        Returns the updated record plus a `recent_429_count` field. The
+        proxy checks this on every request; once the count crosses the
+        configured threshold, the next request gets a synthesised
+        `model_throttled` 503 with `Retry-After: storm_cooldown_seconds`
+        so the upstream gets a chance to drain.
+
+        Fable 5 hardening (2026-06-17).
+        """
+        with self._lock:
+            payload = self._existing_payload(model_id)
+            if not payload:
+                return {}
+            now = time.time()
+            cutoff = now - float(window_seconds)
+            ring = [float(x) for x in (payload.get("recent_429_ts") or []) if float(x) >= cutoff]
+            ring.append(now)
+            payload["recent_429_ts"] = ring[-32:]  # cap ring at 32
+            gate_until = float(payload.get("throttled_until", 0) or 0)
+            if len(ring) >= max(1, int(threshold)):
+                gate_until = max(gate_until, now + float(cooldown_seconds))
+            payload["throttled_until"] = gate_until if gate_until > now else 0.0
+            self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
+            self.conn.commit()
+            payload["recent_429_count"] = len(ring)
+            payload["retry_after_seconds"] = max(0.0, float(payload.get("throttled_until", 0) or 0) - now)
+            return payload
+
+    def evaluate_throttle_gate(
+        self,
+        model_id: str,
+        threshold: int,
+        cooldown_seconds: float,
+        *,
+        window_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        """Check whether the model is currently in throttle-gate mode.
+
+        Returns a dict with `throttled` (bool), `retry_after_seconds`
+        (float, only set if throttled), and `recent_429_count` (int).
+        Fable 5 hardening (2026-06-17).
+        """
+        with self._lock:
+            payload = self._existing_payload(model_id)
+            if not payload:
+                return {"throttled": False, "recent_429_count": 0}
+            now = time.time()
+            ring = [float(x) for x in (payload.get("recent_429_ts") or [])]
+            cutoff = now - float(window_seconds)
+            recent = [t for t in ring if t >= cutoff]
+            gate_until = float(payload.get("throttled_until", 0) or 0)
+            if len(recent) >= max(1, int(threshold)):
+                gate_until = max(gate_until, now + float(cooldown_seconds))
+            throttled = gate_until > now
+            payload["recent_429_ts"] = recent[-32:]
+            payload["throttled_until"] = gate_until if throttled else 0.0
+            self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
+            self.conn.commit()
+            return {
+                "throttled": bool(throttled),
+                "retry_after_seconds": max(0.0, gate_until - now) if throttled else 0.0,
+                "recent_429_count": len(recent),
+            }
 
     def begin_request(self, model_id: str) -> dict[str, Any] | None:
         result = self.try_begin_request(model_id, 10**9)

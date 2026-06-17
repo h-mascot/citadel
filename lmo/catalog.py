@@ -9,7 +9,7 @@ import urllib.request
 from typing import Any
 
 from .config import EndpointConfig, Policy
-from .auth import AuthCache, auth_headers
+from .auth import AuthCache, auth_headers, resolve_api_key
 from .model_metadata import finalise_metadata, metadata_from_model_roots, parse_models_metadata
 
 
@@ -199,7 +199,47 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
 
     now = time.time()
     if endpoint.static_only:
-        external_static_ready = bool(endpoint.auth_header or endpoint.api_key_env or endpoint.api_key_command)
+        # Fable 5 R5: for static_only endpoints we previously only checked
+        # that *some* auth field was configured, not that it resolved.
+        # An endpoint with a flaky `api_key_command` was still marked
+        # ready and the proxy would 401 minutes later. We now probe
+        # eagerly and mark the record `cold` with `auth_unresolved`
+        # on a real failure.
+        #
+        # We only flag as `auth_unresolved` when:
+        # 1. The endpoint has an api_key_command that exited non-zero
+        #    (raised RuntimeError in `resolve_api_key`).
+        # 2. The endpoint has an api_key_command that returned empty.
+        # We do NOT flag when auth_header is False (some adapters like
+        # Google deliver the key via query parameter, so the headers
+        # dict is legitimately empty).
+        has_auth_config = bool(
+            endpoint.auth_header or endpoint.api_key_env or endpoint.api_key_command
+        )
+        auth_unresolved: str | None = None
+        if endpoint.api_key_command and endpoint.auth_header:
+            try:
+                headers = auth_cache.auth_headers(endpoint) if auth_cache else auth_headers(endpoint)
+            except Exception as exc:  # noqa: BLE001
+                auth_unresolved = f"auth_unresolved:{type(exc).__name__}: {exc}"
+            else:
+                # auth_header=True but headers is empty: the command
+                # succeeded but returned no key. Real failure.
+                if not headers:
+                    auth_unresolved = "auth_unresolved:empty_key"
+        elif endpoint.api_key_command and not endpoint.auth_header:
+            # Adapters that deliver the key via query param: probe by
+            # calling resolve_api_key directly to catch exit-code / empty
+            # failures.
+            try:
+                key = (auth_cache.resolve_api_key(endpoint) if auth_cache
+                       else resolve_api_key(endpoint))
+            except Exception as exc:  # noqa: BLE001
+                auth_unresolved = f"auth_unresolved:{type(exc).__name__}: {exc}"
+            else:
+                if not key:
+                    auth_unresolved = "auth_unresolved:empty_key"
+        external_static_ready = has_auth_config and not auth_unresolved
         return [
             _record(
                 endpoint,
@@ -208,7 +248,7 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
                 healthy=external_static_ready,
                 loaded=external_static_ready,
                 state="ready" if external_static_ready else "cold",
-                error=None if external_static_ready else "static_only_missing_auth",
+                error=None if external_static_ready else (auth_unresolved or "static_only_missing_auth"),
                 now=now,
                 model_roots=model_roots,
             )
