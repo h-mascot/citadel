@@ -365,7 +365,7 @@
     "azure-openai-responses/gpt-5.5": {
       "idle_ttl_seconds": 1200,
       "keep_resident": true,
-      "max_concurrent_requests": 6,
+      "max_concurrent_requests": 10,
       "benchmark_eligible": false,
       "expose_to_openclaw": true,
       "context_window": 1000000,
