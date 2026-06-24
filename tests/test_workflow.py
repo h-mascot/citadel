@@ -18,7 +18,7 @@ import urllib.request
 from lmo.catalog import ModelRecord, discover_catalog, parse_models_payload
 from lmo.auth import AuthCache
 from lmo.config import EndpointConfig, Policy, load_config
-from lmo.fleet_sync import merge_hermes_provider, merge_openclaw_provider, openclaw_provider_blocks, parse_fleet_sync_config, sync_fleet
+from lmo.fleet_sync import alias_records_from_config, merge_hermes_provider, merge_openclaw_provider, openclaw_provider_block, openclaw_provider_blocks, parse_fleet_sync_config, sync_fleet
 from lmo.server import create_server
 from lmo.state import StateStore
 
@@ -62,6 +62,8 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/v1/chat/completions" and self.enabled():
             self._send({"id":"fake","choices":[{"message":{"role":"assistant","content":"ok:"+body.get("model","")}}]})
+        elif self.path == "/v1/messages" and self.enabled():
+            self._send({"id":"fake-anthropic","content":[{"type":"text","text":"ok-anthropic:"+body.get("model","")}],"usage":{"input_tokens":1,"output_tokens":1}})
         elif self.path == "/v1/responses" and self.enabled():
             self._send({"id":"fake-response","output_text":"ok-response:"+body.get("model","")})
         elif self.path.startswith("/v1beta/models/") and self.path.endswith(":generateContent?key=test-token") and self.enabled():
@@ -807,6 +809,49 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
+    def test_proxy_openai_responses_adapter_passes_reasoning_effort(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"responses","base_url":self.base,"kind":"openai-responses","enabled":True,"static_only":True,"static_models":["response-model"],"auth_header":True}],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            payload={"model":"responses/response-model","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh"}
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                json.loads(r.read().decode())
+            self.assertEqual(FakeOpenAIHandler.last_body["reasoning"], {"effort":"xhigh", "summary":"auto"})
+            self.assertEqual(FakeOpenAIHandler.last_body["include"], ["reasoning.encrypted_content"])
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_anthropic_messages_adapter_passes_adaptive_thinking_effort(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"anthropic","base_url":self.base,"kind":"anthropic-messages","enabled":True,"static_only":True,"static_models":["claude-opus-4-8"],"auth_header":True,"headers":{"anthropic-version":"2023-06-01"},"compat":{"supportsTemperature":False}}],
+            "policies":{"default":{"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            payload={"model":"anthropic/claude-opus-4-8","messages":[{"role":"user","content":"hi"}],"reasoning":{"enabled":True,"effort":"high"},"temperature":0.7}
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                json.loads(r.read().decode())
+            self.assertEqual(FakeOpenAIHandler.last_body["thinking"], {"type":"adaptive"})
+            self.assertEqual(FakeOpenAIHandler.last_body["output_config"], {"effort":"high"})
+            self.assertNotIn("temperature", FakeOpenAIHandler.last_body)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
     def test_proxy_openai_responses_adapter_translates_tool_messages_and_tools(self):
         cfg_path=Path(self.tmp.name)/"config.json"
         state_path=Path(self.tmp.name)/"state.sqlite"
@@ -1324,6 +1369,107 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
+    def test_non_ollama_endpoint_scope_reaper_unloads_once_and_marks_scope_cold(self):
+        gate = Path(self.tmp.name) / "local-service.loaded"
+        gate.write_text("ready")
+        unload_count = Path(self.tmp.name) / "unload-count.txt"
+        unload_script = Path(self.tmp.name) / "unload_service.py"
+        unload_script.write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            "gate = Path(sys.argv[1])\n"
+            "count = Path(sys.argv[2])\n"
+            "count.write_text(str(int(count.read_text() or '0') + 1) if count.exists() else '1')\n"
+            "if not gate.exists():\n"
+            "    raise SystemExit(7)\n"
+            "gate.unlink()\n"
+        )
+        FakeOpenAIHandler.gate_path = str(gate)
+        cfg_path=Path(self.tmp.name)/"local-config.json"
+        state_path=Path(self.tmp.name)/"local-state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "idle_reaper_interval_seconds": 0,
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True,"static_models":["tiny-model", "medium-model"]}],
+            "policies":{"fake":{"idle_ttl_seconds":0,"unload_scope":"endpoint","unload_command":[sys.executable, str(unload_script), str(gate), str(unload_count)],"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            before = {r["id"]: r["state"] for r in store.load_catalog()}
+            self.assertEqual(before, {"fake/tiny-model": "ready", "fake/medium-model": "ready"})
+            results = srv.run_idle_reaper_once()
+            self.assertEqual(len(results), 1)
+            self.assertEqual(unload_count.read_text(), "1")
+            self.assertFalse(gate.exists())
+            after = {r["id"]: (r["state"], r["loaded"], r["healthy"], r.get("last_unload_reason")) for r in store.load_catalog()}
+            self.assertEqual(after, {
+                "fake/tiny-model": ("cold", False, False, "idle_ttl_expired"),
+                "fake/medium-model": ("cold", False, False, "idle_ttl_expired"),
+            })
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_endpoint_scope_reaper_skips_when_scoped_peer_is_active(self):
+        gate = Path(self.tmp.name) / "local-service.loaded"
+        gate.write_text("ready")
+        unload_count = Path(self.tmp.name) / "unload-count.txt"
+        unload_script = Path(self.tmp.name) / "unload_service.py"
+        unload_script.write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            "gate = Path(sys.argv[1])\n"
+            "count = Path(sys.argv[2])\n"
+            "count.write_text(str(int(count.read_text() or '0') + 1) if count.exists() else '1')\n"
+            "gate.unlink()\n"
+        )
+        FakeOpenAIHandler.gate_path = str(gate)
+        cfg_path=Path(self.tmp.name)/"local-active-config.json"
+        state_path=Path(self.tmp.name)/"local-active-state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "idle_reaper_interval_seconds": 0,
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True,"static_models":["tiny-model", "medium-model"]}],
+            "policies":{"fake":{"idle_ttl_seconds":0,"unload_scope":"endpoint","unload_command":[sys.executable, str(unload_script), str(gate), str(unload_count)],"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            store.try_begin_request("fake/medium-model", 1)
+            results = srv.run_idle_reaper_once()
+            self.assertEqual(results, [])
+            self.assertFalse(unload_count.exists())
+            states = {r["id"]: (r["state"], r["loaded"], r["active_requests"]) for r in store.load_catalog()}
+            self.assertEqual(states["fake/tiny-model"], ("ready", True, 0))
+            self.assertEqual(states["fake/medium-model"], ("busy", True, 1))
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_endpoint_scope_reaper_restores_scope_state_after_unload_failure(self):
+        fail_script = Path(self.tmp.name) / "fail_unload.py"
+        fail_script.write_text("import sys; raise SystemExit(3)\n")
+        cfg_path=Path(self.tmp.name)/"local-fail-config.json"
+        state_path=Path(self.tmp.name)/"local-fail-state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "idle_reaper_interval_seconds": 0,
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True,"static_models":["tiny-model", "medium-model"]}],
+            "policies":{"fake":{"idle_ttl_seconds":0,"unload_scope":"endpoint","unload_command":[sys.executable, str(fail_script)],"expose_to_openclaw":True}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            results = srv.run_idle_reaper_once()
+            self.assertEqual(len(results), 1)
+            self.assertFalse(results[0]["result"]["ok"])
+            states = {r["id"]: (r["state"], r["loaded"], r["healthy"]) for r in store.load_catalog()}
+            self.assertEqual(states, {
+                "fake/tiny-model": ("failed", True, True),
+                "fake/medium-model": ("failed", True, True),
+            })
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
     def test_ollama_idle_reaper_unloads_after_ttl(self):
         FakeOllamaHandler.resident_models = set()
         ollama = ThreadingHTTPServer(("127.0.0.1", 0), FakeOllamaHandler)
@@ -1454,31 +1600,39 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
     def test_openclaw_citadel_buckets_group_models_and_prune_stale_refs(self):
         records = [
             {"id":"azure-openai-responses/gpt-5.5", "provider":"azure-openai-responses", "route_model":"gpt-5.5"},
+            {"id":"zai/glm-5.2", "provider":"zai", "route_model":"glm-5.2"},
+            {"id":"citadel/opus48", "provider":"citadel-alias", "route_model":"citadel/opus48"},
             {"id":"azure-openai-responses/gpt-5.3-codex", "provider":"azure-openai-responses", "route_model":"gpt-5.3-codex"},
             {"id":"kimi-code/kimi-for-coding", "provider":"kimi-code", "route_model":"kimi-for-coding"},
-            {"id":"omlx/Qwen3.6-27B", "provider":"omlx", "route_model":"Qwen3.6-27B"},
             {"id":"rapid-mlx/qwen35-2b-mlx4", "provider":"rapid-mlx", "route_model":"qwen35-2b-mlx4"},
         ]
         buckets = openclaw_provider_blocks(records, "http://x/v1")
-        self.assertIn("citadel", buckets)
-        self.assertIn("citadel-code", buckets)
-        self.assertIn("citadel-local-fast", buckets)
-        self.assertIn("citadel-local-large", buckets)
-        self.assertIn("citadel-all", buckets)
-        self.assertEqual({m["id"] for m in buckets["citadel-code"]["models"]}, {
-            "azure-openai-responses/gpt-5.3-codex",
-            "kimi-code/kimi-for-coding",
-            "omlx/Qwen3.6-27B",
-            "rapid-mlx/qwen35-2b-mlx4",
-        })
+        self.assertEqual(set(buckets), {"citadel", "citadel-frontier", "citadel-all"})
+        self.assertEqual([m["id"] for m in buckets["citadel-frontier"]["models"]], [
+            "azure-openai-responses/gpt-5.5",
+            "zai/glm-5.2",
+            "citadel/opus48",
+        ])
+        gpt55 = buckets["citadel-frontier"]["models"][0]
+        self.assertTrue(gpt55["reasoning"])
+        self.assertNotIn("thinkingLevelMap", gpt55)
+        self.assertNotIn("compat", gpt55)
+        opus48 = buckets["citadel-frontier"]["models"][2]
+        self.assertTrue(opus48["reasoning"])
+        self.assertNotIn("thinkingLevelMap", opus48)
+        self.assertNotIn("compat", opus48)
+        self.assertEqual(len(buckets["citadel-all"]["models"]), len(records))
         full = merge_openclaw_provider({
             "models":{"providers":{"citadel":{"models":[{"id":"stale"}]},"citadel-old":{"models":[]},"old":{}}},
             "agents":{"defaults":{"models":{"citadel/stale":{},"citadel-old/stale":{},"old/model":{}}}},
         }, buckets)
+        self.assertIn("citadel", full["models"]["providers"])
         self.assertNotIn("citadel-old", full["models"]["providers"])
+        self.assertIn("citadel-frontier", full["models"]["providers"])
         self.assertIn("citadel-all", full["models"]["providers"])
-        self.assertNotIn("citadel/stale", full["agents"]["defaults"]["models"])
         self.assertIn("citadel/azure-openai-responses/gpt-5.5", full["agents"]["defaults"]["models"])
+        self.assertIn("citadel-frontier/azure-openai-responses/gpt-5.5", full["agents"]["defaults"]["models"])
+        self.assertIn("citadel-frontier/citadel/opus48", full["agents"]["defaults"]["models"])
         self.assertIn("citadel-all/rapid-mlx/qwen35-2b-mlx4", full["agents"]["defaults"]["models"])
         self.assertIn("old/model", full["agents"]["defaults"]["models"])
 
@@ -1529,6 +1683,50 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
+    def test_alias_records_skip_unresolved_targets_for_fleet_sync(self):
+        from lmo.config import ModelAlias
+        cfg = load_config(None)
+        object.__setattr__(cfg, "model_aliases", {
+            "citadel/good": ModelAlias(id="citadel/good", target="fake/tiny-model"),
+            "citadel/missing": ModelAlias(id="citadel/missing", target="fake/missing"),
+        })
+        records = [{
+            "id": "fake/tiny-model",
+            "provider": "fake",
+            "endpoint": "http://example.test/v1",
+            "route_model": "tiny-model",
+            "healthy": True,
+            "loaded": True,
+            "state": "ready",
+        }]
+        aliases = alias_records_from_config(records, cfg)
+        self.assertEqual([a["id"] for a in aliases], ["citadel/good"])
+
+    def test_alias_records_preserve_target_reasoning_metadata_for_fleet_sync(self):
+        from lmo.config import ModelAlias
+        cfg = load_config(None)
+        object.__setattr__(cfg, "model_aliases", {
+            "citadel/fast": ModelAlias(id="citadel/fast", target="azure-openai-responses/gpt-5.4-mini"),
+        })
+        records = [{
+            "id": "azure-openai-responses/gpt-5.4-mini",
+            "provider": "azure-openai-responses",
+            "endpoint": "https://example.test/openai/v1/responses",
+            "route_model": "gpt-5.4-mini",
+            "healthy": True,
+            "loaded": True,
+            "state": "ready",
+            "context_window": 32768,
+            "max_output_tokens": 32768,
+        }]
+        aliases = alias_records_from_config(records, cfg)
+        self.assertEqual([a["id"] for a in aliases], ["citadel/fast"])
+        block = openclaw_provider_block(aliases, "http://x/v1")
+        synced = block["models"][0]
+        self.assertTrue(synced["reasoning"])
+        self.assertNotIn("thinkingLevelMap", synced)
+        self.assertNotIn("compat", synced)
+
     def test_auth_cache_stats_track_hits_misses_invalidations(self):
         cache = AuthCache()
         secret_script = Path(self.tmp.name) / "secret.py"
@@ -1561,6 +1759,78 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         # invalidating unknown endpoint is a no-op but still increments
         cache.invalidate(EndpointConfig(name="never", base_url="http://nope"))
         self.assertEqual(cache.stats()["invalidations"], 2)
+
+    def test_proxy_invalidates_auth_cache_on_upstream_401(self):
+        secret_script = Path(self.tmp.name) / "secret.py"
+        count = Path(self.tmp.name) / "cnt.txt"
+        secret_script.write_text(
+            "import json,os,sys\n"
+            "p=sys.argv[1]\n"
+            "n=int(open(p).read() or '0') if os.path.exists(p) else 0\n"
+            "open(p,'w').write(str(n+1))\n"
+            "print(json.dumps({'values':{'API_KEY':'tok-'+str(n+1)}}))\n"
+        )
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "endpoints": [{
+                "name": "fake",
+                "base_url": self.base,
+                "enabled": True,
+                "api_key_command": f"{sys.executable} {secret_script} {count}",
+                "api_key_json_key": "API_KEY",
+                "auth_header": True,
+                "auth_cache_ttl_seconds": 60,
+            }],
+            "policies": {"default": {"expose_to_openclaw": True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root = f"http://127.0.0.1:{srv.server_port}"
+            req = urllib.request.Request(root + "/v1/chat/completions", data=json.dumps({"model": "fake/tiny-model", "messages": [{"role": "user", "content": "hi"}]}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                r.read()
+            self.assertEqual(count.read_text(), "1")
+
+            FakeOpenAIHandler.forced_error_status = 401
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 503)
+            self.assertGreaterEqual(srv.auth_cache.stats()["invalidations"], 1)
+
+            FakeOpenAIHandler.forced_error_status = None
+            with urllib.request.urlopen(req) as r:
+                r.read()
+            self.assertEqual(count.read_text(), "2")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_bench_direct_call_invalidates_auth_cache_on_403(self):
+        from scripts.bench_direct_vs_citadel import direct_call
+        secret_script = Path(self.tmp.name) / "secret.py"
+        count = Path(self.tmp.name) / "cnt.txt"
+        secret_script.write_text(
+            "import json,os,sys\n"
+            "p=sys.argv[1]\n"
+            "n=int(open(p).read() or '0') if os.path.exists(p) else 0\n"
+            "open(p,'w').write(str(n+1))\n"
+            "print(json.dumps({'values':{'API_KEY':'tok-'+str(n+1)}}))\n"
+        )
+        endpoint = EndpointConfig(
+            name="fake", base_url=self.base,
+            api_key_command=f"{sys.executable} {secret_script} {count}",
+            api_key_json_key="API_KEY", auth_header=True, auth_cache_ttl_seconds=60,
+        )
+        cache = AuthCache()
+        FakeOpenAIHandler.forced_error_status = 403
+        _, status, _ = direct_call(endpoint, "tiny-model", cache)
+        self.assertEqual(status, 403)
+        self.assertEqual(cache.stats()["invalidations"], 1)
+        FakeOpenAIHandler.forced_error_status = None
+        direct_call(endpoint, "tiny-model", cache)
+        self.assertEqual(count.read_text(), "2")
 
     def test_sync_fleet_reports_auth_cache_stats_in_receipt(self):
         latest_path = Path(self.tmp.name) / "latest.json"

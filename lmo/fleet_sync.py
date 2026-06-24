@@ -65,16 +65,81 @@ def redacted_path(path: str) -> str:
 def openclaw_model_block(record: dict[str, Any]) -> dict[str, Any]:
     context_window = int(record.get("context_window") or 32768)
     max_tokens = int(record.get("max_output_tokens") or min(context_window, 32768))
-    return {
+    block = {
         "id": record["id"],
         "name": record["id"],
         "api": "openai-completions",
-        "reasoning": False,
+        "reasoning": _supports_reasoning(record),
         "input": ["text"],
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
         "contextWindow": context_window,
         "maxTokens": min(max_tokens, context_window),
     }
+    return block
+
+
+def _supports_reasoning(record: dict[str, Any]) -> bool:
+    """Whether OpenClaw should expose thinking controls for this Citadel model.
+
+    Citadel presents reasoning-capable upstreams through an OpenAI-compatible
+    chat-completions facade. OpenClaw only shows the thinking selector when the
+    synced model entry has ``reasoning: true``. Mark GPT-5 Responses routes and
+    direct Anthropic Claude routes that Citadel translates to Anthropic adaptive
+    thinking as reasoning-capable.
+    """
+    provider = str(record.get("provider") or "")
+    route = str(record.get("route_model") or record.get("id") or "")
+    model_id = str(record.get("id") or "")
+    if provider == "azure-openai-responses" or "azure-openai-responses" in {provider, model_id}:
+        return route.startswith("gpt-5")
+    if provider == "anthropic" and route in {"claude-opus-4-8", "claude-opus-4-6", "claude-sonnet-4-6"}:
+        return True
+    if model_id == "citadel/opus48" or str(record.get("alias_target") or "") == "anthropic/claude-opus-4-8":
+        return True
+    if model_id in {"citadel/frontier", "citadel/reviewer"}:
+        return True
+    return False
+
+
+def alias_records_from_config(records: list[dict[str, Any]], cfg: LMOConfig) -> list[dict[str, Any]]:
+    """Expose configured Citadel aliases to downstream OpenClaw/Hermes catalogs.
+
+    Citadel's `/v1/models` includes alias model objects, but sync-fleet builds
+    from `discover_catalog(...)`, which only returns concrete endpoint models.
+    Without adding alias records here, agents can call aliases through Citadel
+    but won't see/select them in their local model catalogs.
+    """
+    by_id = {str(r.get("id") or ""): r for r in records}
+    by_route_model = {str(r.get("route_model") or ""): r for r in records}
+    out: list[dict[str, Any]] = []
+    for alias in cfg.model_aliases.values():
+        if not alias.expose:
+            continue
+        target = by_id.get(alias.target) or by_route_model.get(alias.target)
+        if not target:
+            continue
+        default_policy = cfg.policies.get("default")
+        context_window = target.get("context_window") or (default_policy.context_window if default_policy else None)
+        max_output_tokens = target.get("max_output_tokens") or (default_policy.max_output_tokens if default_policy else None)
+        alias_record = dict(target)
+        alias_record.update({
+            "id": alias.id,
+            "alias_target": alias.target,
+            "configured": True,
+            "routeable": True,
+            "healthy": bool(target.get("healthy", True)),
+            "loaded": bool(target.get("loaded", True)),
+            "state": target.get("state") or "alias",
+            "benchmark_eligible": False,
+            "expose_to_openclaw": True,
+            "error": None,
+            "context_window": context_window,
+            "max_output_tokens": max_output_tokens,
+            "context_source": target.get("context_source") or "alias_target",
+            "max_output_source": target.get("max_output_source") or "alias_target",
+        })
+        out.append(alias_record)
+    return out
 
 
 def openclaw_provider_block(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, Any]:
@@ -113,82 +178,23 @@ def _dedupe_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, dict[str, Any]]:
-    """Render Citadel as OpenClaw provider buckets instead of one huge menu.
+    """Render Citadel as two OpenClaw provider buckets: Frontier and All.
 
-    OpenClaw groups the model picker by provider. Citadel itself is a model
-    gateway, so the least invasive category implementation is virtual provider
-    buckets that all point to the same Citadel `/v1` base URL while exposing
-    curated model subsets.
+    OpenClaw groups the model picker by provider. Keep the Citadel surface
+    quiet: one curated frontier bucket plus one complete escape hatch.
     """
     frontier = _dedupe_records(_select_records(records, [
         "azure-openai-responses/gpt-5.5",
-        "azure-openai-responses/gpt-5.4-pro",
-        "azure-openai-responses/gpt-5.4",
-        "google/gemini-3.1-pro-preview",
-        "google/gemini-3-flash-preview",
-        "pioneer/claude-opus-4-*",
-        "pioneer/deepseek-ai/deepseek-v4-flash",
         "zai/glm-5.2",
-        "minimax/minimax-m3",
-        "xai/grok-3",
+        "citadel/opus48",
     ]))
-    daily = _dedupe_records(_select_records(records, [
-        "azure-openai-responses/gpt-5.5",
-        "azure-openai-responses/gpt-5.4",
-        "azure-openai-responses/gpt-5.4-mini",
-        "google/gemini-3.1-pro-preview",
-        "google/gemini-3-flash-preview",
-        "zai/glm-5.2",
-        "kimi-code/kimi-k2.7-code",
-        "kimi-code/*",
-        "minimax/minimax-m3",
-        "xai/grok-3",
-        "pioneer/claude-opus-4-6",
-        "pioneer/deepseek-ai/deepseek-v4-flash",
-    ]))
-    if not daily:
-        daily = records[: min(len(records), 12)]
-
-    code = _dedupe_records(_select_records(records, [
-        "azure-openai-responses/gpt-5.3-codex",
-        "kimi-code/kimi-k2.7-code",
-        "kimi-code/*",
-        "zai/*",
-        "pioneer/deepseek-ai/*",
-        "*deepseek*",
-        "*qwen*",
-        "*codex*",
-    ]))
-    local_fast = _dedupe_records(_select_records(records, [
-        "rapid-mlx/*",
-        "ollama/*",
-        "omlx/*1.7b*",
-        "omlx/*2b*",
-        "omlx/*9b*",
-        "omlx/*minimax-m2.7*",
-        "vmlx/*1.7b*",
-        "vmlx/*2b*",
-        "vmlx/*9b*",
-        "vmlx/*minimax-m2.7*",
-    ]))
-    local_fast_ids = {str(r.get("id") or "") for r in local_fast}
-    local_large = _dedupe_records([
-        record for record in records
-        if str(record.get("provider") or "") in {"omlx", "vmlx"}
-        and str(record.get("id") or "") not in local_fast_ids
-    ])
-
-    assigned = {str(r.get("id") or "") for group in [frontier, daily, code, local_fast, local_large] for r in group}
-    experimental = [record for record in records if str(record.get("id") or "") not in assigned]
 
     buckets: dict[str, list[dict[str, Any]]] = {
-        "citadel": daily,
-        "citadel-daily": daily,
+        # Keep the legacy `citadel/<model>` bucket alive so existing agents,
+        # defaults, and fallback refs do not dangle when sync-fleet introduces
+        # curated buckets. `citadel-all` remains the explicit escape hatch.
+        "citadel": records,
         "citadel-frontier": frontier,
-        "citadel-code": code,
-        "citadel-local-fast": local_fast,
-        "citadel-local-large": local_large,
-        "citadel-experimental": experimental,
         "citadel-all": records,
     }
     return {name: openclaw_provider_block(bucket_records, proxy_base_url) for name, bucket_records in buckets.items() if bucket_records}
@@ -530,6 +536,7 @@ def sync_fleet(cfg: LMOConfig, fleet: FleetSyncConfig, *, dry_run: bool, receipt
     gateway-health probe so a CLI process can show cache hits in its receipt."""
     cache = auth_cache or AuthCache()
     records = [r.to_dict() for r in discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots, cache) if r.routeable]
+    records = _dedupe_records(records + alias_records_from_config(records, cfg))
     health = gateway_health(fleet.health_url)
     receipt: dict[str, Any] = {
         "operation": "sync_fleet",

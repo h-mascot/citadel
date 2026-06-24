@@ -18,7 +18,7 @@ from .auth import AuthCache
 from .config import CanaryConfig, Compat, EndpointConfig, LMOConfig, ModelAlias, Policy
 from .fleet_sync import parse_fleet_sync_config, read_latest_fleet_receipt
 from .ram import evaluate_ram_gate, macos_memory_status
-from .residency import ensure_ready, health_check, load_model, unload_record, warm_model
+from .residency import ensure_ready, health_check, load_model, records_in_unload_scope, unload_record, unload_scope_key, warm_model
 from .state import StateStore
 
 
@@ -140,7 +140,7 @@ def _model_metadata(record: dict[str, Any], *, max_concurrent_requests: int | No
     available_concurrency = None
     if max_concurrent_requests is not None:
         available_concurrency = max(0, int(max_concurrent_requests) - active_requests)
-    return {
+    metadata = {
         "configured": record.get("configured"),
         "routeable": record.get("routeable"),
         "loaded": record.get("loaded"),
@@ -158,11 +158,39 @@ def _model_metadata(record: dict[str, Any], *, max_concurrent_requests: int | No
         "context_source": record.get("context_source"),
         "max_output_source": record.get("max_output_source"),
     }
+    if _record_supports_reasoning(record):
+        metadata["reasoning"] = True
+        metadata["thinkingLevelMap"] = _thinking_level_map_for_record(record)
+        metadata["supported_reasoning_efforts"] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    return metadata
+
+
+def _record_supports_reasoning(record: dict[str, Any] | None) -> bool:
+    if not record:
+        return False
+    provider = str(record.get("provider") or "")
+    model_id = str(record.get("id") or "")
+    route_model = str(record.get("route_model") or "")
+    if provider == "azure-openai-responses" and (route_model.startswith("gpt-5") or model_id.endswith("/gpt-5.5")):
+        return True
+    return provider == "anthropic" and route_model in {"claude-opus-4-8", "claude-opus-4-6", "claude-sonnet-4-6"}
+
+
+def _thinking_level_map_for_record(record: dict[str, Any] | None) -> dict[str, Any]:
+    return {"off": None, "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
+
+
+def _apply_reasoning_fields(obj: dict[str, Any], record: dict[str, Any] | None) -> dict[str, Any]:
+    if _record_supports_reasoning(record):
+        obj["reasoning"] = True
+        obj["thinkingLevelMap"] = _thinking_level_map_for_record(record)
+        obj["compat"] = {"supportsReasoningEffort": True}
+    return obj
 
 
 def _model_object(record: dict[str, Any], *, max_concurrent_requests: int | None = None) -> dict[str, Any]:
     metadata = _model_metadata(record, max_concurrent_requests=max_concurrent_requests)
-    return {
+    return _apply_reasoning_fields({
         "id": record["id"],
         "object": "model",
         "owned_by": record["provider"],
@@ -173,7 +201,7 @@ def _model_object(record: dict[str, Any], *, max_concurrent_requests: int | None
         "max_concurrent_requests": max_concurrent_requests,
         "available_concurrency": metadata.get("available_concurrency"),
         "metadata": metadata,
-    }
+    }, record)
 
 
 def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max_concurrent_requests: int | None = None) -> dict[str, Any]:
@@ -181,7 +209,24 @@ def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max
     available_concurrency = None
     if max_concurrent_requests is not None:
         available_concurrency = max(0, int(max_concurrent_requests) - active_requests)
-    return {
+    metadata = {
+        "alias": True,
+        "target": alias.target,
+        "target_routeable": bool(target and target.get("routeable")),
+        "description": alias.description,
+        "fail_closed": alias.fail_closed,
+        "provider": target.get("provider") if target else None,
+        "runtime_state": target.get("state") if target else None,
+        "healthy": target.get("healthy") if target else False,
+        "active_requests": active_requests,
+        "max_concurrent_requests": max_concurrent_requests,
+        "available_concurrency": available_concurrency,
+    }
+    if _record_supports_reasoning(target):
+        metadata["reasoning"] = True
+        metadata["thinkingLevelMap"] = _thinking_level_map_for_record(target)
+        metadata["supported_reasoning_efforts"] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    return _apply_reasoning_fields({
         "id": alias.id,
         "object": "model",
         "owned_by": "citadel-alias",
@@ -191,20 +236,8 @@ def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max
         "maxTokens": target.get("max_output_tokens") if target else None,
         "max_concurrent_requests": max_concurrent_requests,
         "available_concurrency": available_concurrency,
-        "metadata": {
-            "alias": True,
-            "target": alias.target,
-            "target_routeable": bool(target and target.get("routeable")),
-            "description": alias.description,
-            "fail_closed": alias.fail_closed,
-            "provider": target.get("provider") if target else None,
-            "runtime_state": target.get("state") if target else None,
-            "healthy": target.get("healthy") if target else False,
-            "active_requests": active_requests,
-            "max_concurrent_requests": max_concurrent_requests,
-            "available_concurrency": available_concurrency,
-        },
-    }
+        "metadata": metadata,
+    }, target)
 
 
 def _sha256_json(value: Any) -> str:
@@ -318,6 +351,35 @@ def _extract_anthropic_text(payload: dict[str, Any]) -> str:
         if isinstance(part, dict) and part.get("text") is not None:
             texts.append(str(part.get("text")))
     return "".join(texts)
+
+
+def _reasoning_effort_from_chat_body(body: dict[str, Any]) -> str | None:
+    raw = body.get("reasoning")
+    if isinstance(raw, dict):
+        enabled = raw.get("enabled")
+        effort = raw.get("effort") or raw.get("reasoning_effort")
+        if enabled is False or effort == "off":
+            return None
+        return str(effort) if effort else None
+    effort = body.get("reasoning_effort") or body.get("reasoningEffort") or body.get("thinking") or body.get("thought_level")
+    if isinstance(effort, str) and effort and effort != "off":
+        return effort
+    return None
+
+
+def _reasoning_payload_from_chat_body(body: dict[str, Any]) -> dict[str, Any] | None:
+    effort = _reasoning_effort_from_chat_body(body)
+    if effort:
+        return {"effort": effort, "summary": body.get("reasoning_summary") or body.get("reasoningSummary") or "auto"}
+    return None
+
+
+def _anthropic_reasoning_fields_from_chat_body(body: dict[str, Any]) -> dict[str, Any]:
+    effort = _reasoning_effort_from_chat_body(body)
+    if not effort:
+        return {}
+    effort_map = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
+    return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort_map.get(effort, effort)}}
 
 
 def _translate_tool(chat_tool: Any) -> dict[str, Any] | None:
@@ -1013,7 +1075,9 @@ class LMOHandler(BaseHTTPRequestHandler):
         elif action == "unload":
             result = unload_record(record, policy, reason="manual")
             if result.get("ok"):
-                self.server.store.update_model_payload(record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="manual", last_unload_result=result)
+                scoped_records = records_in_unload_scope(self.server.store.load_catalog(), record, policy)
+                for scoped_record in scoped_records:
+                    self.server.store.update_model_payload(scoped_record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="manual", last_unload_result=result)
         elif action == "warm":
             result = warm_model(record["endpoint"], record["route_model"], policy.warmup_prompt, timeout=policy.warmup_timeout_seconds, provider=record.get("provider"), keep_alive=policy.ollama_keep_alive)
         elif action == "probe":
@@ -1146,6 +1210,10 @@ class LMOHandler(BaseHTTPRequestHandler):
                     upstream_body["max_output_tokens"] = body.get("max_tokens")
                 if body.get("temperature") is not None and compat.supports_temperature:
                     upstream_body["temperature"] = body.get("temperature")
+                reasoning = _reasoning_payload_from_chat_body(body)
+                if reasoning is not None:
+                    upstream_body["reasoning"] = reasoning
+                    upstream_body.setdefault("include", ["reasoning.encrypted_content"])
                 chat_tools = body.get("tools")
                 if isinstance(chat_tools, list) and chat_tools:
                     translated = [t for t in (_translate_tool(t) for t in chat_tools) if t is not None]
@@ -1272,8 +1340,9 @@ class LMOHandler(BaseHTTPRequestHandler):
                 upstream_body = {"model": record["route_model"], "messages": messages or [{"role": "user", "content": _chat_text(body)}], "max_tokens": int(body.get("max_tokens") or 1024)}
                 if system_text:
                     upstream_body["system"] = "\n".join(system_text)
-                if body.get("temperature") is not None:
+                if body.get("temperature") is not None and compat.supports_temperature:
                     upstream_body["temperature"] = body.get("temperature")
+                upstream_body.update(_anthropic_reasoning_fields_from_chat_body(body))
                 url_base = record["endpoint"].rstrip("/")
                 url = url_base + ("/messages" if url_base.endswith("/v1") else "/v1/messages")
                 req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
@@ -1443,17 +1512,35 @@ class LMOHTTPServer(ThreadingHTTPServer):
 
     def run_idle_reaper_once(self) -> list[dict[str, Any]]:
         results = []
+        handled_scopes: set[tuple[str, str]] = set()
         for record, policy, idle_for in self.store.idle_unload_candidates(self.config.policies):
-            self.store.record_event("idle_unload_scheduled", {"model_id": record["id"], "idle_for_seconds": idle_for, "ttl_seconds": policy.idle_ttl_seconds})
-            self.store.update_model_payload(record["id"], state="unloading")
+            scope_key = unload_scope_key(record, policy)
+            if scope_key in handled_scopes:
+                continue
+            handled_scopes.add(scope_key)
+            scoped_records = records_in_unload_scope(self.store.load_catalog(), record, policy)
+            scoped_model_ids = [str(scoped_record.get("id")) for scoped_record in scoped_records]
+            active_scoped = [
+                str(scoped_record.get("id"))
+                for scoped_record in scoped_records
+                if int(scoped_record.get("active_requests", 0) or 0) > 0
+            ]
+            if active_scoped:
+                self.store.record_event("idle_unload_skipped_active_scope", {"model_id": record["id"], "scope": list(scope_key), "scope_model_ids": scoped_model_ids, "active_model_ids": active_scoped})
+                continue
+            self.store.record_event("idle_unload_scheduled", {"model_id": record["id"], "scope": list(scope_key), "scope_model_ids": scoped_model_ids, "idle_for_seconds": idle_for, "ttl_seconds": policy.idle_ttl_seconds})
+            for scoped_record in scoped_records:
+                self.store.update_model_payload(scoped_record["id"], state="unloading")
             result = unload_record(record, policy, reason="idle_ttl_expired")
             if result.get("ok"):
-                self.store.update_model_payload(record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="idle_ttl_expired", last_unload_result=result)
-                self.store.record_event("unload_succeeded", {"model_id": record["id"], "reason": "idle_ttl_expired", "result": result})
+                for scoped_record in scoped_records:
+                    self.store.update_model_payload(scoped_record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="idle_ttl_expired", last_unload_result=result)
+                self.store.record_event("unload_succeeded", {"model_id": record["id"], "scope": list(scope_key), "scope_model_ids": scoped_model_ids, "reason": "idle_ttl_expired", "result": result})
             else:
-                self.store.update_model_payload(record["id"], state="failed", error=json.dumps(result, sort_keys=True)[:1000], last_unload_result=result, last_error_at=time.time())
-                self.store.record_event("unload_failed", {"model_id": record["id"], "reason": "idle_ttl_expired", "result": result})
-            results.append({"model_id": record["id"], "result": result})
+                for scoped_record in scoped_records:
+                    self.store.update_model_payload(scoped_record["id"], state="failed", error=json.dumps(result, sort_keys=True)[:1000], last_unload_result=result, last_error_at=time.time())
+                self.store.record_event("unload_failed", {"model_id": record["id"], "scope": list(scope_key), "scope_model_ids": scoped_model_ids, "reason": "idle_ttl_expired", "result": result})
+            results.append({"model_id": record["id"], "scope": list(scope_key), "scope_model_ids": scoped_model_ids, "result": result})
         return results
 
 

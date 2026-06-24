@@ -72,6 +72,24 @@ def unload_model(policy: Policy) -> dict[str, Any]:
     return run_command(policy.unload_command, timeout=policy.unload_timeout_seconds)
 
 
+def unload_scope_key(record: dict[str, Any], policy: Policy) -> tuple[str, str]:
+    scope = str(getattr(policy, "unload_scope", "model") or "model").lower()
+    if scope in {"endpoint", "service", "provider"}:
+        return ("endpoint", f"{record.get('provider')}|{record.get('endpoint')}")
+    return ("model", str(record.get("id") or ""))
+
+
+def records_in_unload_scope(catalog: list[dict[str, Any]], record: dict[str, Any], policy: Policy) -> list[dict[str, Any]]:
+    key = unload_scope_key(record, policy)
+    if key[0] == "endpoint":
+        return [
+            item for item in catalog
+            if item.get("provider") == record.get("provider")
+            and item.get("endpoint") == record.get("endpoint")
+        ]
+    return [record]
+
+
 def unload_record(record: dict[str, Any], policy: Policy, *, reason: str = "manual") -> dict[str, Any]:
     if is_ollama_record(record):
         result = ollama_generate(record["endpoint"], record["route_model"], prompt="", keep_alive=0, timeout=policy.unload_timeout_seconds)

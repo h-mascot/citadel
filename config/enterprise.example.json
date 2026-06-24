@@ -99,7 +99,20 @@
     "glm52": "zai/glm-5.2",
     "k2.7code": "kimi-code/kimi-k2.7-code",
     "kimi2.7code": "kimi-code/kimi-k2.7-code",
-    "kimi27code": "kimi-code/kimi-k2.7-code"
+    "kimi27code": "kimi-code/kimi-k2.7-code",
+    "citadel/opus48": {
+      "target": "anthropic/claude-opus-4-8",
+      "description": "Direct Anthropic Claude Opus 4.8 through Citadel.",
+      "max_concurrent_requests": 10
+    },
+    "citadel/opus46": {
+      "target": "anthropic/claude-opus-4-6",
+      "description": "Direct Anthropic Claude Opus 4.6 through Citadel."
+    },
+    "citadel/sonnet46": {
+      "target": "anthropic/claude-sonnet-4-6",
+      "description": "Direct Anthropic Claude Sonnet 4.6 through Citadel."
+    }
   },
   "canary_interval_seconds": 0,
   "canaries": [
@@ -133,7 +146,13 @@
       "name": "vmlx",
       "base_url": "http://127.0.0.1:18080/v1",
       "kind": "openai",
-      "enabled": true
+      "enabled": true,
+      "static_models": [
+        "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq"
+      ],
+      "static_only": true,
+      "requires_auth": false,
+      "auth_header": false
     },
     {
       "name": "rapid-mlx",
@@ -142,6 +161,15 @@
       "enabled": true,
       "static_models": [
         "qwen35-2b-mlx4"
+      ]
+    },
+    {
+      "name": "rapid-mlx-qwen36",
+      "base_url": "http://127.0.0.1:18082/v1",
+      "kind": "openai",
+      "enabled": true,
+      "static_models": [
+        "mlx-community/Qwen3.6-35B-A3B-4bit"
       ]
     },
     {
@@ -260,6 +288,37 @@
       "auth_header": true
     },
     {
+      "name": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "kind": "anthropic-messages",
+      "enabled": true,
+      "static_only": true,
+      "static_models": [
+        "claude-opus-4-6",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+        "claude-sonnet-4-6"
+      ],
+      "allowed_models": [
+        "claude-opus-4-6",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+        "claude-sonnet-4-6"
+      ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh ANTHROPIC_API_KEY",
+      "api_key_json_key": "ANTHROPIC_API_KEY",
+      "auth_header": true,
+      "auth_header_name": "x-api-key",
+      "auth_header_prefix": "",
+      "headers": {
+        "anthropic-version": "2023-06-01"
+      },
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsTemperature": false
+      }
+    },
+    {
       "name": "pioneer",
       "base_url": "https://api.pioneer.ai/v1",
       "kind": "openai",
@@ -305,14 +364,72 @@
       "max_concurrent_requests": 1,
       "benchmark_eligible": false,
       "expose_to_openclaw": false,
-      "max_output_tokens": 32768
+      "max_output_tokens": 32768,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "net.enterprise.omlx",
+        "--endpoint",
+        "http://127.0.0.1:18000/v1",
+        "--model",
+        "Bonsai-1.7B",
+        "--port",
+        "18000",
+        "--timeout",
+        "120"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "net.enterprise.omlx",
+        "--endpoint",
+        "http://127.0.0.1:18000/v1",
+        "--model",
+        "Bonsai-1.7B",
+        "--port",
+        "18000",
+        "--timeout",
+        "30"
+      ]
     },
     "vmlx": {
       "idle_ttl_seconds": 1200,
       "max_concurrent_requests": 1,
       "benchmark_eligible": false,
       "expose_to_openclaw": false,
-      "max_output_tokens": 4096
+      "max_output_tokens": 4096,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "net.enterprise.vmlx-qwen",
+        "--endpoint",
+        "http://127.0.0.1:18080/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq",
+        "--port",
+        "18080",
+        "--timeout",
+        "180"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "net.enterprise.vmlx-qwen",
+        "--endpoint",
+        "http://127.0.0.1:18080/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq",
+        "--port",
+        "18080",
+        "--timeout",
+        "30"
+      ]
     },
     "rapid-mlx": {
       "idle_ttl_seconds": 600,
@@ -325,7 +442,78 @@
       "load_timeout_seconds": 120,
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120,
-      "unload_timeout_seconds": 120
+      "unload_timeout_seconds": 120,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.rapidmlx.qwen35-2b",
+        "--endpoint",
+        "http://127.0.0.1:18083/v1",
+        "--model",
+        "qwen35-2b-mlx4",
+        "--port",
+        "18083",
+        "--timeout",
+        "120"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.rapidmlx.qwen35-2b",
+        "--endpoint",
+        "http://127.0.0.1:18083/v1",
+        "--model",
+        "qwen35-2b-mlx4",
+        "--port",
+        "18083",
+        "--timeout",
+        "30"
+      ]
+    },
+    "rapid-mlx-qwen36": {
+      "idle_ttl_seconds": 600,
+      "max_concurrent_requests": 1,
+      "max_resident_models": 1,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "max_output_tokens": 4096,
+      "load_timeout_seconds": 120,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120,
+      "unload_timeout_seconds": 120,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.rapidmlx.qwen36-35b",
+        "--endpoint",
+        "http://127.0.0.1:18082/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "--port",
+        "18082",
+        "--timeout",
+        "120"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.rapidmlx.qwen36-35b",
+        "--endpoint",
+        "http://127.0.0.1:18082/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "--port",
+        "18082",
+        "--timeout",
+        "30"
+      ]
     },
     "ollama": {
       "idle_ttl_seconds": 1200,
@@ -425,6 +613,28 @@
       "expose_to_openclaw": true,
       "context_window": 1000000,
       "max_output_tokens": 8192,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "anthropic": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "anthropic/claude-opus-4-8": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 200000,
+      "max_output_tokens": 64000,
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120
     }

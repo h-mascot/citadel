@@ -213,11 +213,13 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
         # We do NOT flag when auth_header is False (some adapters like
         # Google deliver the key via query parameter, so the headers
         # dict is legitimately empty).
-        has_auth_config = bool(
-            endpoint.auth_header or endpoint.api_key_env or endpoint.api_key_command
+        auth_required = endpoint.requires_auth
+        has_auth_config = (
+            (not auth_required)
+            or bool(endpoint.auth_header or endpoint.api_key_env or endpoint.api_key_command)
         )
         auth_unresolved: str | None = None
-        if endpoint.api_key_command and endpoint.auth_header:
+        if auth_required and endpoint.api_key_command and endpoint.auth_header:
             try:
                 headers = auth_cache.auth_headers(endpoint) if auth_cache else auth_headers(endpoint)
             except Exception as exc:  # noqa: BLE001
@@ -227,7 +229,7 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
                 # succeeded but returned no key. Real failure.
                 if not headers:
                     auth_unresolved = "auth_unresolved:empty_key"
-        elif endpoint.api_key_command and not endpoint.auth_header:
+        elif auth_required and endpoint.api_key_command and not endpoint.auth_header:
             # Adapters that deliver the key via query param: probe by
             # calling resolve_api_key directly to catch exit-code / empty
             # failures.

@@ -15,6 +15,7 @@ class EndpointConfig:
     static_models: list[str] = field(default_factory=list)
     allowed_models: list[str] = field(default_factory=list)
     static_only: bool = False
+    requires_auth: bool = True
     api_key_env: str | None = None
     api_key_command: str | None = None
     api_key_json_key: str | None = None
@@ -86,6 +87,7 @@ class Policy:
     expose_to_openclaw: bool = False
     load_command: list[str] = field(default_factory=list)
     unload_command: list[str] = field(default_factory=list)
+    unload_scope: str = "model"
     warmup_prompt: str = "Return OK"
     ollama_keep_alive: str = "20m"
     load_timeout_seconds: int = 120
@@ -189,7 +191,16 @@ def load_config(path: str | Path | None) -> LMOConfig:
         data: dict[str, Any] = json.loads(Path(path).expanduser().read_text())
     else:
         data = {}
-    endpoints = [EndpointConfig(**e) for e in data.get("endpoints", []) if e.get("enabled", True)]
+    endpoints = []
+    for e in data.get("endpoints", []):
+        if not e.get("enabled", True):
+            continue
+        # Fable 5 R6: drop unknown keys instead of TypeError-ing the whole
+        # server at boot. Stale config drifts (e.g. leftover
+        # `context_window` after a refactor) used to take Citadel down
+        # for *all* endpoints, not just the one with the typo.
+        clean = {k: v for k, v in e.items() if k in EndpointConfig.__annotations__}
+        endpoints.append(EndpointConfig(**clean))
     raw_policies = data.get("policies", {}) or {}
     policies = {name: Policy(**policy) for name, policy in raw_policies.items()}
     if "default" not in policies:
