@@ -60,6 +60,8 @@ def evaluate_ram_gate(metrics: dict[str, Any], gate: dict[str, float]) -> dict[s
     free = metrics.get("free_gb")
     swap = metrics.get("swap_used_gb")
     compressor = metrics.get("compressor_gb")
+    if not metrics.get("ok", True) and (min_free or max_swap or max_compressor):
+        violations.append("metrics_unavailable")
     if min_free and free is not None and float(free) < min_free:
         violations.append(f"free_gb_below_min:{free}<{min_free}")
     if max_swap and swap is not None and float(swap) > max_swap:

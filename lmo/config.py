@@ -99,6 +99,8 @@ class Policy:
     max_compressor_gb: float = 0.0
     context_window: int | None = None
     max_output_tokens: int | None = None
+    default_max_tokens: int | None = None
+    min_reasoning_max_tokens: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -156,6 +158,7 @@ class LMOConfig:
     storm_429_window_seconds: float = 5.0
     storm_cooldown_seconds: float = 5.0
     upstream_timeout_seconds: float = 300.0
+    fairness: dict[str, Any] = field(default_factory=dict)
 
 
 def _expand_path(value: str | None, default: str) -> Path:
@@ -229,4 +232,5 @@ def load_config(path: str | Path | None) -> LMOConfig:
         storm_429_window_seconds=float(data.get("storm_429_window_seconds", 5.0)),
         storm_cooldown_seconds=float(data.get("storm_cooldown_seconds", 5.0)),
         upstream_timeout_seconds=float(data.get("upstream_timeout_seconds", data.get("proxy_timeout", 300.0))),
+        fairness=data.get("fairness", {}) or {},
     )

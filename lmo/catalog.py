@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 import json
 from pathlib import Path
 import time
@@ -337,6 +337,47 @@ def discover_catalog(endpoints: list[EndpointConfig], policies: dict[str, Policy
     records: list[ModelRecord] = []
     default = policies.get("default", Policy())
     for endpoint in endpoints:
-        policy = policies.get(endpoint.name, default)
-        records.extend(discover_endpoint(endpoint, policy, model_roots, auth_cache))
+        endpoint_policy = policies.get(endpoint.name, default)
+        # When the endpoint has static_models and any of them have a model-specific
+        # policy keyed "<endpoint.name>/<model_id>", discover per-model so each
+        # record carries the right context_window/max_output_tokens. Otherwise
+        # fall back to the endpoint-level policy for all models on this endpoint.
+        if endpoint.static_models:
+            allowed = set(endpoint.allowed_models) if endpoint.allowed_models else None
+            per_model_overrides = {
+                m: policies[f"{endpoint.name}/{m}"]
+                for m in endpoint.static_models
+                if f"{endpoint.name}/{m}" in policies
+                and (allowed is None or m in allowed)
+            }
+            if per_model_overrides:
+                # Discover once for the endpoint-level baseline, then for each
+                # overridden model discover with the same endpoint (preserving
+                # allowed_models filtering) and pick out the matching record.
+                seen_ids: set[str] = set()
+                base_records = discover_endpoint(endpoint, endpoint_policy, model_roots, auth_cache)
+                records.extend(base_records)
+                seen_ids.update(r.id for r in base_records)
+                for model_id, model_policy in per_model_overrides.items():
+                    target_id = f"{endpoint.name}/{model_id}"
+                    recs = discover_endpoint(endpoint, model_policy, model_roots, auth_cache)
+                    matched = [r for r in recs if r.id == target_id]
+                    if not matched:
+                        # Endpoint didn't surface this model in its /models
+                        # response; fall back to a static-only record so the
+                        # policy override still takes effect.
+                        from lmo.catalog import _record  # local import to avoid cycles
+                        matched = [_record(
+                            replace(endpoint, static_models=[model_id], allowed_models=None),
+                            model_id, model_policy,
+                            healthy=False, loaded=False, state="cold",
+                            error="not_in_upstream_models",
+                            now=time.time(), model_roots=model_roots,
+                        )]
+                    # Replace any duplicate baseline record for the same id
+                    records = [r for r in records if r.id != target_id]
+                    records.extend(matched)
+                    seen_ids.update(r.id for r in matched)
+                continue
+        records.extend(discover_endpoint(endpoint, endpoint_policy, model_roots, auth_cache))
     return records

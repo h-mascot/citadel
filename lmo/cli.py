@@ -104,6 +104,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_who(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    store = StateStore(cfg.state_path)
+    payload = store.usage_summary(recent_seconds=args.recent_seconds, limit=args.limit)
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    store.close()
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     store = StateStore(cfg.state_path)
@@ -294,6 +303,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.set_defaults(func=cmd_catalog)
     st = sub.add_parser("status")
     st.set_defaults(func=cmd_status)
+    who = sub.add_parser("who")
+    who.add_argument("--recent-seconds", type=float, default=300.0)
+    who.add_argument("--limit", type=int, default=100)
+    who.set_defaults(func=cmd_who)
     s = sub.add_parser("serve")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=18100)

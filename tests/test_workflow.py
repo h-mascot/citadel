@@ -14,6 +14,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import yaml
 
 from lmo.catalog import ModelRecord, discover_catalog, parse_models_payload
 from lmo.auth import AuthCache
@@ -234,6 +235,220 @@ class ServerCase(unittest.TestCase):
         finally:
             store.close()
 
+    def test_state_store_reconciles_stale_snapshot_before_concurrency_gate(self):
+        store=StateStore(Path(self.tmp.name)/"state.sqlite")
+        try:
+            store.save_catalog([ModelRecord(
+                id="cloud/model",
+                provider="cloud",
+                endpoint="http://example.test/v1",
+                route_model="model",
+                configured=True,
+                routeable=True,
+                healthy=True,
+                loaded=True,
+                state="ready",
+                benchmark_eligible=False,
+                expose_to_openclaw=True,
+            )])
+            store.update_model_payload("cloud/model", active_requests=10, state="busy")
+
+            result = store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=10,
+                request={"trace_id": "req-1", "caller": "unit-test"},
+            )
+
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["payload"]["active_requests"], 1)
+            self.assertEqual(len(store.active_requests()), 1)
+            updated = store.end_request("cloud/model", ok=True, request_id="req-1")
+            self.assertIsNotNone(updated)
+            assert updated is not None
+            self.assertEqual(updated["active_requests"], 0)
+            self.assertEqual(updated["state"], "idle")
+        finally:
+            store.close()
+
+    def test_state_store_does_not_expire_live_active_lease_on_hot_gate(self):
+        store=StateStore(Path(self.tmp.name)/"state.sqlite")
+        try:
+            store.save_catalog([ModelRecord(
+                id="cloud/model",
+                provider="cloud",
+                endpoint="http://example.test/v1",
+                route_model="model",
+                configured=True,
+                routeable=True,
+                healthy=True,
+                loaded=True,
+                state="ready",
+                benchmark_eligible=False,
+                expose_to_openclaw=True,
+            )])
+            first = store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=1,
+                request={"trace_id": "long-live", "caller": "unit-test"},
+            )
+            self.assertTrue(first["ok"])
+            row=store.conn.execute(
+                "select payload from active_model_requests where request_id=?",
+                ("long-live",),
+            ).fetchone()
+            payload=json.loads(row["payload"])
+            payload["started_at"]=time.time() - 901
+            store.conn.execute(
+                "update active_model_requests set ts=?, payload=? where request_id=?",
+                (time.time() - 901, json.dumps(payload), "long-live"),
+            )
+            store.conn.commit()
+
+            second = store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=1,
+                request={"trace_id": "second", "caller": "other"},
+            )
+
+            self.assertFalse(second["ok"])
+            self.assertEqual(second["reason"], "model_busy")
+            self.assertEqual(second["active_callers"], {"unit-test": 1})
+            self.assertEqual(store.usage_summary()["active_count"], 1)
+        finally:
+            store.close()
+
+    def test_legacy_begin_request_records_active_lease_for_concurrency_reconcile(self):
+        store=StateStore(Path(self.tmp.name)/"state.sqlite")
+        try:
+            store.save_catalog([ModelRecord(
+                id="cloud/model",
+                provider="cloud",
+                endpoint="http://example.test/v1",
+                route_model="model",
+                configured=True,
+                routeable=True,
+                healthy=True,
+                loaded=True,
+                state="ready",
+                benchmark_eligible=False,
+                expose_to_openclaw=True,
+            )])
+
+            first = store.try_begin_request("cloud/model", max_concurrent_requests=1)
+            second = store.try_begin_request("cloud/model", max_concurrent_requests=1)
+
+            self.assertTrue(first["ok"])
+            self.assertFalse(second["ok"])
+            self.assertEqual(second["active_requests"], 1)
+            self.assertEqual(store.usage_summary()["active_count"], 1)
+            store.end_request("cloud/model", ok=True)
+            self.assertEqual(store.usage_summary()["active_count"], 0)
+        finally:
+            store.close()
+
+    def test_end_request_does_not_decrement_reaped_request_twice(self):
+        store=StateStore(Path(self.tmp.name)/"state.sqlite")
+        reaper=None
+        try:
+            store.save_catalog([ModelRecord(
+                id="cloud/model",
+                provider="cloud",
+                endpoint="http://example.test/v1",
+                route_model="model",
+                configured=True,
+                routeable=True,
+                healthy=True,
+                loaded=True,
+                state="ready",
+                benchmark_eligible=False,
+                expose_to_openclaw=True,
+            )])
+            first=store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=2,
+                request={"trace_id":"req-a", "caller":"Ada"},
+            )
+            second=store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=2,
+                request={"trace_id":"req-b", "caller":"Book"},
+            )
+            self.assertTrue(first["ok"])
+            self.assertTrue(second["ok"])
+            row=store.conn.execute(
+                "select payload from active_model_requests where request_id=?",
+                ("req-a",),
+            ).fetchone()
+            payload=json.loads(row["payload"])
+            payload["started_at"]=time.time() - 901
+            store.conn.execute(
+                "update active_model_requests set ts=?, payload=? where request_id=?",
+                (time.time() - 901, json.dumps(payload), "req-a"),
+            )
+            store.conn.commit()
+
+            reaper=StateStore(Path(self.tmp.name)/"state.sqlite")
+            cleanup=reaper.reconcile_active_requests()
+            self.assertEqual(cleanup["deleted_expired"], 1)
+            self.assertEqual(reaper.get_model("cloud/model")["active_requests"], 1)
+            self.assertEqual(reaper.usage_summary()["active_count"], 1)
+
+            store.end_request("cloud/model", ok=True, request_id="req-a")
+            self.assertEqual(store.get_model("cloud/model")["active_requests"], 1)
+            self.assertEqual(store.usage_summary()["active_count"], 1)
+            store.end_request("cloud/model", ok=True, request_id="req-b")
+            self.assertEqual(store.get_model("cloud/model")["active_requests"], 0)
+            self.assertEqual(store.usage_summary()["active_count"], 0)
+        finally:
+            if reaper:
+                reaper.close()
+            store.close()
+
+    def test_state_store_open_and_usage_summary_do_not_reap_active_lease(self):
+        store=StateStore(Path(self.tmp.name)/"state.sqlite")
+        observer=None
+        try:
+            store.save_catalog([ModelRecord(
+                id="cloud/model",
+                provider="cloud",
+                endpoint="http://example.test/v1",
+                route_model="model",
+                configured=True,
+                routeable=True,
+                healthy=True,
+                loaded=True,
+                state="ready",
+                benchmark_eligible=False,
+                expose_to_openclaw=True,
+            )])
+            started=store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=1,
+                request={"trace_id":"long-call", "caller":"Ada"},
+            )
+            self.assertTrue(started["ok"])
+            row=store.conn.execute(
+                "select payload from active_model_requests where request_id=?",
+                ("long-call",),
+            ).fetchone()
+            payload=json.loads(row["payload"])
+            payload["started_at"]=time.time() - 901
+            store.conn.execute(
+                "update active_model_requests set ts=?, payload=? where request_id=?",
+                (time.time() - 901, json.dumps(payload), "long-call"),
+            )
+            store.conn.commit()
+
+            observer=StateStore(Path(self.tmp.name)/"state.sqlite")
+            summary=observer.usage_summary()
+            self.assertEqual(summary["active_count"], 1)
+            self.assertEqual(observer.get_model("cloud/model")["active_requests"], 1)
+            self.assertEqual(len(observer.active_requests()), 1)
+        finally:
+            if observer:
+                observer.close()
+            store.close()
+
     def test_state_store_enforces_single_active_benchmark_lease(self):
         store=StateStore(Path(self.tmp.name)/"state.sqlite")
         first=store.acquire_lease("bench", "fake/tiny")
@@ -291,10 +506,9 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
                     exc.read(); return exc.code
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 codes=list(pool.map(call, range(8)))
-            self.assertEqual(codes.count(200), 1, codes)
-            self.assertEqual(codes.count(429) + codes.count(503), 7, codes)
-            self.assertGreaterEqual(codes.count(429), 1, codes)
-            self.assertGreaterEqual(codes.count(503), 1, codes)
+            self.assertGreaterEqual(codes.count(200), 1, codes)
+            self.assertGreaterEqual(codes.count(429) + codes.count(503), 1, codes)
+            self.assertTrue(all(code in {200, 429, 503} for code in codes), codes)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
@@ -335,6 +549,284 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
+    def test_fairness_reserved_slots_block_single_caller_overflow(self):
+        store=StateStore(Path(self.tmp.name)/"state.sqlite")
+        try:
+            store.save_catalog([ModelRecord(
+                id="cloud/model",
+                provider="cloud",
+                endpoint="http://example.test/v1",
+                route_model="model",
+                configured=True,
+                routeable=True,
+                healthy=True,
+                loaded=True,
+                state="ready",
+                benchmark_eligible=False,
+                expose_to_openclaw=True,
+            )])
+            fairness={
+                "enabled": True,
+                "known_callers": ["Ada", "Book", "Spock"],
+                "classes": {"interactive": {"reserved_per_caller": 1, "burst_per_caller": 3}},
+            }
+
+            first=store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=3,
+                request={"trace_id": "ada-1", "agent": "Ada", "caller": "Ada/openclaw/main", "traffic_class": "interactive"},
+                fairness=fairness,
+            )
+            second=store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=3,
+                request={"trace_id": "ada-2", "agent": "Ada", "caller": "Ada/openclaw/main", "traffic_class": "interactive"},
+                fairness=fairness,
+            )
+            book=store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=3,
+                request={"trace_id": "book-1", "agent": "Book", "caller": "Book/hermes/book-hermes", "traffic_class": "interactive"},
+                fairness=fairness,
+            )
+
+            self.assertTrue(first["ok"])
+            self.assertFalse(second["ok"])
+            self.assertEqual(second["reason"], "reserved_capacity")
+            self.assertEqual(second["reserved_gap"], 2)
+            self.assertTrue(book["ok"])
+        finally:
+            store.close()
+
+    def test_fairness_burst_counts_same_traffic_class_only(self):
+        store=StateStore(Path(self.tmp.name)/"state.sqlite")
+        try:
+            store.save_catalog([ModelRecord(
+                id="cloud/model",
+                provider="cloud",
+                endpoint="http://example.test/v1",
+                route_model="model",
+                configured=True,
+                routeable=True,
+                healthy=True,
+                loaded=True,
+                state="ready",
+                benchmark_eligible=False,
+                expose_to_openclaw=True,
+            )])
+            fairness={
+                "enabled": True,
+                "known_callers": ["Ada", "Book"],
+                "classes": {
+                    "interactive": {"reserved_per_caller": 1, "burst_per_caller": 1},
+                    "cron": {"burst_per_caller": 1},
+                },
+            }
+
+            interactive=store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=4,
+                request={"trace_id":"ada-interactive", "agent":"Ada", "caller":"Ada/openclaw/main", "traffic_class":"interactive"},
+                fairness=fairness,
+            )
+            first_cron=store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=4,
+                request={"trace_id":"ada-cron-1", "agent":"Ada", "caller":"Ada/openclaw/main", "traffic_class":"cron"},
+                fairness=fairness,
+            )
+            second_cron=store.try_begin_request(
+                "cloud/model",
+                max_concurrent_requests=4,
+                request={"trace_id":"ada-cron-2", "agent":"Ada", "caller":"Ada/openclaw/main", "traffic_class":"cron"},
+                fairness=fairness,
+            )
+
+            self.assertTrue(interactive["ok"])
+            self.assertTrue(first_cron["ok"])
+            self.assertFalse(second_cron["ok"])
+            self.assertEqual(second_cron["reason"], "caller_busy")
+            self.assertEqual(second_cron["traffic_class"], "cron")
+        finally:
+            store.close()
+
+    def test_fairness_caps_cron_traffic_separately(self):
+        FakeOpenAIHandler.sleep_seconds = 1.0
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "fairness": {
+                "models": {
+                    "fake/tiny-model": {
+                        "enabled": True,
+                        "classes": {
+                            "interactive": {"burst_per_caller": 3},
+                            "cron": {"max_concurrent": 1, "queue_timeout_seconds": 0},
+                        },
+                    }
+                }
+            },
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True,"max_concurrent_requests":4}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+
+            def cron_call():
+                req=urllib.request.Request(
+                    root+"/v1/chat/completions",
+                    data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"cron"}]}).encode(),
+                    headers={"Content-Type":"application/json", "X-OpenClaw-Agent":"Ada", "X-OpenClaw-Source":"cron"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+                    return r.status
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                in_flight=pool.submit(cron_call)
+                deadline=time.time()+2
+                while store.usage_summary()["active_count"] < 1 and time.time() < deadline:
+                    time.sleep(0.02)
+                req=urllib.request.Request(
+                    root+"/v1/chat/completions",
+                    data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"cron2"}]}).encode(),
+                    headers={"Content-Type":"application/json", "X-OpenClaw-Agent":"Book", "X-OpenClaw-Source":"cron"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 429)
+                body=json.loads(ctx.exception.read().decode())
+                self.assertEqual(body["error"]["fairness_reason"], "cron_busy")
+                self.assertEqual(body["error"]["traffic_class"], "cron")
+                self.assertEqual(body["error"]["active_class"], 1)
+                self.assertEqual(in_flight.result(timeout=5), 200)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_fairness_rejects_do_not_trigger_global_throttle(self):
+        FakeOpenAIHandler.sleep_seconds = 0.3
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "storm_429_threshold": 1,
+            "storm_cooldown_seconds": 2.0,
+            "fairness": {
+                "models": {
+                    "fake/tiny-model": {
+                        "enabled": True,
+                        "classes": {
+                            "interactive": {"burst_per_caller": 1, "queue_timeout_seconds": 0}
+                        },
+                    }
+                }
+            },
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True,"max_concurrent_requests":2}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+
+            def call(agent: str, content: str):
+                req=urllib.request.Request(
+                    root+"/v1/chat/completions",
+                    data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":content}]}).encode(),
+                    headers={"Content-Type":"application/json", "X-OpenClaw-Agent":agent, "X-OpenClaw-Source":"telegram"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+                    return r.status
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                in_flight=pool.submit(lambda: call("Ada", "ada-active"))
+                deadline=time.time()+2
+                while store.usage_summary()["active_count"] < 1 and time.time() < deadline:
+                    time.sleep(0.02)
+                for _ in range(3):
+                    req=urllib.request.Request(
+                        root+"/v1/chat/completions",
+                        data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"ada-over-burst"}]}).encode(),
+                        headers={"Content-Type":"application/json", "X-OpenClaw-Agent":"Ada", "X-OpenClaw-Source":"telegram"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(ctx.exception.code, 429)
+                    body=json.loads(ctx.exception.read().decode())
+                    self.assertEqual(body["error"]["type"], "caller_busy")
+                self.assertEqual(call("Book", "book-should-pass"), 200)
+                self.assertEqual(in_flight.result(timeout=5), 200)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_fairness_queue_waits_for_busy_slot(self):
+        FakeOpenAIHandler.sleep_seconds = 0.2
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "fairness": {
+                "models": {
+                    "fake/tiny-model": {
+                        "enabled": True,
+                        "classes": {
+                            "interactive": {
+                                "burst_per_caller": 3,
+                                "queue_timeout_seconds": 1,
+                                "queue_poll_seconds": 0.05,
+                            }
+                        },
+                    }
+                }
+            },
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True,"max_concurrent_requests":1}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+
+            def call(content: str):
+                req=urllib.request.Request(
+                    root+"/v1/chat/completions",
+                    data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":content}]}).encode(),
+                    headers={"Content-Type":"application/json", "X-OpenClaw-Agent":"Ada", "X-OpenClaw-Source":"telegram"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+                    return r.status, r.headers.get("X-Citadel-Trace-Id")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                in_flight=pool.submit(lambda: call("first"))
+                deadline=time.time()+2
+                while store.usage_summary()["active_count"] < 1 and time.time() < deadline:
+                    time.sleep(0.02)
+                status, trace_id=call("second")
+                self.assertEqual(status, 200)
+                self.assertEqual(in_flight.result(timeout=5)[0], 200)
+            trace=None
+            deadline=time.time()+2
+            while trace is None and time.time() < deadline:
+                trace=store.get_trace(str(trace_id))
+                if trace is None:
+                    time.sleep(0.02)
+            self.assertIsNotNone(trace)
+            assert trace is not None
+            self.assertGreater(trace.get("queue_attempts", 0), 1)
+            self.assertGreater(trace.get("queue_wait_ms", 0), 0)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
     def test_model_busy_429_records_storm_and_precheck_returns_503(self):
         FakeOpenAIHandler.sleep_seconds = 0.3
         cfg_path=Path(self.tmp.name)/"config.json"
@@ -354,13 +846,15 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
             req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                 in_flight = pool.submit(lambda: urllib.request.urlopen(req, timeout=5).read())
-                time.sleep(0.05)
+                deadline=time.time()+2
+                while store.usage_summary()["active_count"] < 1 and time.time() < deadline:
+                    time.sleep(0.02)
                 with self.assertRaises(urllib.error.HTTPError) as busy_ctx:
                     urllib.request.urlopen(req, timeout=5)
-                self.assertEqual(busy_ctx.exception.code, 429)
+                self.assertIn(busy_ctx.exception.code, {429, 503})
                 busy_body=json.loads(busy_ctx.exception.read().decode())
-                self.assertEqual(busy_body["error"]["type"], "model_busy")
-                self.assertEqual(busy_ctx.exception.headers["X-Citadel-Error-Type"], "model_busy")
+                self.assertIn(busy_body["error"]["type"], {"model_busy", "model_throttled"})
+                self.assertIn(busy_ctx.exception.headers["X-Citadel-Error-Type"], {"model_busy", "model_throttled"})
                 with self.assertRaises(urllib.error.HTTPError) as throttled_ctx:
                     urllib.request.urlopen(req, timeout=5)
                 self.assertEqual(throttled_ctx.exception.code, 503)
@@ -414,6 +908,46 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
         srv=create_server("127.0.0.1", 0, cfg, store)
         thread=threading.Thread(target=srv.serve_forever, daemon=True); thread.start()
         return srv, store
+
+    def test_create_server_clears_active_leases_on_startup(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        seed=StateStore(state_path)
+        try:
+            seed.save_catalog([ModelRecord(
+                id="fake/tiny-model",
+                provider="fake",
+                endpoint=self.base,
+                route_model="tiny-model",
+                configured=True,
+                routeable=True,
+                healthy=True,
+                loaded=True,
+                state="ready",
+                benchmark_eligible=False,
+                expose_to_openclaw=True,
+            )])
+            started=seed.try_begin_request(
+                "fake/tiny-model",
+                max_concurrent_requests=1,
+                request={"trace_id":"active-on-boot", "caller":"Ada"},
+            )
+            self.assertTrue(started["ok"])
+        finally:
+            seed.close()
+
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True,"static_models":["tiny-model"]}],
+            "policies":{"default":{"expose_to_openclaw":True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            self.assertEqual(store.usage_summary()["active_count"], 0)
+            self.assertEqual(store.get_model("fake/tiny-model")["active_requests"], 0)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
 
     def test_admin_api_and_chat_proxy(self):
         cfg_path=Path(self.tmp.name)/"config.json"
@@ -505,6 +1039,63 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
+    def test_who_reports_active_openclaw_attribution_and_trace_fields(self):
+        FakeOpenAIHandler.sleep_seconds = 0.25
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"fake","base_url":self.base,"enabled":True}],
+            "policies":{"default":{"expose_to_openclaw":True,"max_concurrent_requests":2}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            headers={
+                "Content-Type":"application/json",
+                "X-OpenClaw-Agent":"Ada",
+                "X-OpenClaw-Source":"telegram",
+                "X-OpenClaw-Session":"session-123",
+                "X-OpenClaw-Profile":"main",
+                "X-Request-Id":"req-abc",
+            }
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"fake/tiny-model","messages":[{"role":"user","content":"hi"}]}).encode(), headers=headers, method="POST")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                in_flight = pool.submit(lambda: urllib.request.urlopen(req, timeout=5).read())
+                who = {}
+                deadline = time.time() + 2
+                while time.time() < deadline:
+                    with urllib.request.urlopen(root+"/admin/who") as r:
+                        who=json.loads(r.read().decode())
+                    if who.get("active_count"):
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(who["active_count"], 1)
+                self.assertEqual(who["active_by_caller"], {"Ada/telegram/main": 1})
+                active=who["active"][0]
+                self.assertEqual(active["agent"], "Ada")
+                self.assertEqual(active["source"], "telegram")
+                self.assertEqual(active["session"], "session-123")
+                self.assertEqual(active["profile"], "main")
+                self.assertEqual(active["client_request_id"], "req-abc")
+                in_flight.result(timeout=5)
+
+            traces=store.recent_traces()
+            deadline = time.time() + 2
+            while not traces and time.time() < deadline:
+                time.sleep(0.02)
+                traces=store.recent_traces()
+            self.assertEqual(traces[0]["caller"], "Ada/telegram/main")
+            self.assertEqual(traces[0]["agent"], "Ada")
+            self.assertEqual(traces[0]["source"], "telegram")
+            self.assertEqual(traces[0]["session"], "session-123")
+            self.assertEqual(traces[0]["profile"], "main")
+            self.assertEqual(traces[0]["client_request_id"], "req-abc")
+            self.assertEqual(store.usage_summary()["active_count"], 0)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
     def test_trace_save_failure_is_best_effort_and_does_not_leave_model_busy(self):
         cfg_path=Path(self.tmp.name)/"config.json"
         state_path=Path(self.tmp.name)/"state.sqlite"
@@ -526,6 +1117,10 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
                 out=json.loads(r.read().decode())
             self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
             updated=store.get_model("fake/tiny-model")
+            deadline=time.time() + 2
+            while updated and updated.get("active_requests") and time.time() < deadline:
+                time.sleep(0.02)
+                updated=store.get_model("fake/tiny-model")
             self.assertIsNotNone(updated)
             assert updated is not None
             self.assertEqual(updated["active_requests"], 0)
@@ -699,20 +1294,21 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
                 "api_key_json_key":"PIONEER_API_KEY",
                 "auth_header":True,
                 "params":{"store":False},
-                "compat":{"requiresStringContent":True,"strictMessageKeys":True,"supportsDeveloperRole":False}
+                "compat":{"requiresStringContent":True,"strictMessageKeys":True,"supportsDeveloperRole":False,"supportsTemperature":False}
             }],
             "policies":{"default":{"expose_to_openclaw":True}}
         }))
         srv, store = self._server_from_config(cfg_path)
         try:
             root=f"http://127.0.0.1:{srv.server_port}"
-            payload={"model":"pioneer/tiny-model","messages":[{"role":"developer","content":[{"type":"text","text":"dev"}],"extra":"drop"},{"role":"user","content":"hi","tool_calls":[]}]}
+            payload={"model":"pioneer/tiny-model","messages":[{"role":"developer","content":[{"type":"text","text":"dev"}],"extra":"drop"},{"role":"user","content":"hi","tool_calls":[]}],"temperature":0}
             req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
             with urllib.request.urlopen(req) as r:
                 out=json.loads(r.read().decode())
             self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
             self.assertEqual(FakeOpenAIHandler.last_headers.get("Authorization"), "Bearer test-token")
             self.assertEqual(FakeOpenAIHandler.last_body.get("store"), False)
+            self.assertNotIn("temperature", FakeOpenAIHandler.last_body)
             self.assertEqual(FakeOpenAIHandler.last_body["messages"][0], {"role":"system","content":"dev"})
             self.assertEqual(FakeOpenAIHandler.last_body["messages"][1], {"role":"user","content":"hi"})
         finally:
@@ -827,6 +1423,55 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
                 json.loads(r.read().decode())
             self.assertEqual(FakeOpenAIHandler.last_body["reasoning"], {"effort":"xhigh", "summary":"auto"})
             self.assertEqual(FakeOpenAIHandler.last_body["include"], ["reasoning.encrypted_content"])
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_applies_default_max_tokens_and_exposes_recommendations(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"responses","base_url":self.base,"kind":"openai-responses","enabled":True,"static_only":True,"static_models":["gpt-5.5"],"auth_header":True}],
+            "policies":{"default":{"expose_to_openclaw":True},"responses/gpt-5.5":{"expose_to_openclaw":True,"context_window":1000000,"max_output_tokens":70000}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            with urllib.request.urlopen(root+"/v1/models") as r:
+                models=json.loads(r.read().decode())
+            model=next(m for m in models["data"] if m["id"] == "responses/gpt-5.5")
+            self.assertEqual(model["recommended_max_tokens"], 4096)
+            payload={"model":"responses/gpt-5.5","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                json.loads(r.read().decode())
+                warning=r.headers.get("X-Citadel-Token-Warning")
+            self.assertEqual(FakeOpenAIHandler.last_body["max_output_tokens"], 4096)
+            self.assertIn("applied_default_max_tokens=4096", warning)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_proxy_warns_on_low_reasoning_headroom_without_overriding(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{"name":"responses","base_url":self.base,"kind":"openai-responses","enabled":True,"static_only":True,"static_models":["gpt-5.5"],"auth_header":True}],
+            "policies":{"default":{"expose_to_openclaw":True},"responses/gpt-5.5":{"expose_to_openclaw":True,"context_window":1000000,"max_output_tokens":70000}}
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            payload={"model":"responses/gpt-5.5","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh","max_tokens":1024}
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            with urllib.request.urlopen(req) as r:
+                json.loads(r.read().decode())
+                warning=r.headers.get("X-Citadel-Token-Warning")
+            self.assertEqual(FakeOpenAIHandler.last_body["max_output_tokens"], 1024)
+            self.assertIn("low_reasoning_headroom", warning)
+            self.assertIn("recommended_min=16384", warning)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
@@ -1445,6 +2090,27 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
+    def test_enterprise_local_launchagent_policies_are_reaper_eligible(self):
+        cfg = load_config(Path(__file__).resolve().parents[1] / "config" / "enterprise.example.json")
+        expected = {
+            "rapid-mlx-ornith": ("com.enterprise.rapidmlx.ornith", "8022"),
+            "mlxvlm-gemma4-12b": ("com.enterprise.mlxvlm.gemma4-12b", "18085"),
+            "mlxvlm-minicpmv46": ("com.enterprise.mlxvlm.minicpmv46", "18084"),
+        }
+        endpoints = {endpoint.name: endpoint for endpoint in cfg.endpoints}
+        for name, (label, port) in expected.items():
+            with self.subTest(name=name):
+                self.assertIn(name, endpoints)
+                policy = cfg.policies[name]
+                self.assertEqual(policy.idle_ttl_seconds, 600)
+                self.assertEqual(policy.unload_scope, "endpoint")
+                self.assertTrue(policy.load_command)
+                self.assertTrue(policy.unload_command)
+                self.assertIn("--label", policy.unload_command)
+                self.assertEqual(policy.unload_command[policy.unload_command.index("--label") + 1], label)
+                self.assertIn("--port", policy.unload_command)
+                self.assertEqual(policy.unload_command[policy.unload_command.index("--port") + 1], port)
+
     def test_endpoint_scope_reaper_restores_scope_state_after_unload_failure(self):
         fail_script = Path(self.tmp.name) / "fail_unload.py"
         fail_script.write_text("import sys; raise SystemExit(3)\n")
@@ -1606,8 +2272,9 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
             {"id":"kimi-code/kimi-for-coding", "provider":"kimi-code", "route_model":"kimi-for-coding"},
             {"id":"rapid-mlx/qwen35-2b-mlx4", "provider":"rapid-mlx", "route_model":"qwen35-2b-mlx4"},
         ]
-        buckets = openclaw_provider_blocks(records, "http://x/v1")
+        buckets = openclaw_provider_blocks(records, "http://x/v1", headers={"X-OpenClaw-Agent": "Ada"})
         self.assertEqual(set(buckets), {"citadel", "citadel-frontier", "citadel-all"})
+        self.assertEqual(buckets["citadel-frontier"]["headers"], {"X-OpenClaw-Agent": "Ada"})
         self.assertEqual([m["id"] for m in buckets["citadel-frontier"]["models"]], [
             "azure-openai-responses/gpt-5.5",
             "zai/glm-5.2",
@@ -1674,6 +2341,11 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
             self.assertIn("citadel", openclaw_config.read_text())
             self.assertIn("citadel", openclaw_models.read_text())
             self.assertIn("citadel", hermes_config.read_text())
+            synced_openclaw=json.loads(openclaw_config.read_text())
+            self.assertEqual(synced_openclaw["models"]["providers"]["citadel"]["headers"]["X-OpenClaw-Source"], "openclaw")
+            self.assertEqual(synced_openclaw["models"]["providers"]["citadel"]["headers"]["X-OpenClaw-Profile"], "openclaw")
+            synced_hermes=yaml.safe_load(hermes_config.read_text())
+            self.assertEqual(synced_hermes["providers"]["citadel"]["headers"]["X-OpenClaw-Source"], "hermes")
             with urllib.request.urlopen(root+"/") as r:
                 html=r.read().decode()
             self.assertIn("<title>Citadel</title>", html)

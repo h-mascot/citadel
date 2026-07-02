@@ -1,8 +1,8 @@
 # Active Plan
 
-**Plan:** 2026-06-10 — Citadel auth-header/API-key cache + fair p50/p95 benchmark rerun
-**Path:** `docs/plans/2026-06-10-citadel-auth-cache-bench/PLAN.md`
-**Task:** MC #826
-**Owner:** Book
+**Plan:** 2026-06-28 — MC #926 Citadel fairness queue
+**Path:** `docs/plans/2026-06-28-mc-926-citadel-fairness-queue/PLAN.md`
+**Task:** MC #926
+**Owner:** Scotty
 
-See PLAN.md for full scope, acceptance criteria, and resume instructions.
+See PLAN.md for full scope, acceptance criteria, progress log, files touched, and resume instructions.

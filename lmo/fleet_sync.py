@@ -142,14 +142,17 @@ def alias_records_from_config(records: list[dict[str, Any]], cfg: LMOConfig) -> 
     return out
 
 
-def openclaw_provider_block(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, Any]:
-    return {
+def openclaw_provider_block(records: list[dict[str, Any]], proxy_base_url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    block = {
         "api": "openai-completions",
         "apiKey": "citadel-local",
         "baseUrl": proxy_base_url,
         "models": [openclaw_model_block(r) for r in records],
         "timeoutSeconds": 1800,
     }
+    if headers:
+        block["headers"] = headers
+    return block
 
 
 def _record_matches_any(record: dict[str, Any], patterns: list[str]) -> bool:
@@ -177,7 +180,7 @@ def _dedupe_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, dict[str, Any]]:
+def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str, headers: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
     """Render Citadel as two OpenClaw provider buckets: Frontier and All.
 
     OpenClaw groups the model picker by provider. Keep the Citadel surface
@@ -197,7 +200,7 @@ def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str)
         "citadel-frontier": frontier,
         "citadel-all": records,
     }
-    return {name: openclaw_provider_block(bucket_records, proxy_base_url) for name, bucket_records in buckets.items() if bucket_records}
+    return {name: openclaw_provider_block(bucket_records, proxy_base_url, headers=headers) for name, bucket_records in buckets.items() if bucket_records}
 
 
 def _is_citadel_provider_key(key: str) -> bool:
@@ -208,12 +211,15 @@ def _is_citadel_allowed_model_key(key: str) -> bool:
     return key.startswith("citadel/") or key.startswith("citadel-")
 
 
-def hermes_provider_block(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, Any]:
-    return {
+def hermes_provider_block(records: list[dict[str, Any]], proxy_base_url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    block = {
         "api_key": "citadel-local",
         "base_url": proxy_base_url,
         "models": [r["id"] for r in records],
     }
+    if headers:
+        block["headers"] = headers
+    return block
 
 
 def replace_model_refs(value: Any, replacements: dict[str, str]) -> tuple[Any, int]:  # pyright: ignore[reportAssignmentType]
@@ -442,6 +448,29 @@ def render_yaml(data: dict[str, Any]) -> str:
     return yaml.safe_dump(data, sort_keys=False)
 
 
+def attribution_headers_for_target(target: FleetTarget) -> dict[str, str]:
+    raw_id = target.id.lower()
+    if raw_id.startswith("ada"):
+        agent = "Ada"
+    elif raw_id.startswith("book"):
+        agent = "Book"
+    elif raw_id.startswith("spock"):
+        agent = "Spock"
+    elif raw_id.startswith("scotty"):
+        agent = "Scotty"
+    elif raw_id.startswith("zora"):
+        agent = "Zora"
+    elif raw_id.startswith("enterprise"):
+        agent = "Enterprise"
+    else:
+        agent = target.id
+    return {
+        "X-OpenClaw-Agent": agent,
+        "X-OpenClaw-Source": target.kind,
+        "X-OpenClaw-Profile": target.id,
+    }
+
+
 def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: FleetSyncConfig, *, dry_run: bool) -> dict[str, Any]:
     result: dict[str, Any] = {
         "id": target.id,
@@ -452,8 +481,9 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
         "files": [],
     }
     try:
+        headers = attribution_headers_for_target(target)
         if target.kind == "openclaw":
-            provider_blocks = openclaw_provider_blocks(records, fleet.proxy_base_url)
+            provider_blocks = openclaw_provider_blocks(records, fleet.proxy_base_url, headers=headers)
             bucket_counts = {name: len(block.get("models", []) or []) for name, block in provider_blocks.items()}
             paths = [target.config_path]
             if target.models_path and target.models_path not in paths:
@@ -482,7 +512,7 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
                     })
                 result["files"].append(file_receipt)
         elif target.kind == "hermes":
-            provider = hermes_provider_block(records, fleet.proxy_base_url)
+            provider = hermes_provider_block(records, fleet.proxy_base_url, headers=headers)
             original_text = read_target_file(target, target.config_path)
             if yaml is None:
                 raise RuntimeError("PyYAML is required to sync Hermes config")

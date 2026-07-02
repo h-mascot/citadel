@@ -55,7 +55,11 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[s
             handler.send_header(key, value)
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
-    handler.wfile.write(body)
+    try:
+        handler.wfile.write(body)
+        handler.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError):
+        setattr(handler, "_client_disconnected", True)
 
 
 def _sse_response(handler: "BaseHTTPRequestHandler", events: list[dict[str, Any]], headers: dict[str, str] | None = None) -> None:
@@ -82,7 +86,15 @@ def _sse_response(handler: "BaseHTTPRequestHandler", events: list[dict[str, Any]
             handler.send_header(key, value)
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
-    handler.wfile.write(body)
+    try:
+        handler.wfile.write(body)
+        handler.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError):
+        # Client disconnected mid-stream. The response is already past the
+        # end_headers boundary so the request side is satisfied; mark the
+        # handler so the trace-update `finally` block can downgrade the
+        # error to a non-failure status.
+        setattr(handler, "_client_disconnected", True)
 
 
 def _html_response(handler: BaseHTTPRequestHandler, status: int, body: str) -> None:
@@ -119,7 +131,7 @@ def _dashboard_html() -> str:
 <script>
 const chip=(ok,text)=>`<span class="chip ${ok===true?'ok':ok===false?'bad':''}"><span class="dot"></span>${text}</span>`;
 async function load(){
- const [s,f]=await Promise.all([fetch('/admin/status').then(r=>r.json()),fetch('/admin/fleet-sync').then(r=>r.json())]);
+const [s,f,w]=await Promise.all([fetch('/admin/status').then(r=>r.json()),fetch('/admin/fleet-sync').then(r=>r.json()),fetch('/admin/who').then(r=>r.json())]);
  document.getElementById('service').innerHTML=chip(s.ok,'Live');
  document.getElementById('serviceSub').textContent=s.host||'enterprise';
  document.getElementById('catalog').textContent=s.catalog_count ?? '—';
@@ -128,7 +140,7 @@ async function load(){
  const latest=f.latest; document.getElementById('fleet').innerHTML=latest?chip(latest.ok, latest.ok?'OK':'Issue'):'—';
  document.getElementById('fleetSub').textContent=latest?`${latest.timestamp} · ${latest.model_count||0} models`:'No sync receipt';
  const targets=(latest&&latest.targets)||[]; document.getElementById('targets').innerHTML=targets.length?targets.map(t=>`<tr><td class="mono">${t.id}</td><td>${t.kind}</td><td>${chip(t.ok,t.ok?'synced':'failed')}</td><td>${(t.files||[])[0]?.model_count ?? '—'}</td></tr>`).join(''):'<tr><td class="muted" colspan="4">No targets in latest receipt</td></tr>';
- const events=(s.recent_events||[]).slice(0,8); document.getElementById('events').innerHTML=events.length?events.map(e=>`<tr><td class="mono">${e.event_type||e.type||'event'}</td><td class="muted">${JSON.stringify(e.payload||e).slice(0,140)}</td></tr>`).join(''):'<tr><td class="muted" colspan="2">No events</td></tr>';
+ const active=Object.entries(w.active_by_caller||{}); document.getElementById('events').innerHTML=active.length?active.map(([caller,count])=>`<tr><td class="mono">${caller}</td><td>${count} active</td></tr>`).join(''):(s.recent_events||[]).slice(0,8).map(e=>`<tr><td class="mono">${e.event_type||e.type||'event'}</td><td class="muted">${JSON.stringify(e.payload||e).slice(0,140)}</td></tr>`).join('')||'<tr><td class="muted" colspan="2">No events</td></tr>';
 }
 load().catch(e=>{document.getElementById('service').innerHTML=chip(false,'Error');document.getElementById('serviceSub').textContent=e.message});
 </script>
@@ -140,6 +152,8 @@ def _model_metadata(record: dict[str, Any], *, max_concurrent_requests: int | No
     available_concurrency = None
     if max_concurrent_requests is not None:
         available_concurrency = max(0, int(max_concurrent_requests) - active_requests)
+    recommended_max_tokens = _recommended_max_tokens(record)
+    recommended_reasoning_effort = _recommended_reasoning_effort(record)
     metadata = {
         "configured": record.get("configured"),
         "routeable": record.get("routeable"),
@@ -155,6 +169,8 @@ def _model_metadata(record: dict[str, Any], *, max_concurrent_requests: int | No
         "provider": record.get("provider"),
         "context_window": record.get("context_window"),
         "max_output_tokens": record.get("max_output_tokens"),
+        "recommended_max_tokens": recommended_max_tokens,
+        "recommended_reasoning_effort": recommended_reasoning_effort,
         "context_source": record.get("context_source"),
         "max_output_source": record.get("max_output_source"),
     }
@@ -171,7 +187,7 @@ def _record_supports_reasoning(record: dict[str, Any] | None) -> bool:
     provider = str(record.get("provider") or "")
     model_id = str(record.get("id") or "")
     route_model = str(record.get("route_model") or "")
-    if provider == "azure-openai-responses" and (route_model.startswith("gpt-5") or model_id.endswith("/gpt-5.5")):
+    if provider in {"azure-openai-responses", "openai-responses", "openai"} and (route_model.startswith("gpt-5") or model_id.endswith("/gpt-5.5")):
         return True
     return provider == "anthropic" and route_model in {"claude-opus-4-8", "claude-opus-4-6", "claude-sonnet-4-6"}
 
@@ -180,11 +196,87 @@ def _thinking_level_map_for_record(record: dict[str, Any] | None) -> dict[str, A
     return {"off": None, "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
 
 
+def _recommended_reasoning_effort(record: dict[str, Any] | None) -> str:
+    if not record or not _record_supports_reasoning(record):
+        return ""
+    provider = str(record.get("provider") or "")
+    route_model = str(record.get("route_model") or "")
+    if (provider in {"azure-openai-responses", "openai-responses", "openai"}) and route_model.startswith("gpt-5"):
+        return "medium"
+    return ""
+
+
+def _recommended_max_tokens(record: dict[str, Any] | None, policy: Policy | None = None) -> int | None:
+    if not record:
+        return None
+    max_output = record.get("max_output_tokens")
+    try:
+        max_output_int = int(max_output or 0)
+    except Exception:
+        max_output_int = 0
+    if policy and policy.default_max_tokens:
+        return min(int(policy.default_max_tokens), max_output_int or int(policy.default_max_tokens))
+    if max_output_int <= 0:
+        return None
+    if _record_supports_reasoning(record) or str(record.get("id") or "").lower().find("glm") >= 0 or str(record.get("route_model") or "").lower().find("glm") >= 0:
+        return min(max(4096, int(max_output_int * 0.5)), 16384, max_output_int)
+    return min(4096, max_output_int)
+
+
+def _apply_policy_token_defaults(body: dict[str, Any], record: dict[str, Any], policy: Policy) -> tuple[dict[str, Any], list[str]]:
+    """Apply safe token defaults and warnings before provider translation.
+
+    Citadel keeps caller-provided caps authoritative, but if a caller omits
+    max_tokens entirely it now uses route metadata/policy to avoid silently
+    starving reasoning models. Low explicit caps are not overwritten; they are
+    annotated so clients and traces can see the risk.
+    """
+    out = dict(body)
+    warnings: list[str] = []
+    recommended = _recommended_max_tokens(record, policy)
+    max_output = record.get("max_output_tokens")
+    effort = _reasoning_effort_from_chat_body(body)
+    requested_raw = out.get("max_tokens") or out.get("max_output_tokens")
+    if requested_raw is None and recommended:
+        out["max_tokens"] = int(recommended)
+        warnings.append(f"applied_default_max_tokens={recommended}")
+    else:
+        try:
+            requested = int(requested_raw or 0)
+        except Exception:
+            requested = 0
+        minimum = 0
+        if policy and policy.min_reasoning_max_tokens and effort:
+            minimum = int(policy.min_reasoning_max_tokens.get(effort) or policy.min_reasoning_max_tokens.get("default") or 0)
+        elif effort in {"high", "xhigh", "max"}:
+            minimum = 8192 if effort == "high" else 16384
+        elif effort in {"medium"}:
+            minimum = 4096
+        if requested and minimum and requested < minimum:
+            warnings.append(f"low_reasoning_headroom requested={requested} recommended_min={minimum} effort={effort}")
+        if requested and max_output:
+            try:
+                max_output_int = int(max_output)
+                if max_output_int and requested > max_output_int:
+                    # Clamp instead of just warning — otherwise the upstream
+                    # silently drops the request or returns truncated output.
+                    out["max_tokens"] = max_output_int
+                    warnings.append(
+                        f"clamped_max_tokens requested={requested} route_max={max_output_int}"
+                    )
+            except Exception:
+                pass
+    return out, warnings
+
+
 def _apply_reasoning_fields(obj: dict[str, Any], record: dict[str, Any] | None) -> dict[str, Any]:
     if _record_supports_reasoning(record):
         obj["reasoning"] = True
         obj["thinkingLevelMap"] = _thinking_level_map_for_record(record)
         obj["compat"] = {"supportsReasoningEffort": True}
+        recommended_effort = _recommended_reasoning_effort(record)
+        if recommended_effort:
+            obj["recommended_reasoning_effort"] = recommended_effort
     return obj
 
 
@@ -198,6 +290,8 @@ def _model_object(record: dict[str, Any], *, max_concurrent_requests: int | None
         "contextWindow": record.get("context_window"),
         "max_output_tokens": record.get("max_output_tokens"),
         "maxTokens": record.get("max_output_tokens"),
+        "recommended_max_tokens": _recommended_max_tokens(record),
+        "recommended_reasoning_effort": _recommended_reasoning_effort(record),
         "max_concurrent_requests": max_concurrent_requests,
         "available_concurrency": metadata.get("available_concurrency"),
         "metadata": metadata,
@@ -209,6 +303,8 @@ def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max
     available_concurrency = None
     if max_concurrent_requests is not None:
         available_concurrency = max(0, int(max_concurrent_requests) - active_requests)
+    recommended_max_tokens = _recommended_max_tokens(target)
+    recommended_reasoning_effort = _recommended_reasoning_effort(target)
     metadata = {
         "alias": True,
         "target": alias.target,
@@ -221,6 +317,8 @@ def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max
         "active_requests": active_requests,
         "max_concurrent_requests": max_concurrent_requests,
         "available_concurrency": available_concurrency,
+        "recommended_max_tokens": recommended_max_tokens,
+        "recommended_reasoning_effort": recommended_reasoning_effort,
     }
     if _record_supports_reasoning(target):
         metadata["reasoning"] = True
@@ -234,6 +332,8 @@ def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max
         "contextWindow": target.get("context_window") if target else None,
         "max_output_tokens": target.get("max_output_tokens") if target else None,
         "maxTokens": target.get("max_output_tokens") if target else None,
+        "recommended_max_tokens": _recommended_max_tokens(target),
+        "recommended_reasoning_effort": _recommended_reasoning_effort(target),
         "max_concurrent_requests": max_concurrent_requests,
         "available_concurrency": available_concurrency,
         "metadata": metadata,
@@ -658,6 +758,107 @@ def _effective_max_concurrent(policy_max: int, alias: "ModelAlias | None", floor
     return max(1, int(policy_max), int(floor))
 
 
+def _first_header(headers: Any, names: list[str]) -> str | None:
+    for name in names:
+        value = headers.get(name)
+        if value:
+            return str(value)
+    return None
+
+
+def _request_attribution(headers: Any) -> dict[str, str | None]:
+    agent = _first_header(headers, ["X-OpenClaw-Agent", "X-Agent-Name"])
+    source = _first_header(headers, ["X-OpenClaw-Source", "X-OpenClaw-Surface", "X-Source"])
+    session = _first_header(headers, ["X-OpenClaw-Session", "X-OpenClaw-Session-Id", "X-Session-Id"])
+    profile = _first_header(headers, ["X-OpenClaw-Profile", "X-Profile"])
+    request_id = _first_header(headers, ["X-OpenClaw-Request-Id", "X-Request-Id"])
+    traffic_class = _first_header(headers, ["X-OpenClaw-Traffic-Class", "X-Citadel-Traffic-Class", "X-Traffic-Class"])
+    caller = _first_header(headers, ["X-Citadel-Caller"])
+    if not caller:
+        parts = [part for part in (agent, source, profile) if part]
+        caller = "/".join(parts) if parts else _first_header(headers, ["User-Agent"])
+    return {
+        "caller": caller,
+        "agent": agent,
+        "source": source,
+        "session": session,
+        "profile": profile,
+        "traffic_class": traffic_class,
+        "client_request_id": request_id,
+        "user_agent": _first_header(headers, ["User-Agent"]),
+    }
+
+
+def _caller_group_from_trace(trace: dict[str, Any]) -> str:
+    if trace.get("agent"):
+        return str(trace["agent"])
+    caller = str(trace.get("caller") or "unknown")
+    return caller.split("/", 1)[0] if "/" in caller else caller
+
+
+def _traffic_class_from_trace(trace: dict[str, Any]) -> str:
+    explicit = trace.get("traffic_class")
+    if explicit:
+        return str(explicit)
+    haystack = " ".join(
+        str(trace.get(key) or "")
+        for key in ("caller", "source", "profile", "user_agent")
+    ).lower()
+    background_markers = ("cron", "scheduler", "scheduled", "background", "lobster", "n8n")
+    return "cron" if any(marker in haystack for marker in background_markers) else "interactive"
+
+
+def _merge_fairness(defaults: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(defaults)
+    for key, value in override.items():
+        if key == "classes" and isinstance(value, dict) and isinstance(merged.get("classes"), dict):
+            classes = {k: dict(v) for k, v in merged["classes"].items() if isinstance(v, dict)}
+            for class_name, class_policy in value.items():
+                base = classes.get(class_name, {})
+                if isinstance(class_policy, dict):
+                    classes[class_name] = {**base, **class_policy}
+                else:
+                    classes[class_name] = class_policy
+            merged["classes"] = classes
+        else:
+            merged[key] = value
+    return merged
+
+
+def _fairness_for_model(config: LMOConfig, requested: str, record: dict[str, Any], alias: ModelAlias | None) -> dict[str, Any]:
+    root = config.fairness if isinstance(config.fairness, dict) else {}
+    if not root:
+        return {}
+    defaults = root.get("default") or root.get("defaults") or {}
+    if not isinstance(defaults, dict):
+        defaults = {}
+    models = root.get("models") if isinstance(root.get("models"), dict) else {}
+    candidates = [
+        requested,
+        alias.id if alias else None,
+        alias.target if alias else None,
+        record.get("id"),
+        record.get("route_model"),
+        "*",
+    ]
+    for candidate in candidates:
+        if candidate and isinstance(models.get(str(candidate)), dict):
+            return _merge_fairness(defaults, models[str(candidate)])
+    if "classes" in root:
+        return _merge_fairness(defaults, {k: v for k, v in root.items() if k != "models"})
+    return defaults
+
+
+def _class_queue_seconds(fairness: dict[str, Any], traffic_class: str, key: str, default: float) -> float:
+    classes = fairness.get("classes") if isinstance(fairness.get("classes"), dict) else {}
+    class_policy = classes.get(traffic_class) if isinstance(classes.get(traffic_class), dict) else {}
+    value = class_policy.get(key, fairness.get(key, default))
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def _responses_input_items(messages: list[Any]) -> list[dict[str, Any]]:
     """Translate chat-completions messages to Responses-API input items.
 
@@ -800,11 +1001,12 @@ class LMOHandler(BaseHTTPRequestHandler):
         return self._find_record(target), alias
 
     def _trace_context(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        attribution = _request_attribution(self.headers)
         trace = {
             "trace_id": str(uuid.uuid4()),
             "ts": time.time(),
             "path": path,
-            "caller": self.headers.get("X-Citadel-Caller") or self.headers.get("X-OpenClaw-Agent") or self.headers.get("User-Agent"),
+            **attribution,
             "model_requested": str(body.get("model") or ""),
             "payload_mode": "hash_only" if self.server.config.trace_payload_hashes else "metadata_only",
         }
@@ -839,11 +1041,14 @@ class LMOHandler(BaseHTTPRequestHandler):
         if endpoint and endpoint.params:
             upstream_body = {**endpoint.params, **upstream_body}
         upstream_body["model"] = record["route_model"]
-        if not _compat(endpoint).supports_developer_role:
+        compat = _compat(endpoint)
+        if not compat.supports_temperature:
+            upstream_body.pop("temperature", None)
+        if not compat.supports_developer_role:
             for message in upstream_body.get("messages") or []:
                 if isinstance(message, dict) and message.get("role") == "developer":
                     message["role"] = "system"
-        if _compat(endpoint).requires_string_content:
+        if compat.requires_string_content:
             for message in upstream_body.get("messages") or []:
                 if isinstance(message, dict) and not isinstance(message.get("content"), str):
                     content = message.get("content")
@@ -851,7 +1056,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                         message["content"] = "\n".join(str(part.get("text") if isinstance(part, dict) and "text" in part else part) for part in content)
                     else:
                         message["content"] = "" if content is None else str(content)
-        if _compat(endpoint).strict_message_keys:
+        if compat.strict_message_keys:
             allowed = {"role", "content", "name"}
             for idx, message in enumerate(upstream_body.get("messages") or []):
                 if isinstance(message, dict):
@@ -909,6 +1114,11 @@ class LMOHandler(BaseHTTPRequestHandler):
             if not self._require_admin_auth():
                 return
             _json_response(self, 200, {"ok": True, "data": self.server.store.recent_traces(100)})
+            return
+        if path == "/admin/who":
+            if not self._require_admin_auth():
+                return
+            _json_response(self, 200, self.server.store.usage_summary())
             return
         if path.startswith("/admin/traces/"):
             if not self._require_admin_auth():
@@ -1105,12 +1315,39 @@ class LMOHandler(BaseHTTPRequestHandler):
             return
         trace.update({"model_resolved": record["id"], "upstream_model": record.get("route_model")})
         policy = self._policy_for(record)
+        body, token_warnings = _apply_policy_token_defaults(body, record, policy)
+        if token_warnings:
+            trace["token_budget_warnings"] = token_warnings
+            trace["max_tokens_effective"] = body.get("max_tokens")
+            try:
+                self.server.store.record_event(
+                    "token_budget_warning",
+                    {
+                        "trace_id": trace["trace_id"],
+                        "model": requested,
+                        "warnings": token_warnings,
+                        "max_tokens_effective": body.get("max_tokens"),
+                    },
+                )
+            except Exception:
+                pass
         effective_max_concurrent = _effective_max_concurrent(
             policy.max_concurrent_requests,
             alias,
             self.server.config.concurrency_floor,
         )
         trace["max_concurrent_requests"] = effective_max_concurrent
+        fairness = _fairness_for_model(self.server.config, requested, record, alias)
+        trace["traffic_class"] = _traffic_class_from_trace(trace)
+        trace["caller_group"] = _caller_group_from_trace(trace)
+        queue_timeout_seconds = max(
+            0.0,
+            _class_queue_seconds(fairness, str(trace["traffic_class"]), "queue_timeout_seconds", 0.0),
+        )
+        queue_poll_seconds = max(
+            0.05,
+            _class_queue_seconds(fairness, str(trace["traffic_class"]), "queue_poll_seconds", 0.25),
+        )
         if not (record.get("healthy") and record.get("loaded") and record.get("state") in {"ready", "idle", "busy"}):
             gate = evaluate_ram_gate(macos_memory_status(), self.server.config.ram_gate)
             if not gate.get("ok"):
@@ -1160,24 +1397,70 @@ class LMOHandler(BaseHTTPRequestHandler):
                 },
             )
             return
-        begin_result = self.server.store.try_begin_request(record["id"], effective_max_concurrent)
-        if not begin_result.get("ok"):
-            storm = self.server.store.record_429(
+        queue_started = time.time()
+        queue_attempts = 0
+        queue_deadline = queue_started + queue_timeout_seconds
+        begin_result: dict[str, Any] = {}
+        while True:
+            queue_attempts += 1
+            begin_result = self.server.store.try_begin_request(
                 record["id"],
-                window_seconds=self.server.config.storm_429_window_seconds,
-                threshold=self.server.config.storm_429_threshold,
-                cooldown_seconds=self.server.config.storm_cooldown_seconds,
+                effective_max_concurrent,
+                request=trace,
+                fairness=fairness,
             )
-            trace.update({"status": 429, "ok": False, "error_type": "model_busy", "latency_ms": int((time.time() - started) * 1000)})
+            if begin_result.get("ok"):
+                break
+            if queue_timeout_seconds <= 0 or time.time() >= queue_deadline:
+                break
+            time.sleep(min(queue_poll_seconds, max(0.0, queue_deadline - time.time())))
+        queue_wait_ms = int((time.time() - queue_started) * 1000)
+        if queue_attempts > 1 or queue_wait_ms > 0:
+            trace["queue_attempts"] = queue_attempts
+            trace["queue_wait_ms"] = queue_wait_ms
+        if not begin_result.get("ok"):
+            fairness_reason = begin_result.get("reason") or ""
+            is_fairness_reject = (
+                fairness_reason in {"reserved_capacity", "caller_busy"}
+                or (fairness_reason.endswith("_busy") and fairness_reason != "model_busy")
+            )
+            storm: dict[str, Any] = {}
+            if not is_fairness_reject:
+                storm = self.server.store.record_429(
+                    record["id"],
+                    window_seconds=self.server.config.storm_429_window_seconds,
+                    threshold=self.server.config.storm_429_threshold,
+                    cooldown_seconds=self.server.config.storm_cooldown_seconds,
+                )
+            storm_triggered = bool(storm) and int(storm.get("recent_429_count") or 0) >= int(self.server.config.storm_429_threshold)
+            retry_after_ms = max(1000, int(float(storm.get("retry_after_seconds") or 0.0) * 1000))
+            error_status = 503 if storm_triggered else 429
+            if storm_triggered:
+                error_type = "model_throttled"
+            elif is_fairness_reject:
+                error_type = fairness_reason
+            else:
+                error_type = "model_busy"
+            if is_fairness_reject:
+                hint = (
+                    f"fairness policy rejected this request ({fairness_reason}); "
+                    f"reduce per-{trace.get('traffic_class') or 'interactive'} burst or wait for a slot"
+                )
+            elif storm_triggered:
+                hint = "recent 429 storm detected; backing off this model briefly to let the upstream drain"
+            else:
+                hint = "Citadel concurrency gate is full for this model; back off briefly"
+            recent_429_count = int(storm.get("recent_429_count") or 0)
+            trace.update({"status": error_status, "ok": False, "error_type": error_type, "latency_ms": int((time.time() - started) * 1000)})
             self._save_trace(trace)
             _write_classified_error(
                 self,
                 {
-                    "status": 429,
-                    "error_type": "model_busy",
+                    "status": error_status,
+                    "error_type": error_type,
                     "retryable": True,
-                    "retry_after_ms": max(1000, int(float(storm.get("retry_after_seconds") or 0.0) * 1000)),
-                    "hint": "Citadel concurrency gate is full for this model; back off briefly",
+                    "retry_after_ms": retry_after_ms,
+                    "hint": hint,
                     "upstream_status": 429,
                 },
                 model=requested,
@@ -1185,9 +1468,18 @@ class LMOHandler(BaseHTTPRequestHandler):
                 stage="concurrency_gate",
                 extra={
                     "active_requests": int(begin_result.get("active_requests", 0) or 0),
+                    "active_callers": begin_result.get("active_callers") or {},
                     "max_concurrent_requests": effective_max_concurrent,
                     "available_concurrency": 0,
-                    "recent_429_count": int(storm.get("recent_429_count") or 0),
+                    "recent_429_count": recent_429_count,
+                    "fairness_reason": fairness_reason,
+                    "traffic_class": trace.get("traffic_class"),
+                    "caller_group": trace.get("caller_group"),
+                    "queue_attempts": queue_attempts,
+                    "queue_wait_ms": queue_wait_ms,
+                    "reserved_gap": begin_result.get("reserved_gap"),
+                    "active_caller_group": begin_result.get("active_caller_group"),
+                    "active_class": begin_result.get("active_class"),
                 },
             )
             return
@@ -1289,9 +1581,15 @@ class LMOHandler(BaseHTTPRequestHandler):
                     }
                     if usage:
                         stop_chunk["usage"] = usage
-                    _sse_response(self, [base_chunk, *intermediate_chunks, stop_chunk], headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+                    response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
+                    if token_warnings:
+                        response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
+                    _sse_response(self, [base_chunk, *intermediate_chunks, stop_chunk], headers=response_headers)
                 else:
-                    _json_response(self, 200, response_obj, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+                    response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
+                    if token_warnings:
+                        response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
+                    _json_response(self, 200, response_obj, headers=response_headers)
             elif kind == "google-generative-ai":
                 key = self.server.auth_cache.resolve_api_key(endpoint) if endpoint else None
                 if not key:
@@ -1324,7 +1622,10 @@ class LMOHandler(BaseHTTPRequestHandler):
                 ok = True
                 response_obj = _openai_chat_response(record, _extract_google_text(payload), payload.get("usageMetadata") or {})
                 trace.update({"status": 200, "usage": response_obj.get("usage") or {}, **self._trace_response_hash(response_obj)})
-                _json_response(self, 200, response_obj, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+                response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
+                if token_warnings:
+                    response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
+                _json_response(self, 200, response_obj, headers=response_headers)
             elif kind == "anthropic-messages":
                 messages = []
                 system_text = []
@@ -1351,7 +1652,10 @@ class LMOHandler(BaseHTTPRequestHandler):
                 ok = True
                 response_obj = _openai_chat_response(record, _extract_anthropic_text(payload), payload.get("usage") or {})
                 trace.update({"status": 200, "usage": response_obj.get("usage") or {}, **self._trace_response_hash(response_obj)})
-                _json_response(self, 200, response_obj, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+                response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
+                if token_warnings:
+                    response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
+                _json_response(self, 200, response_obj, headers=response_headers)
             else:
                 upstream_body = self._prepare_upstream_body(body, record, endpoint)
                 url = record["endpoint"].rstrip("/") + "/" + upstream_path
@@ -1367,6 +1671,8 @@ class LMOHandler(BaseHTTPRequestHandler):
                     self.send_response(r.status)
                     self.send_header("Content-Type", r.headers.get("Content-Type", "application/json"))
                     self.send_header("X-Citadel-Trace-Id", trace["trace_id"])
+                    if token_warnings:
+                        self.send_header("X-Citadel-Token-Warning", "; ".join(token_warnings))
                     self.send_header("Content-Length", str(len(response)))
                     self.end_headers()
                     self.wfile.write(response)
@@ -1409,7 +1715,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 },
             )
         finally:
-            self.server.store.end_request(record["id"], ok=ok, error=error)
+            self.server.store.end_request(record["id"], ok=ok, error=error, request_id=trace["trace_id"])
             trace.update({
                 "status": trace.get("status") or (200 if ok else 502),
                 "ok": ok,
@@ -1546,6 +1852,7 @@ class LMOHTTPServer(ThreadingHTTPServer):
 
 def create_server(host: str, port: int, config: LMOConfig, store: StateStore, *, verbose: bool = False) -> LMOHTTPServer:
     auth_cache = AuthCache()
+    store.reconcile_active_requests(max_age_seconds=0, clear_all=True)
     records = discover_catalog(config.endpoints, config.policies, config.model_roots, auth_cache)
     store.save_catalog(records)
     return LMOHTTPServer((host, port), config, store, verbose=verbose, proxy_timeout=float(config.upstream_timeout_seconds), auth_cache=auth_cache)
