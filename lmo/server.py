@@ -388,6 +388,27 @@ def _openai_chat_response(record: dict[str, Any], content: str, usage: dict[str,
     }
 
 
+def _normalize_responses_usage(usage: dict[str, Any]) -> dict[str, Any]:
+    """Map Responses-API usage keys to chat-completions keys.
+
+    Responses reports ``input_tokens``/``output_tokens``; OpenAI-compatible
+    chat clients expect ``prompt_tokens``/``completion_tokens``.
+    """
+    if not usage:
+        return {}
+    normalized = dict(usage)
+    if "prompt_tokens" not in normalized and "input_tokens" in normalized:
+        normalized["prompt_tokens"] = normalized["input_tokens"]
+    if "completion_tokens" not in normalized and "output_tokens" in normalized:
+        normalized["completion_tokens"] = normalized["output_tokens"]
+    if "total_tokens" not in normalized:
+        prompt = normalized.get("prompt_tokens")
+        completion = normalized.get("completion_tokens")
+        if isinstance(prompt, (int, float)) and isinstance(completion, (int, float)):
+            normalized["total_tokens"] = int(prompt) + int(completion)
+    return normalized
+
+
 def _extract_responses_result(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     """Extract (text, tool_calls) from a Responses-API payload.
 
@@ -1057,10 +1078,17 @@ class LMOHandler(BaseHTTPRequestHandler):
                     else:
                         message["content"] = "" if content is None else str(content)
         if compat.strict_message_keys:
+            # tool_calls/tool_call_id are standard OpenAI chat keys; stripping
+            # them breaks multi-turn tool conversations. Keep them only when
+            # non-empty (an empty tool_calls list is rejected by some
+            # providers).
             allowed = {"role", "content", "name"}
+            tool_keys = {"tool_calls", "tool_call_id"}
             for idx, message in enumerate(upstream_body.get("messages") or []):
                 if isinstance(message, dict):
-                    upstream_body["messages"][idx] = {k: v for k, v in message.items() if k in allowed}
+                    upstream_body["messages"][idx] = {
+                        k: v for k, v in message.items() if k in allowed or (k in tool_keys and v)
+                    }
         return upstream_body
 
     def _policy_for(self, record: dict[str, Any]) -> Policy:
@@ -1523,7 +1551,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 content, tool_calls = _extract_responses_result(payload)
-                usage = payload.get("usage") or {}
+                usage = _normalize_responses_usage(payload.get("usage") or {})
                 response_obj = _openai_chat_response(record, content, usage)
                 if tool_calls:
                     response_obj["choices"][0]["message"]["tool_calls"] = tool_calls

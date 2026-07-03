@@ -759,6 +759,11 @@ class StateStore:
                 # out a stale 429-storm cooldown.
                 if float(payload.get("throttled_until", 0) or 0) > now:
                     fields["throttled_until"] = 0.0
+                # Also drop the 429 ring: otherwise the next
+                # evaluate_throttle_gate call sees a still-full window and
+                # immediately re-applies the gate we just cleared.
+                if payload.get("recent_429_ts"):
+                    fields["recent_429_ts"] = []
             else:
                 # A transient upstream failure should not leave the model stuck in
                 # `busy`; otherwise the next request tries to cold-load even for
