@@ -66,6 +66,15 @@ create table if not exists route_health (
   latency_ms integer,
   payload text not null
 );
+create table if not exists active_model_requests (
+  request_id text primary key,
+  ts real not null,
+  model_id text not null,
+  caller text,
+  payload text not null
+);
+create index if not exists idx_active_model_requests_model on active_model_requests(model_id);
+create index if not exists idx_active_model_requests_ts on active_model_requests(ts);
 """
 
 RUNTIME_FIELDS = {
@@ -78,7 +87,11 @@ RUNTIME_FIELDS = {
     "last_unload_result",
     "last_probe",
     "last_error_at",
+    "recent_429_ts",
+    "throttled_until",
 }
+
+DEFAULT_ACTIVE_REQUEST_TTL_SECONDS = 900.0
 
 
 class StateStore:
@@ -150,18 +163,140 @@ class StateStore:
                     json.dumps(payload, sort_keys=True),
                 ),
             )
-            if retention_limit > 0:
-                self.conn.execute(
-                    "delete from traces where trace_id not in (select trace_id from traces order by ts desc limit ?)",
-                    (retention_limit,),
-                )
+            # Fable 5 L2 (2026-06-12): retention prune moved out of the
+            # request hot path into a background thread (see
+            # `LMOHTTPServer._retention_loop`). The hot path now only
+            # inserts; the prune runs every 60s.
             self.conn.commit()
             return trace_id
+
+    def prune_traces(self, retention_limit: int = 10_000) -> int:
+        """Delete traces beyond the retention limit. Returns rowcount.
+
+        Called from a background thread. Cheap: uses
+        `ts < (SELECT ts FROM traces ORDER BY ts DESC LIMIT 1 OFFSET ?)`
+        so the subquery materializes only the boundary row.
+        """
+        if retention_limit <= 0:
+            return 0
+        with self._lock:
+            # Keep the N newest; delete everything older than the
+            # Nth-newest. With N=10 and 15 traces, OFFSET 9 LIMIT 1
+            # returns the 10th-newest row, and `ts <` keeps it and
+            # the 9 newer, deleting the 5 older.
+            cursor = self.conn.execute(
+                "delete from traces where ts < ("
+                "  select ts from traces order by ts desc limit 1 offset ?"
+                ")",
+                (retention_limit - 1,),
+            )
+            self.conn.commit()
+            return cursor.rowcount
 
     def recent_traces(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute("select payload from traces order by ts desc limit ?", (limit,)).fetchall()
             return [json.loads(row["payload"]) for row in rows]
+
+    def get_trace(self, trace_id: str) -> dict[str, Any] | None:
+        """Fetch a single trace by id. Returns None if not found.
+
+        Fable 5 O1 (2026-06-12): operators previously had to grep the
+        SQLite file when they had a `X-Citadel-Trace-Id` from a failed
+        client request.
+        """
+        with self._lock:
+            row = self.conn.execute(
+                "select payload from traces where trace_id = ? order by ts desc limit 1",
+                (trace_id,),
+            ).fetchone()
+            return json.loads(row["payload"]) if row else None
+
+    def related_traces(
+        self,
+        model_requested: str,
+        *,
+        around_ts: float,
+        window_seconds: float = 60.0,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Traces for the same model within ±window_seconds of `around_ts`.
+
+        Used by the `/admin/traces/<id>` endpoint to surface context:
+        "this trace failed; here are the previous N attempts for the
+        same model around the same time".
+        """
+        with self._lock:
+            lo = around_ts - window_seconds
+            hi = around_ts + window_seconds
+            rows = self.conn.execute(
+                "select payload from traces "
+                "where json_extract(payload, '$.model_requested') = ? "
+                "and ts between ? and ? "
+                "order by ts desc limit ?",
+                (model_requested, lo, hi, limit + 1),
+            ).fetchall()
+            return [json.loads(row["payload"]) for row in rows]
+
+    def active_requests(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "select payload from active_model_requests order by ts asc limit ?",
+                (limit,),
+            ).fetchall()
+            return [json.loads(row["payload"]) for row in rows]
+
+    def usage_summary(self, *, recent_seconds: float = 300.0, limit: int = 100) -> dict[str, Any]:
+        with self._lock:
+            now = time.time()
+            active_rows = self.conn.execute(
+                "select payload from active_model_requests order by ts asc limit ?",
+                (limit,),
+            ).fetchall()
+            active = [json.loads(row["payload"]) for row in active_rows]
+            recent_rows = self.conn.execute(
+                "select payload from traces where ts >= ? order by ts desc limit ?",
+                (now - float(recent_seconds), limit),
+            ).fetchall()
+            recent = [json.loads(row["payload"]) for row in recent_rows]
+
+        active_by_model: dict[str, int] = {}
+        active_by_caller: dict[str, int] = {}
+        active_by_model_caller: dict[str, int] = {}
+        for item in active:
+            model = str(item.get("model_resolved") or item.get("model_requested") or item.get("model_id") or "unknown")
+            caller = str(item.get("caller") or "unknown")
+            active_by_model[model] = active_by_model.get(model, 0) + 1
+            active_by_caller[caller] = active_by_caller.get(caller, 0) + 1
+            key = f"{model}::{caller}"
+            active_by_model_caller[key] = active_by_model_caller.get(key, 0) + 1
+
+        recent_by_caller: dict[str, dict[str, int]] = {}
+        recent_by_model: dict[str, dict[str, int]] = {}
+        for item in recent:
+            caller = str(item.get("caller") or "unknown")
+            model = str(item.get("model_resolved") or item.get("model_requested") or "unknown")
+            status = str(item.get("status") or "unknown")
+            caller_bucket = recent_by_caller.setdefault(caller, {"total": 0})
+            caller_bucket["total"] += 1
+            caller_bucket[status] = caller_bucket.get(status, 0) + 1
+            model_bucket = recent_by_model.setdefault(model, {"total": 0})
+            model_bucket["total"] += 1
+            model_bucket[status] = model_bucket.get(status, 0) + 1
+
+        return {
+            "ok": True,
+            "window_seconds": float(recent_seconds),
+            "active_count": len(active),
+            "active": active,
+            "active_by_model": active_by_model,
+            "active_by_caller": active_by_caller,
+            "active_by_model_caller": active_by_model_caller,
+            "recent_count": len(recent),
+            "recent_by_caller": recent_by_caller,
+            "recent_by_model": recent_by_model,
+            "recent": recent,
+        }
 
     def save_route_health(self, route_id: str, payload: dict[str, Any]) -> None:
         with self._lock:
@@ -222,6 +357,84 @@ class StateStore:
         with self._lock:
             return self._existing_payload(model_id)
 
+    def reconcile_active_requests(
+        self,
+        model_id: str | None = None,
+        *,
+        max_age_seconds: float = DEFAULT_ACTIVE_REQUEST_TTL_SECONDS,
+        clear_all: bool = False,
+    ) -> dict[str, Any]:
+        """Make snapshot active counters match live active request leases."""
+        with self._lock:
+            now = time.time()
+            deleted_expired = 0
+            deleted_active = 0
+            params: list[Any] = []
+            where = ""
+            if model_id is not None:
+                where = " where model_id=?"
+                params.append(model_id)
+
+            if clear_all:
+                if model_id is None:
+                    cur = self.conn.execute("delete from active_model_requests")
+                else:
+                    cur = self.conn.execute("delete from active_model_requests where model_id=?", (model_id,))
+                deleted_active = cur.rowcount
+            elif max_age_seconds > 0:
+                cutoff = now - float(max_age_seconds)
+                if model_id is None:
+                    stale_rows = self.conn.execute(
+                        "select request_id, ts, payload from active_model_requests where ts < ?",
+                        (cutoff,),
+                    ).fetchall()
+                else:
+                    stale_rows = self.conn.execute(
+                        "select request_id, ts, payload from active_model_requests where model_id=? and ts < ?",
+                        (model_id, cutoff),
+                    ).fetchall()
+                for stale_row in stale_rows:
+                    try:
+                        stale_payload = json.loads(stale_row["payload"])
+                    except Exception:
+                        stale_payload = {}
+                    started_at = float(stale_payload.get("started_at") or stale_row["ts"] or 0)
+                    if started_at >= cutoff:
+                        continue
+                    self.conn.execute("delete from active_model_requests where request_id=?", (stale_row["request_id"],))
+                    deleted_expired += 1
+
+            counts = {
+                str(row["model_id"]): int(row["count"])
+                for row in self.conn.execute(
+                    f"select model_id, count(*) as count from active_model_requests{where} group by model_id",
+                    tuple(params),
+                ).fetchall()
+            }
+            if model_id is None:
+                rows = self.conn.execute("select model_id, payload from model_snapshots").fetchall()
+            else:
+                rows = self.conn.execute("select model_id, payload from model_snapshots where model_id=?", (model_id,)).fetchall()
+
+            changed: list[dict[str, Any]] = []
+            for row in rows:
+                mid = str(row["model_id"])
+                payload = json.loads(row["payload"])
+                actual = int(counts.get(mid, 0))
+                previous = int(payload.get("active_requests", 0) or 0)
+                if previous == actual:
+                    continue
+                payload["active_requests"] = actual
+                if actual == 0 and payload.get("state") == "busy":
+                    payload["state"] = "idle"
+                self.conn.execute(
+                    "update model_snapshots set payload=?, checked_at=? where model_id=?",
+                    (json.dumps(payload, sort_keys=True), now, mid),
+                )
+                changed.append({"model_id": mid, "previous": previous, "actual": actual})
+            self.conn.commit()
+            return {"ok": True, "deleted_expired": deleted_expired, "deleted_active": deleted_active, "changed": changed}
+
     def update_model_payload(self, model_id: str, **fields: Any) -> dict[str, Any] | None:
         with self._lock:
             payload = self._existing_payload(model_id)
@@ -237,37 +450,320 @@ class StateStore:
             self.record_event("model_state_updated", {"model_id": model_id, "fields": sorted(fields)})
             return payload
 
-    def try_begin_request(self, model_id: str, max_concurrent_requests: int) -> dict[str, Any]:
+    def try_begin_request(
+        self,
+        model_id: str,
+        max_concurrent_requests: int,
+        request: dict[str, Any] | None = None,
+        fairness: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             payload = self._existing_payload(model_id)
             if not payload:
                 return {"ok": False, "reason": "model_not_found"}
+            self.reconcile_active_requests(model_id, max_age_seconds=0)
+            payload = self._existing_payload(model_id)
+            if not payload:
+                return {"ok": False, "reason": "model_not_found"}
+            request_payload = dict(request or {})
+            active_rows = self._active_requests_for_model(model_id)
             active_before = int(payload.get("active_requests", 0) or 0)
+            fairness_block = self._fairness_block(
+                active_rows,
+                request_payload,
+                max_concurrent_requests=max_concurrent_requests,
+                fairness=fairness or {},
+            )
+            if fairness_block:
+                return {
+                    "ok": False,
+                    "reason": fairness_block["reason"],
+                    "active_requests": active_before,
+                    "max_concurrent_requests": max_concurrent_requests,
+                    "payload": payload,
+                    "active_callers": self._active_callers_for_model(model_id),
+                    **fairness_block,
+                }
             if active_before >= max_concurrent_requests:
-                return {"ok": False, "reason": "model_busy", "active_requests": active_before, "max_concurrent_requests": max_concurrent_requests, "payload": payload}
+                return {
+                    "ok": False,
+                    "reason": "model_busy",
+                    "active_requests": active_before,
+                    "max_concurrent_requests": max_concurrent_requests,
+                    "payload": payload,
+                    "active_callers": self._active_callers_for_model(model_id),
+                }
             now = time.time()
             active = active_before + 1
             count = int(payload.get("request_count", 0) or 0) + 1
             payload.update({"active_requests": active, "request_count": count, "last_request_started_at": now, "state": "busy"})
             self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
+            request_id = str(request_payload.get("trace_id") or request_payload.get("request_id") or uuid.uuid4())
+            request_payload.update({"request_id": request_id, "model_id": model_id, "started_at": now})
+            self.conn.execute(
+                "insert or replace into active_model_requests (request_id, ts, model_id, caller, payload) values (?, ?, ?, ?, ?)",
+                (
+                    request_id,
+                    now,
+                    model_id,
+                    request_payload.get("caller"),
+                    json.dumps(request_payload, sort_keys=True),
+                ),
+            )
             self.conn.commit()
-            self.record_event("request_started", {"model_id": model_id, "active_requests": active})
+            self.record_event("request_started", {"model_id": model_id, "active_requests": active, "caller": (request or {}).get("caller")})
             return {"ok": True, "payload": payload}
+
+    def _active_requests_for_model(self, model_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "select payload from active_model_requests where model_id=? order by ts asc",
+            (model_id,),
+        ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
+    def _fairness_block(
+        self,
+        active_rows: list[dict[str, Any]],
+        request_payload: dict[str, Any],
+        *,
+        max_concurrent_requests: int,
+        fairness: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if not fairness or not fairness.get("enabled", True):
+            return None
+
+        classes = fairness.get("classes") if isinstance(fairness.get("classes"), dict) else {}
+        traffic_class = str(request_payload.get("traffic_class") or "interactive")
+        caller_group = self._caller_group(request_payload)
+        class_policy = classes.get(traffic_class) if isinstance(classes.get(traffic_class), dict) else {}
+
+        active_class = 0
+        active_group = 0
+        active_by_group: dict[str, int] = {}
+        interactive_by_group: dict[str, int] = {}
+        for row in active_rows:
+            row_class = str(row.get("traffic_class") or "interactive")
+            row_group = self._caller_group(row)
+            if row_class == "interactive":
+                interactive_by_group[row_group] = interactive_by_group.get(row_group, 0) + 1
+            if row_class == traffic_class:
+                active_class += 1
+                if row_group == caller_group:
+                    active_group += 1
+                active_by_group[row_group] = active_by_group.get(row_group, 0) + 1
+
+        class_max = self._optional_int(class_policy.get("max_concurrent"))
+        if class_max is not None and active_class >= class_max:
+            return {
+                "reason": f"{traffic_class}_busy",
+                "traffic_class": traffic_class,
+                "caller_group": caller_group,
+                "active_class": active_class,
+                "class_max_concurrent": class_max,
+            }
+
+        burst = self._optional_int(class_policy.get("burst_per_caller"))
+        if burst is not None and active_group >= burst:
+            return {
+                "reason": "caller_busy",
+                "traffic_class": traffic_class,
+                "caller_group": caller_group,
+                "active_caller_group": active_group,
+                "burst_per_caller": burst,
+            }
+
+        interactive_policy = classes.get("interactive") if isinstance(classes.get("interactive"), dict) else {}
+        reserved = self._optional_int(interactive_policy.get("reserved_per_caller")) or 0
+        known_callers = [str(item) for item in (fairness.get("known_callers") or []) if str(item)]
+        reserved_gap = 0
+        if reserved > 0 and known_callers:
+            for group in known_callers:
+                active_interactive = int(interactive_by_group.get(group, 0))
+                if traffic_class == "interactive" and group == caller_group:
+                    active_interactive += 1
+                reserved_gap += max(0, reserved - active_interactive)
+            if len(active_rows) + 1 + reserved_gap > max_concurrent_requests:
+                return {
+                    "reason": "reserved_capacity",
+                    "traffic_class": traffic_class,
+                    "caller_group": caller_group,
+                    "reserved_per_caller": reserved,
+                    "reserved_gap": reserved_gap,
+                    "known_callers": known_callers,
+                }
+
+        return None
+
+    @staticmethod
+    def _optional_int(value: Any) -> int | None:
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _caller_group(payload: dict[str, Any]) -> str:
+        agent = payload.get("agent")
+        if agent:
+            return str(agent)
+        group = payload.get("caller_group")
+        if group:
+            return str(group)
+        caller = str(payload.get("caller") or "unknown")
+        return caller.split("/", 1)[0] if "/" in caller else caller
+
+    def _active_callers_for_model(self, model_id: str) -> dict[str, int]:
+        rows = self.conn.execute(
+            "select caller, count(*) as count from active_model_requests where model_id=? group by caller",
+            (model_id,),
+        ).fetchall()
+        return {str(row["caller"] or "unknown"): int(row["count"]) for row in rows}
+
+    def record_429(
+        self,
+        model_id: str,
+        *,
+        window_seconds: float = 5.0,
+        threshold: int = 3,
+        cooldown_seconds: float = 5.0,
+        max_cooldown_seconds: float = 30.0,
+    ) -> dict[str, Any]:
+        """Append a 429 timestamp to the model's sliding-window ring.
+
+        Returns the updated record plus a `recent_429_count` field. The
+        proxy checks this on every request; once the count crosses the
+        configured threshold, the next request gets a synthesised
+        `model_throttled` 503 with `Retry-After: storm_cooldown_seconds`
+        so the upstream gets a chance to drain.
+
+        Fable 5 hardening (2026-06-17).
+        F4 hardening (2026-07-02): exponential backoff — each successive
+        storm within `window_seconds` doubles the cooldown up to
+        `max_cooldown_seconds`. This prevents a flat-5s gate from holding
+        a model back equally hard for a 3-burst as for a 30-burst.
+        """
+        with self._lock:
+            payload = self._existing_payload(model_id)
+            if not payload:
+                return {}
+            now = time.time()
+            cutoff = now - float(window_seconds)
+            ring = [float(x) for x in (payload.get("recent_429_ts") or []) if float(x) >= cutoff]
+            ring.append(now)
+            payload["recent_429_ts"] = ring[-32:]  # cap ring at 32
+            gate_until = float(payload.get("throttled_until", 0) or 0)
+            if len(ring) >= max(1, int(threshold)):
+                # If we are re-entering throttle while already throttled,
+                # double the remaining cooldown (exp backoff). If we are
+                # entering fresh, apply the base cooldown.
+                if gate_until > now:
+                    remaining = gate_until - now
+                    gate_until = now + min(remaining * 2.0, float(max_cooldown_seconds))
+                else:
+                    gate_until = now + float(cooldown_seconds)
+            payload["throttled_until"] = gate_until if gate_until > now else 0.0
+            self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
+            self.conn.commit()
+            payload["recent_429_count"] = len(ring)
+            payload["retry_after_seconds"] = max(0.0, float(payload.get("throttled_until", 0) or 0) - now)
+            return payload
+
+    def evaluate_throttle_gate(
+        self,
+        model_id: str,
+        threshold: int,
+        cooldown_seconds: float,
+        *,
+        window_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        """Check whether the model is currently in throttle-gate mode.
+
+        Returns a dict with `throttled` (bool), `retry_after_seconds`
+        (float, only set if throttled), and `recent_429_count` (int).
+        Fable 5 hardening (2026-06-17).
+        """
+        with self._lock:
+            payload = self._existing_payload(model_id)
+            if not payload:
+                return {"throttled": False, "recent_429_count": 0}
+            now = time.time()
+            ring = [float(x) for x in (payload.get("recent_429_ts") or [])]
+            cutoff = now - float(window_seconds)
+            recent = [t for t in ring if t >= cutoff]
+            gate_until = float(payload.get("throttled_until", 0) or 0)
+            if len(recent) >= max(1, int(threshold)):
+                gate_until = max(gate_until, now + float(cooldown_seconds))
+            throttled = gate_until > now
+            payload["recent_429_ts"] = recent[-32:]
+            payload["throttled_until"] = gate_until if throttled else 0.0
+            self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
+            self.conn.commit()
+            return {
+                "throttled": bool(throttled),
+                "retry_after_seconds": max(0.0, gate_until - now) if throttled else 0.0,
+                "recent_429_count": len(recent),
+            }
 
     def begin_request(self, model_id: str) -> dict[str, Any] | None:
         result = self.try_begin_request(model_id, 10**9)
         return result.get("payload") if result.get("ok") else None
 
-    def end_request(self, model_id: str, *, ok: bool, error: str | None = None) -> dict[str, Any] | None:
+    def end_request(
+        self,
+        model_id: str,
+        *,
+        ok: bool,
+        error: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
             payload = self._existing_payload(model_id)
             if not payload:
                 return None
             now = time.time()
-            active = max(0, int(payload.get("active_requests", 0) or 0) - 1)
+            active_before = int(payload.get("active_requests", 0) or 0)
+            removed_active = False
+            if request_id:
+                cur = self.conn.execute(
+                    "delete from active_model_requests where request_id=? and model_id=?",
+                    (request_id, model_id),
+                )
+                removed_active = cur.rowcount > 0
+            else:
+                row = self.conn.execute(
+                    "select request_id from active_model_requests where model_id=? order by ts asc limit 1",
+                    (model_id,),
+                ).fetchone()
+                if row:
+                    self.conn.execute("delete from active_model_requests where request_id=?", (row["request_id"],))
+                    removed_active = True
+            if removed_active:
+                active = int(
+                    self.conn.execute(
+                        "select count(*) as count from active_model_requests where model_id=?",
+                        (model_id,),
+                    ).fetchone()["count"]
+                )
+            elif request_id:
+                active = active_before
+            else:
+                active = max(0, active_before - 1)
             fields: dict[str, Any] = {"active_requests": active, "last_used_at": now}
             if ok:
                 fields.update({"state": "idle" if active == 0 else "busy", "healthy": True, "loaded": True, "error": None})
+                # F4 hardening (2026-07-02): a successful upstream request
+                # is evidence the upstream has recovered. Clear the
+                # throttle gate so the next request doesn't have to wait
+                # out a stale 429-storm cooldown.
+                if float(payload.get("throttled_until", 0) or 0) > now:
+                    fields["throttled_until"] = 0.0
+                # Also drop the 429 ring: otherwise the next
+                # evaluate_throttle_gate call sees a still-full window and
+                # immediately re-applies the gate we just cleared.
+                if payload.get("recent_429_ts"):
+                    fields["recent_429_ts"] = []
             else:
                 # A transient upstream failure should not leave the model stuck in
                 # `busy`; otherwise the next request tries to cold-load even for

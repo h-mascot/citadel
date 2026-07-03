@@ -12,7 +12,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from lmo.auth import AuthCache, auth_headers, resolve_api_key
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from lmo.auth import AuthCache
 from lmo.config import EndpointConfig, load_config
 
 PROMPT = "Reply exactly OK"
@@ -105,7 +107,10 @@ def direct_call(endpoint: EndpointConfig, route_model: str, cache: AuthCache) ->
             "max_output_tokens": MAX_TOKENS,
         }
         body = {**endpoint.params, **body}
-        return post_json(endpoint.base_url.rstrip("/") + "/responses", body, headers)
+        result = post_json(endpoint.base_url.rstrip("/") + "/responses", body, headers)
+        if result[1] in {401, 403}:
+            cache.invalidate(endpoint)
+        return result
     if kind == "google-generative-ai":
         key = cache.resolve_api_key(endpoint)
         body = {
@@ -113,15 +118,24 @@ def direct_call(endpoint: EndpointConfig, route_model: str, cache: AuthCache) ->
             "generationConfig": {"maxOutputTokens": MAX_TOKENS},
         }
         url = endpoint.base_url.rstrip("/") + f"/models/{route_model}:generateContent?key={key}"
-        return post_json(url, body, {})
+        result = post_json(url, body, {})
+        if result[1] in {401, 403}:
+            cache.invalidate(endpoint)
+        return result
     if kind == "anthropic-messages":
         body = {"model": route_model, "messages": [{"role": "user", "content": PROMPT}], "max_tokens": MAX_TOKENS}
         url_base = endpoint.base_url.rstrip("/")
         url = url_base + ("/messages" if url_base.endswith("/v1") else "/v1/messages")
-        return post_json(url, body, headers)
+        result = post_json(url, body, headers)
+        if result[1] in {401, 403}:
+            cache.invalidate(endpoint)
+        return result
     body = {"model": route_model, "messages": [{"role": "user", "content": PROMPT}], "max_tokens": MAX_TOKENS}
     body = {**endpoint.params, **body}
-    return post_json(endpoint.base_url.rstrip("/") + "/chat/completions", body, headers)
+    result = post_json(endpoint.base_url.rstrip("/") + "/chat/completions", body, headers)
+    if result[1] in {401, 403}:
+        cache.invalidate(endpoint)
+    return result
 
 
 def citadel_call(model_id: str) -> tuple[float, int, dict[str, Any] | str]:

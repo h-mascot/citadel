@@ -21,7 +21,7 @@ from .fleet_sync import (
     sync_fleet,
 )
 from .ram import evaluate_ram_gate, macos_memory_status
-from .residency import ensure_ready, health_check, unload_record, warm_model
+from .residency import ensure_ready, health_check, records_in_unload_scope, unload_record, warm_model
 from .server import create_server
 from .state import StateStore
 
@@ -104,6 +104,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_who(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    store = StateStore(cfg.state_path)
+    payload = store.usage_summary(recent_seconds=args.recent_seconds, limit=args.limit)
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    store.close()
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     store = StateStore(cfg.state_path)
@@ -148,7 +157,8 @@ def cmd_model(args: argparse.Namespace) -> int:
     elif args.model_cmd == "unload":
         result = unload_record(record, policy, reason="manual")
         if result.get("ok"):
-            store.update_model_payload(record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="manual", last_unload_result=result)
+            for scoped_record in records_in_unload_scope(store.load_catalog(), record, policy):
+                store.update_model_payload(scoped_record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="manual", last_unload_result=result)
     elif args.model_cmd == "probe":
         result = health_check(record["endpoint"], record["route_model"], provider=record.get("provider"), timeout=policy.health_timeout_seconds)
         store.update_model_payload(record["id"], healthy=bool(result.get("ok")), loaded=bool(result.get("ok")), state="ready" if result.get("ok") else "cold", last_probe=result)
@@ -293,6 +303,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.set_defaults(func=cmd_catalog)
     st = sub.add_parser("status")
     st.set_defaults(func=cmd_status)
+    who = sub.add_parser("who")
+    who.add_argument("--recent-seconds", type=float, default=300.0)
+    who.add_argument("--limit", type=int, default=100)
+    who.set_defaults(func=cmd_who)
     s = sub.add_parser("serve")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=18100)

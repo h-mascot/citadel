@@ -15,6 +15,7 @@ class EndpointConfig:
     static_models: list[str] = field(default_factory=list)
     allowed_models: list[str] = field(default_factory=list)
     static_only: bool = False
+    requires_auth: bool = True
     api_key_env: str | None = None
     api_key_command: str | None = None
     api_key_json_key: str | None = None
@@ -28,6 +29,55 @@ class EndpointConfig:
 
 
 @dataclass(frozen=True)
+class Compat:
+    """Typed view over an endpoint's `compat` dict.
+
+    The dict is the source of truth on disk; this class is a small
+    facade so that a typo in the key name becomes a static error
+    (instead of silently defaulting to the value the key was supposed
+    to refer to).
+
+    Fable 5 R2 (2026-06-12): the previous code used
+    `compat.get("supportsTemperature") or compat.get("supports_temperature")`
+    in four call sites. The dual-key lookup made it easy to ship a
+    reference to the wrong field name — for example, line 752 of
+    server.py dropped `temperature` whenever `supports_developer_role`
+    was `false`, regardless of the actual `supports_temperature` value.
+    """
+
+    supports_temperature: bool = True
+    supports_developer_role: bool = True
+    requires_string_content: bool = False
+    strict_message_keys: bool = False
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "Compat":
+        raw = raw or {}
+
+        def _get(*keys: str, default: bool) -> bool:
+            for key in keys:
+                if key in raw:
+                    return bool(raw[key])
+            return default
+
+        return cls(
+            supports_temperature=_get(
+                "supportsTemperature", "supports_temperature", default=True
+            ),
+            supports_developer_role=_get(
+                "supportsDeveloperRole", "supports_developer_role", default=True
+            ),
+            requires_string_content=_get(
+                "requiresStringContent", "requires_string_content", default=False
+            ),
+            strict_message_keys=_get(
+                "strictMessageKeys", "strict_message_keys", default=False
+            ),
+        )
+
+
+
+@dataclass(frozen=True)
 class Policy:
     idle_ttl_seconds: int = 1200
     keep_resident: bool = False
@@ -37,6 +87,7 @@ class Policy:
     expose_to_openclaw: bool = False
     load_command: list[str] = field(default_factory=list)
     unload_command: list[str] = field(default_factory=list)
+    unload_scope: str = "model"
     warmup_prompt: str = "Return OK"
     ollama_keep_alive: str = "20m"
     load_timeout_seconds: int = 120
@@ -48,6 +99,8 @@ class Policy:
     max_compressor_gb: float = 0.0
     context_window: int | None = None
     max_output_tokens: int | None = None
+    default_max_tokens: int | None = None
+    min_reasoning_max_tokens: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -57,6 +110,12 @@ class ModelAlias:
     description: str = ""
     expose: bool = True
     fail_closed: bool = True
+    # Fable 5 hardening (2026-06-17): per-alias concurrency override. When
+    # set, the proxy uses this value instead of the policy's
+    # `max_concurrent_requests`. Useful for keeping `azure-openai-responses`
+    # at the Azure-mandated N=2 while raising `citadel/fast` to N=8 on a
+    # smaller model that has more headroom.
+    max_concurrent_requests: int | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +148,17 @@ class LMOConfig:
     canary_interval_seconds: float = 0.0
     openclaw_config_path: Path | None = None
     fleet_sync: dict[str, Any] = field(default_factory=dict)
+    # Fable 5 hardening (2026-06-17): fleet-wide concurrency floor and
+    # 429-storm drain thresholds. When a model has emitted >= 429_storm_threshold
+    # 429s in 429_storm_window_seconds, the proxy synthesises a 503 with
+    # `error.type=model_throttled` and `Retry-After: 5` for 5s, giving
+    # the upstream a chance to drain.
+    concurrency_floor: int = 1
+    storm_429_threshold: int = 3
+    storm_429_window_seconds: float = 5.0
+    storm_cooldown_seconds: float = 5.0
+    upstream_timeout_seconds: float = 300.0
+    fairness: dict[str, Any] = field(default_factory=dict)
 
 
 def _expand_path(value: str | None, default: str) -> Path:
@@ -124,7 +194,16 @@ def load_config(path: str | Path | None) -> LMOConfig:
         data: dict[str, Any] = json.loads(Path(path).expanduser().read_text())
     else:
         data = {}
-    endpoints = [EndpointConfig(**e) for e in data.get("endpoints", []) if e.get("enabled", True)]
+    endpoints = []
+    for e in data.get("endpoints", []):
+        if not e.get("enabled", True):
+            continue
+        # Fable 5 R6: drop unknown keys instead of TypeError-ing the whole
+        # server at boot. Stale config drifts (e.g. leftover
+        # `context_window` after a refactor) used to take Citadel down
+        # for *all* endpoints, not just the one with the typo.
+        clean = {k: v for k, v in e.items() if k in EndpointConfig.__annotations__}
+        endpoints.append(EndpointConfig(**clean))
     raw_policies = data.get("policies", {}) or {}
     policies = {name: Policy(**policy) for name, policy in raw_policies.items()}
     if "default" not in policies:
@@ -148,4 +227,10 @@ def load_config(path: str | Path | None) -> LMOConfig:
         canary_interval_seconds=float(data.get("canary_interval_seconds", 0.0)),
         openclaw_config_path=_optional_path(data.get("openclaw_config_path")),
         fleet_sync=data.get("fleet_sync", {}) or {},
+        concurrency_floor=int(data.get("concurrency_floor", 1)),
+        storm_429_threshold=int(data.get("storm_429_threshold", 3)),
+        storm_429_window_seconds=float(data.get("storm_429_window_seconds", 5.0)),
+        storm_cooldown_seconds=float(data.get("storm_cooldown_seconds", 5.0)),
+        upstream_timeout_seconds=float(data.get("upstream_timeout_seconds", data.get("proxy_timeout", 300.0))),
+        fairness=data.get("fairness", {}) or {},
     )

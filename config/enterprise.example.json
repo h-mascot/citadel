@@ -1,6 +1,7 @@
 {
   "state_path": "/Users/enterprise/.citadel/state.sqlite",
   "receipt_dir": "/Users/enterprise/.citadel/receipts",
+  "max_body_bytes": 16777216,
   "fleet_sync": {
     "proxy_base_url": "http://100.104.229.62:18100/v1",
     "health_url": "http://100.104.229.62:18100/admin/status",
@@ -52,7 +53,15 @@
         "config_path": "~/.openclaw-zora/openclaw.json",
         "models_path": "~/.openclaw-zora/agents/main/agent/models.json"
       }
-    ]
+    ],
+    "fallback_replacements": {
+      "zai/glm-5.1": "zai/glm-5.2",
+      "zai/glm-5": "zai/glm-5.2",
+      "zai/glm-4.7": "zai/glm-5.2",
+      "zai/glm-5-turbo": "zai/glm-5.2",
+      "kimi-code/kimi-for-coding": "kimi-code/kimi-k2.7-code",
+      "moonshot/kimi-k2.7-code": "kimi-code/kimi-k2.7-code"
+    }
   },
   "ram_gate": {
     "min_free_gb": 5,
@@ -61,14 +70,47 @@
   "trace_enabled": true,
   "trace_payload_hashes": true,
   "trace_retention_limit": 10000,
+  "concurrency_floor": 1,
+  "storm_429_threshold": 3,
+  "storm_429_window_seconds": 5,
+  "storm_cooldown_seconds": 5,
+  "upstream_timeout_seconds": 300,
+  "fairness": {
+    "models": {
+      "azure-openai-responses/gpt-5.5": {
+        "enabled": true,
+        "known_callers": [
+          "Ada",
+          "Book",
+          "Scotty",
+          "Spock",
+          "Zora"
+        ],
+        "classes": {
+          "interactive": {
+            "reserved_per_caller": 1,
+            "burst_per_caller": 3,
+            "queue_timeout_seconds": 90,
+            "queue_poll_seconds": 0.5
+          },
+          "cron": {
+            "max_concurrent": 2,
+            "burst_per_caller": 1,
+            "queue_timeout_seconds": 30,
+            "queue_poll_seconds": 1
+          }
+        }
+      }
+    }
+  },
   "model_aliases": {
     "citadel/frontier": {
       "target": "azure-openai-responses/gpt-5.5",
       "description": "Default high-quality frontier lane for Enterprise Crew work"
     },
     "citadel/code": {
-      "target": "azure-openai-responses/gpt-5.3-codex",
-      "description": "Code-specialized lane; callers can swap centrally without agent config churn"
+      "target": "kimi-code/kimi-k2.7-code",
+      "description": "Code-specialized lane; prefers Kimi K2.7 Code via the kimi-code endpoint while older Kimi models remain in the catalog."
     },
     "citadel/fast": {
       "target": "azure-openai-responses/gpt-5.4-mini",
@@ -77,6 +119,32 @@
     "citadel/reviewer": {
       "target": "azure-openai-responses/gpt-5.5",
       "description": "Strict review lane with trace receipts"
+    },
+    "citadel/fable": {
+      "target": "anthropic/claude-fable-5",
+      "description": "Direct Anthropic Claude Fable 5 through Citadel."
+    },
+    "glm5.2": "zai/glm-5.2",
+    "glm52": "zai/glm-5.2",
+    "k2.7code": "kimi-code/kimi-k2.7-code",
+    "kimi2.7code": "kimi-code/kimi-k2.7-code",
+    "kimi27code": "kimi-code/kimi-k2.7-code",
+    "citadel/opus48": {
+      "target": "anthropic/claude-opus-4-8",
+      "description": "Direct Anthropic Claude Opus 4.8 through Citadel.",
+      "max_concurrent_requests": 10
+    },
+    "citadel/opus46": {
+      "target": "anthropic/claude-opus-4-6",
+      "description": "Direct Anthropic Claude Opus 4.6 through Citadel."
+    },
+    "citadel/sonnet46": {
+      "target": "anthropic/claude-sonnet-4-6",
+      "description": "Direct Anthropic Claude Sonnet 4.6 through Citadel."
+    },
+    "citadel/sonnet5": {
+      "target": "anthropic/claude-sonnet-5",
+      "description": "Direct Anthropic Claude Sonnet 5 through Citadel."
     }
   },
   "canary_interval_seconds": 0,
@@ -111,7 +179,13 @@
       "name": "vmlx",
       "base_url": "http://127.0.0.1:18080/v1",
       "kind": "openai",
-      "enabled": true
+      "enabled": true,
+      "static_models": [
+        "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq"
+      ],
+      "static_only": true,
+      "requires_auth": false,
+      "auth_header": false
     },
     {
       "name": "rapid-mlx",
@@ -120,6 +194,15 @@
       "enabled": true,
       "static_models": [
         "qwen35-2b-mlx4"
+      ]
+    },
+    {
+      "name": "rapid-mlx-qwen36",
+      "base_url": "http://127.0.0.1:18082/v1",
+      "kind": "openai",
+      "enabled": true,
+      "static_models": [
+        "mlx-community/Qwen3.6-35B-A3B-4bit"
       ]
     },
     {
@@ -160,6 +243,7 @@
       "enabled": true,
       "static_only": true,
       "static_models": [
+        "glm-5.2",
         "glm-5.1",
         "glm-5",
         "glm-4.7",
@@ -179,6 +263,7 @@
       "enabled": true,
       "static_only": true,
       "static_models": [
+        "kimi-k2.7-code",
         "kimi-for-coding"
       ],
       "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh kimi-code KIMI_API_KEY",
@@ -188,6 +273,7 @@
         "User-Agent": "KimiCLI/0.77"
       },
       "compat": {
+        "supportsTemperature": false,
         "supportsDeveloperRole": false
       }
     },
@@ -201,7 +287,10 @@
         "gemini-3.1-pro-preview",
         "gemini-3-flash-preview",
         "gemini-3.1-flash-lite",
-        "gemini-3.5-flash"
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite-image",
+        "gemini-omni-flash-preview",
+        "veo-3.1-lite-generate-preview"
       ],
       "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh GOOGLE_API_KEY",
       "api_key_json_key": "GOOGLE_API_KEY",
@@ -236,20 +325,59 @@
       "auth_header": true
     },
     {
+      "name": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "kind": "anthropic-messages",
+      "enabled": true,
+      "static_only": true,
+      "static_models": [
+        "claude-fable-5",
+        "claude-opus-4-6",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+        "claude-sonnet-4-6",
+        "claude-sonnet-5"
+      ],
+      "allowed_models": [
+        "claude-fable-5",
+        "claude-opus-4-6",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+        "claude-sonnet-4-6",
+        "claude-sonnet-5"
+      ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh ANTHROPIC_API_KEY",
+      "api_key_json_key": "ANTHROPIC_API_KEY",
+      "auth_header": true,
+      "auth_header_name": "x-api-key",
+      "auth_header_prefix": "",
+      "headers": {
+        "anthropic-version": "2023-06-01"
+      },
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsTemperature": false
+      }
+    },
+    {
       "name": "pioneer",
       "base_url": "https://api.pioneer.ai/v1",
       "kind": "openai",
       "enabled": true,
       "static_models": [
+        "claude-fable-5",
         "claude-opus-4-8",
         "claude-opus-4-7",
         "claude-opus-4-6",
+        "claude-sonnet-4-6",
         "deepseek-ai/DeepSeek-V4-Flash"
       ],
       "allowed_models": [
+        "claude-fable-5",
         "claude-opus-4-8",
         "claude-opus-4-7",
         "claude-opus-4-6",
+        "claude-sonnet-4-6",
         "deepseek-ai/DeepSeek-V4-Flash"
       ],
       "api_key_command": "ssh ada /home/henrymascot/clawd/scripts/pioneer-api-key-json.sh",
@@ -263,6 +391,39 @@
         "strictMessageKeys": true,
         "supportsDeveloperRole": false
       }
+    },
+    {
+      "name": "rapid-mlx-ornith",
+      "base_url": "http://127.0.0.1:8022/v1",
+      "kind": "openai",
+      "enabled": true,
+      "static_models": [
+        "ornith-1.0-9b-mlx-4bit"
+      ],
+      "requires_auth": false,
+      "auth_header": false
+    },
+    {
+      "name": "mlxvlm-gemma4-12b",
+      "base_url": "http://127.0.0.1:18085/v1",
+      "kind": "openai",
+      "enabled": true,
+      "static_models": [
+        "/Users/enterprise/models/gemma-4-12B-it-4bit"
+      ],
+      "requires_auth": false,
+      "auth_header": false
+    },
+    {
+      "name": "mlxvlm-minicpmv46",
+      "base_url": "http://127.0.0.1:18084/v1",
+      "kind": "openai",
+      "enabled": true,
+      "static_models": [
+        "/Users/enterprise/models/MiniCPM-V-4.6"
+      ],
+      "requires_auth": false,
+      "auth_header": false
     }
   ],
   "policies": {
@@ -277,14 +438,72 @@
       "max_concurrent_requests": 1,
       "benchmark_eligible": false,
       "expose_to_openclaw": false,
-      "max_output_tokens": 32768
+      "max_output_tokens": 32768,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "net.enterprise.omlx",
+        "--endpoint",
+        "http://127.0.0.1:18000/v1",
+        "--model",
+        "Bonsai-1.7B",
+        "--port",
+        "18000",
+        "--timeout",
+        "120"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "net.enterprise.omlx",
+        "--endpoint",
+        "http://127.0.0.1:18000/v1",
+        "--model",
+        "Bonsai-1.7B",
+        "--port",
+        "18000",
+        "--timeout",
+        "30"
+      ]
     },
     "vmlx": {
       "idle_ttl_seconds": 1200,
       "max_concurrent_requests": 1,
       "benchmark_eligible": false,
       "expose_to_openclaw": false,
-      "max_output_tokens": 4096
+      "max_output_tokens": 4096,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "net.enterprise.vmlx-qwen",
+        "--endpoint",
+        "http://127.0.0.1:18080/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq",
+        "--port",
+        "18080",
+        "--timeout",
+        "180"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "net.enterprise.vmlx-qwen",
+        "--endpoint",
+        "http://127.0.0.1:18080/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq",
+        "--port",
+        "18080",
+        "--timeout",
+        "30"
+      ]
     },
     "rapid-mlx": {
       "idle_ttl_seconds": 600,
@@ -297,7 +516,78 @@
       "load_timeout_seconds": 120,
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120,
-      "unload_timeout_seconds": 120
+      "unload_timeout_seconds": 120,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.rapidmlx.qwen35-2b",
+        "--endpoint",
+        "http://127.0.0.1:18083/v1",
+        "--model",
+        "qwen35-2b-mlx4",
+        "--port",
+        "18083",
+        "--timeout",
+        "120"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.rapidmlx.qwen35-2b",
+        "--endpoint",
+        "http://127.0.0.1:18083/v1",
+        "--model",
+        "qwen35-2b-mlx4",
+        "--port",
+        "18083",
+        "--timeout",
+        "30"
+      ]
+    },
+    "rapid-mlx-qwen36": {
+      "idle_ttl_seconds": 600,
+      "max_concurrent_requests": 1,
+      "max_resident_models": 1,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "max_output_tokens": 4096,
+      "load_timeout_seconds": 120,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120,
+      "unload_timeout_seconds": 120,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.rapidmlx.qwen36-35b",
+        "--endpoint",
+        "http://127.0.0.1:18082/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "--port",
+        "18082",
+        "--timeout",
+        "120"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.rapidmlx.qwen36-35b",
+        "--endpoint",
+        "http://127.0.0.1:18082/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "--port",
+        "18082",
+        "--timeout",
+        "30"
+      ]
     },
     "ollama": {
       "idle_ttl_seconds": 1200,
@@ -318,8 +608,8 @@
       "max_concurrent_requests": 2,
       "benchmark_eligible": false,
       "expose_to_openclaw": true,
-      "context_window": 200000,
-      "max_output_tokens": 16384,
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120
     },
@@ -327,6 +617,17 @@
       "idle_ttl_seconds": 1200,
       "keep_resident": true,
       "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 1000000,
+      "max_output_tokens": 70000,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "azure-openai-responses/gpt-5.5": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
       "benchmark_eligible": false,
       "expose_to_openclaw": true,
       "context_window": 1000000,
@@ -388,6 +689,165 @@
       "max_output_tokens": 8192,
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120
+    },
+    "anthropic": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "anthropic/claude-fable-5": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "anthropic/claude-opus-4-8": {
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120
+    },
+    "rapid-mlx-ornith": {
+      "idle_ttl_seconds": 600,
+      "max_concurrent_requests": 1,
+      "max_resident_models": 1,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "max_output_tokens": 32768,
+      "load_timeout_seconds": 180,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 180,
+      "unload_timeout_seconds": 120,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.rapidmlx.ornith",
+        "--endpoint",
+        "http://127.0.0.1:8022/v1",
+        "--model",
+        "ornith-1.0-9b-mlx-4bit",
+        "--port",
+        "8022",
+        "--timeout",
+        "180"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.rapidmlx.ornith",
+        "--endpoint",
+        "http://127.0.0.1:8022/v1",
+        "--model",
+        "ornith-1.0-9b-mlx-4bit",
+        "--port",
+        "8022",
+        "--timeout",
+        "30"
+      ]
+    },
+    "mlxvlm-gemma4-12b": {
+      "idle_ttl_seconds": 600,
+      "max_concurrent_requests": 1,
+      "max_resident_models": 1,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "max_output_tokens": 1024,
+      "load_timeout_seconds": 180,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 180,
+      "unload_timeout_seconds": 120,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.mlxvlm.gemma4-12b",
+        "--endpoint",
+        "http://127.0.0.1:18085/v1",
+        "--model",
+        "/Users/enterprise/models/gemma-4-12B-it-4bit",
+        "--port",
+        "18085",
+        "--timeout",
+        "180"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.mlxvlm.gemma4-12b",
+        "--endpoint",
+        "http://127.0.0.1:18085/v1",
+        "--model",
+        "/Users/enterprise/models/gemma-4-12B-it-4bit",
+        "--port",
+        "18085",
+        "--timeout",
+        "30"
+      ]
+    },
+    "mlxvlm-minicpmv46": {
+      "idle_ttl_seconds": 600,
+      "max_concurrent_requests": 1,
+      "max_resident_models": 1,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "max_output_tokens": 512,
+      "load_timeout_seconds": 180,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 180,
+      "unload_timeout_seconds": 120,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.mlxvlm.minicpmv46",
+        "--endpoint",
+        "http://127.0.0.1:18084/v1",
+        "--model",
+        "/Users/enterprise/models/MiniCPM-V-4.6",
+        "--port",
+        "18084",
+        "--timeout",
+        "180"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.mlxvlm.minicpmv46",
+        "--endpoint",
+        "http://127.0.0.1:18084/v1",
+        "--model",
+        "/Users/enterprise/models/MiniCPM-V-4.6",
+        "--port",
+        "18084",
+        "--timeout",
+        "30"
+      ]
     }
   }
 }

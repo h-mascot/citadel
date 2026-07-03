@@ -15,6 +15,9 @@ import time
 from typing import Any
 import urllib.request
 
+
+DEFAULT_FALLBACK_REPLACEMENTS: dict[str, str] = {}
+
 try:  # Hermes config is YAML. Keep Citadel core stdlib-only for non-Hermes paths.
     import yaml  # type: ignore
 except Exception:  # pragma: no cover - exercised only on hosts without PyYAML
@@ -43,6 +46,7 @@ class FleetSyncConfig:
     health_url: str = "http://127.0.0.1:18100/admin/status"
     latest_receipt_path: Path = Path("~/.citadel/fleet-sync/latest.json").expanduser()
     backup_dir: Path = Path("~/.citadel/backups/fleet-sync").expanduser()
+    fallback_replacements: dict[str, str] = field(default_factory=dict)
     targets: list[FleetTarget] = field(default_factory=list)
 
 
@@ -61,26 +65,94 @@ def redacted_path(path: str) -> str:
 def openclaw_model_block(record: dict[str, Any]) -> dict[str, Any]:
     context_window = int(record.get("context_window") or 32768)
     max_tokens = int(record.get("max_output_tokens") or min(context_window, 32768))
-    return {
+    block = {
         "id": record["id"],
         "name": record["id"],
         "api": "openai-completions",
-        "reasoning": False,
+        "reasoning": _supports_reasoning(record),
         "input": ["text"],
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
         "contextWindow": context_window,
         "maxTokens": min(max_tokens, context_window),
     }
+    return block
 
 
-def openclaw_provider_block(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, Any]:
-    return {
+def _supports_reasoning(record: dict[str, Any]) -> bool:
+    """Whether OpenClaw should expose thinking controls for this Citadel model.
+
+    Citadel presents reasoning-capable upstreams through an OpenAI-compatible
+    chat-completions facade. OpenClaw only shows the thinking selector when the
+    synced model entry has ``reasoning: true``. Mark GPT-5 Responses routes and
+    direct Anthropic Claude routes that Citadel translates to Anthropic adaptive
+    thinking as reasoning-capable.
+    """
+    provider = str(record.get("provider") or "")
+    route = str(record.get("route_model") or record.get("id") or "")
+    model_id = str(record.get("id") or "")
+    if provider == "azure-openai-responses" or "azure-openai-responses" in {provider, model_id}:
+        return route.startswith("gpt-5")
+    if provider == "anthropic" and route in {"claude-opus-4-8", "claude-opus-4-6", "claude-sonnet-4-6"}:
+        return True
+    if model_id == "citadel/opus48" or str(record.get("alias_target") or "") == "anthropic/claude-opus-4-8":
+        return True
+    if model_id in {"citadel/frontier", "citadel/reviewer"}:
+        return True
+    return False
+
+
+def alias_records_from_config(records: list[dict[str, Any]], cfg: LMOConfig) -> list[dict[str, Any]]:
+    """Expose configured Citadel aliases to downstream OpenClaw/Hermes catalogs.
+
+    Citadel's `/v1/models` includes alias model objects, but sync-fleet builds
+    from `discover_catalog(...)`, which only returns concrete endpoint models.
+    Without adding alias records here, agents can call aliases through Citadel
+    but won't see/select them in their local model catalogs.
+    """
+    by_id = {str(r.get("id") or ""): r for r in records}
+    by_route_model = {str(r.get("route_model") or ""): r for r in records}
+    out: list[dict[str, Any]] = []
+    for alias in cfg.model_aliases.values():
+        if not alias.expose:
+            continue
+        target = by_id.get(alias.target) or by_route_model.get(alias.target)
+        if not target:
+            continue
+        default_policy = cfg.policies.get("default")
+        context_window = target.get("context_window") or (default_policy.context_window if default_policy else None)
+        max_output_tokens = target.get("max_output_tokens") or (default_policy.max_output_tokens if default_policy else None)
+        alias_record = dict(target)
+        alias_record.update({
+            "id": alias.id,
+            "alias_target": alias.target,
+            "configured": True,
+            "routeable": True,
+            "healthy": bool(target.get("healthy", True)),
+            "loaded": bool(target.get("loaded", True)),
+            "state": target.get("state") or "alias",
+            "benchmark_eligible": False,
+            "expose_to_openclaw": True,
+            "error": None,
+            "context_window": context_window,
+            "max_output_tokens": max_output_tokens,
+            "context_source": target.get("context_source") or "alias_target",
+            "max_output_source": target.get("max_output_source") or "alias_target",
+        })
+        out.append(alias_record)
+    return out
+
+
+def openclaw_provider_block(records: list[dict[str, Any]], proxy_base_url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    block = {
         "api": "openai-completions",
         "apiKey": "citadel-local",
         "baseUrl": proxy_base_url,
         "models": [openclaw_model_block(r) for r in records],
         "timeoutSeconds": 1800,
     }
+    if headers:
+        block["headers"] = headers
+    return block
 
 
 def _record_matches_any(record: dict[str, Any], patterns: list[str]) -> bool:
@@ -108,84 +180,27 @@ def _dedupe_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, dict[str, Any]]:
-    """Render Citadel as OpenClaw provider buckets instead of one huge menu.
+def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str, headers: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
+    """Render Citadel as two OpenClaw provider buckets: Frontier and All.
 
-    OpenClaw groups the model picker by provider. Citadel itself is a model
-    gateway, so the least invasive category implementation is virtual provider
-    buckets that all point to the same Citadel `/v1` base URL while exposing
-    curated model subsets.
+    OpenClaw groups the model picker by provider. Keep the Citadel surface
+    quiet: one curated frontier bucket plus one complete escape hatch.
     """
     frontier = _dedupe_records(_select_records(records, [
         "azure-openai-responses/gpt-5.5",
-        "azure-openai-responses/gpt-5.4-pro",
-        "azure-openai-responses/gpt-5.4",
-        "google/gemini-3.1-pro-preview",
-        "google/gemini-3-flash-preview",
-        "pioneer/claude-opus-4-*",
-        "pioneer/deepseek-ai/deepseek-v4-flash",
-        "zai/glm-5.1",
-        "minimax/minimax-m3",
-        "xai/grok-3",
+        "zai/glm-5.2",
+        "citadel/opus48",
     ]))
-    daily = _dedupe_records(_select_records(records, [
-        "azure-openai-responses/gpt-5.5",
-        "azure-openai-responses/gpt-5.4",
-        "azure-openai-responses/gpt-5.4-mini",
-        "google/gemini-3.1-pro-preview",
-        "google/gemini-3-flash-preview",
-        "zai/glm-5.1",
-        "kimi-code/*",
-        "minimax/minimax-m3",
-        "xai/grok-3",
-        "pioneer/claude-opus-4-6",
-        "pioneer/deepseek-ai/deepseek-v4-flash",
-    ]))
-    if not daily:
-        daily = records[: min(len(records), 12)]
-
-    code = _dedupe_records(_select_records(records, [
-        "azure-openai-responses/gpt-5.3-codex",
-        "kimi-code/*",
-        "zai/*",
-        "pioneer/deepseek-ai/*",
-        "*deepseek*",
-        "*qwen*",
-        "*codex*",
-    ]))
-    local_fast = _dedupe_records(_select_records(records, [
-        "rapid-mlx/*",
-        "ollama/*",
-        "omlx/*1.7b*",
-        "omlx/*2b*",
-        "omlx/*9b*",
-        "omlx/*minimax-m2.7*",
-        "vmlx/*1.7b*",
-        "vmlx/*2b*",
-        "vmlx/*9b*",
-        "vmlx/*minimax-m2.7*",
-    ]))
-    local_fast_ids = {str(r.get("id") or "") for r in local_fast}
-    local_large = _dedupe_records([
-        record for record in records
-        if str(record.get("provider") or "") in {"omlx", "vmlx"}
-        and str(record.get("id") or "") not in local_fast_ids
-    ])
-
-    assigned = {str(r.get("id") or "") for group in [frontier, daily, code, local_fast, local_large] for r in group}
-    experimental = [record for record in records if str(record.get("id") or "") not in assigned]
 
     buckets: dict[str, list[dict[str, Any]]] = {
-        "citadel": daily,
-        "citadel-daily": daily,
+        # Keep the legacy `citadel/<model>` bucket alive so existing agents,
+        # defaults, and fallback refs do not dangle when sync-fleet introduces
+        # curated buckets. `citadel-all` remains the explicit escape hatch.
+        "citadel": records,
         "citadel-frontier": frontier,
-        "citadel-code": code,
-        "citadel-local-fast": local_fast,
-        "citadel-local-large": local_large,
-        "citadel-experimental": experimental,
         "citadel-all": records,
     }
-    return {name: openclaw_provider_block(bucket_records, proxy_base_url) for name, bucket_records in buckets.items() if bucket_records}
+    return {name: openclaw_provider_block(bucket_records, proxy_base_url, headers=headers) for name, bucket_records in buckets.items() if bucket_records}
 
 
 def _is_citadel_provider_key(key: str) -> bool:
@@ -196,20 +211,80 @@ def _is_citadel_allowed_model_key(key: str) -> bool:
     return key.startswith("citadel/") or key.startswith("citadel-")
 
 
-def hermes_provider_block(records: list[dict[str, Any]], proxy_base_url: str) -> dict[str, Any]:
-    return {
+def hermes_provider_block(records: list[dict[str, Any]], proxy_base_url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    block = {
         "api_key": "citadel-local",
         "base_url": proxy_base_url,
         "models": [r["id"] for r in records],
     }
+    if headers:
+        block["headers"] = headers
+    return block
 
 
-def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, Any] | dict[str, dict[str, Any]]) -> dict[str, Any]:
+def replace_model_refs(value: Any, replacements: dict[str, str]) -> tuple[Any, int]:  # pyright: ignore[reportAssignmentType]
+    """Recursively rewrite model references in routing/fallback config only.
+
+    This intentionally does not touch model/provider catalogs; those still carry
+    older siblings so operators can select them manually if needed.
+    """
+    if not replacements:
+        return copy.deepcopy(value), 0
+    if isinstance(value, str):
+        replacement = replacements.get(value)
+        if replacement is not None and replacement != value:
+            return replacement, 1
+        return value, 0
+    if isinstance(value, list):
+        changed = 0
+        list_out: list[Any] = []
+        for item in value:
+            new_item, item_changed = replace_model_refs(item, replacements)
+            list_out.append(new_item)
+            changed += item_changed
+        return list_out, changed
+    if isinstance(value, dict):
+        changed = 0
+        dict_out: dict[str, Any] = {}
+        for key, item in value.items():
+            new_item, item_changed = replace_model_refs(item, replacements)
+            dict_out[key] = new_item
+            changed += item_changed
+        return dict_out, changed
+    return copy.deepcopy(value), 0
+
+
+def dedupe_model_fallbacks(config: dict[str, Any]) -> None:
+    """Remove duplicate fallback refs while preserving order after rewrites."""
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            fallbacks = value.get("fallbacks")
+            if isinstance(fallbacks, list):
+                seen: set[str] = set()
+                deduped = []
+                for item in fallbacks:
+                    marker = item if isinstance(item, str) else json.dumps(item, sort_keys=True)
+                    if marker in seen:
+                        continue
+                    seen.add(marker)
+                    deduped.append(item)
+                value["fallbacks"] = deduped
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+    walk(config)
+
+
+def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, Any] | dict[str, dict[str, Any]], *, fallback_replacements: dict[str, str] | None = None) -> dict[str, Any]:
     """Upsert Citadel into OpenClaw's real provider registry shapes.
 
     OpenClaw uses `models.providers` in full gateway configs and top-level
     `providers` in per-agent model registries. Preserve non-Citadel providers,
     but replace stale Citadel buckets so old huge lists do not survive sync.
+    Optional fallback replacements rewrite routing refs only; provider/model
+    catalogs keep older siblings available.
     """
     if not isinstance(config, dict):
         raise ValueError("openclaw_config_must_be_json_object")
@@ -218,6 +293,12 @@ def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, An
     else:
         provider_blocks = provider_block  # type: ignore[assignment]
     updated = copy.deepcopy(config)
+    rewrites = fallback_replacements or DEFAULT_FALLBACK_REPLACEMENTS
+    routing = updated.get("agents")
+    if isinstance(routing, dict):
+        updated_routing, _changed = replace_model_refs(routing, rewrites)
+        updated["agents"] = updated_routing
+        dedupe_model_fallbacks(updated)
     if isinstance(updated.get("models"), dict):
         providers = updated.setdefault("models", {}).setdefault("providers", {})
         if not isinstance(providers, dict):
@@ -256,10 +337,23 @@ def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, An
     return updated
 
 
+
+
+def rewrite_hermes_routing_refs(config: dict[str, Any], replacements: dict[str, str]) -> dict[str, Any]:
+    """Rewrite Hermes routing aliases/defaults while preserving provider model lists."""
+    updated = copy.deepcopy(config)
+    if not replacements:
+        return updated
+    for key in ("model", "delegation", "auxiliary", "model_aliases"):
+        if key in updated:
+            rewritten, _changed = replace_model_refs(updated[key], replacements)
+            updated[key] = rewritten
+    return updated
+
 def merge_hermes_provider(config: dict[str, Any], provider_block: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("hermes_config_must_be_mapping")
-    updated = copy.deepcopy(config)
+    updated = rewrite_hermes_routing_refs(config, DEFAULT_FALLBACK_REPLACEMENTS)
     providers = updated.setdefault("providers", {})
     if not isinstance(providers, dict):
         raise ValueError("unsupported_hermes_providers_shape")
@@ -279,6 +373,7 @@ def parse_fleet_sync_config(raw: dict[str, Any] | None) -> FleetSyncConfig:
         health_url=raw.get("health_url", "http://127.0.0.1:18100/admin/status"),
         latest_receipt_path=Path(raw.get("latest_receipt_path", "~/.citadel/fleet-sync/latest.json")).expanduser(),
         backup_dir=Path(raw.get("backup_dir", "~/.citadel/backups/fleet-sync")).expanduser(),
+        fallback_replacements=dict(raw.get("fallback_replacements", {}) or {}),
         targets=targets,
     )
 
@@ -353,6 +448,29 @@ def render_yaml(data: dict[str, Any]) -> str:
     return yaml.safe_dump(data, sort_keys=False)
 
 
+def attribution_headers_for_target(target: FleetTarget) -> dict[str, str]:
+    raw_id = target.id.lower()
+    if raw_id.startswith("ada"):
+        agent = "Ada"
+    elif raw_id.startswith("book"):
+        agent = "Book"
+    elif raw_id.startswith("spock"):
+        agent = "Spock"
+    elif raw_id.startswith("scotty"):
+        agent = "Scotty"
+    elif raw_id.startswith("zora"):
+        agent = "Zora"
+    elif raw_id.startswith("enterprise"):
+        agent = "Enterprise"
+    else:
+        agent = target.id
+    return {
+        "X-OpenClaw-Agent": agent,
+        "X-OpenClaw-Source": target.kind,
+        "X-OpenClaw-Profile": target.id,
+    }
+
+
 def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: FleetSyncConfig, *, dry_run: bool) -> dict[str, Any]:
     result: dict[str, Any] = {
         "id": target.id,
@@ -363,15 +481,16 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
         "files": [],
     }
     try:
+        headers = attribution_headers_for_target(target)
         if target.kind == "openclaw":
-            provider_blocks = openclaw_provider_blocks(records, fleet.proxy_base_url)
+            provider_blocks = openclaw_provider_blocks(records, fleet.proxy_base_url, headers=headers)
             bucket_counts = {name: len(block.get("models", []) or []) for name, block in provider_blocks.items()}
             paths = [target.config_path]
             if target.models_path and target.models_path not in paths:
                 paths.append(target.models_path)
             for path in paths:
                 original_text = read_target_file(target, path)
-                updated = merge_openclaw_provider(json.loads(original_text), provider_blocks)
+                updated = merge_openclaw_provider(json.loads(original_text), provider_blocks, fallback_replacements=fleet.fallback_replacements)
                 rendered = render_json(updated)
                 file_receipt = {
                     "path": redacted_path(path),
@@ -393,12 +512,19 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
                     })
                 result["files"].append(file_receipt)
         elif target.kind == "hermes":
-            provider = hermes_provider_block(records, fleet.proxy_base_url)
+            provider = hermes_provider_block(records, fleet.proxy_base_url, headers=headers)
             original_text = read_target_file(target, target.config_path)
             if yaml is None:
                 raise RuntimeError("PyYAML is required to sync Hermes config")
             parsed = yaml.safe_load(original_text) or {}
-            updated = merge_hermes_provider(parsed, provider)
+            previous_replacements = DEFAULT_FALLBACK_REPLACEMENTS.copy()
+            try:
+                DEFAULT_FALLBACK_REPLACEMENTS.clear()
+                DEFAULT_FALLBACK_REPLACEMENTS.update(fleet.fallback_replacements)
+                updated = merge_hermes_provider(parsed, provider)
+            finally:
+                DEFAULT_FALLBACK_REPLACEMENTS.clear()
+                DEFAULT_FALLBACK_REPLACEMENTS.update(previous_replacements)
             rendered = render_yaml(updated)
             file_receipt = {
                 "path": redacted_path(target.config_path),
@@ -440,6 +566,7 @@ def sync_fleet(cfg: LMOConfig, fleet: FleetSyncConfig, *, dry_run: bool, receipt
     gateway-health probe so a CLI process can show cache hits in its receipt."""
     cache = auth_cache or AuthCache()
     records = [r.to_dict() for r in discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots, cache) if r.routeable]
+    records = _dedupe_records(records + alias_records_from_config(records, cfg))
     health = gateway_health(fleet.health_url)
     receipt: dict[str, Any] = {
         "operation": "sync_fleet",

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 import json
 from pathlib import Path
 import time
@@ -9,7 +9,7 @@ import urllib.request
 from typing import Any
 
 from .config import EndpointConfig, Policy
-from .auth import AuthCache, auth_headers
+from .auth import AuthCache, auth_headers, resolve_api_key
 from .model_metadata import finalise_metadata, metadata_from_model_roots, parse_models_metadata
 
 
@@ -199,7 +199,49 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
 
     now = time.time()
     if endpoint.static_only:
-        external_static_ready = bool(endpoint.auth_header or endpoint.api_key_env or endpoint.api_key_command)
+        # Fable 5 R5: for static_only endpoints we previously only checked
+        # that *some* auth field was configured, not that it resolved.
+        # An endpoint with a flaky `api_key_command` was still marked
+        # ready and the proxy would 401 minutes later. We now probe
+        # eagerly and mark the record `cold` with `auth_unresolved`
+        # on a real failure.
+        #
+        # We only flag as `auth_unresolved` when:
+        # 1. The endpoint has an api_key_command that exited non-zero
+        #    (raised RuntimeError in `resolve_api_key`).
+        # 2. The endpoint has an api_key_command that returned empty.
+        # We do NOT flag when auth_header is False (some adapters like
+        # Google deliver the key via query parameter, so the headers
+        # dict is legitimately empty).
+        auth_required = endpoint.requires_auth
+        has_auth_config = (
+            (not auth_required)
+            or bool(endpoint.auth_header or endpoint.api_key_env or endpoint.api_key_command)
+        )
+        auth_unresolved: str | None = None
+        if auth_required and endpoint.api_key_command and endpoint.auth_header:
+            try:
+                headers = auth_cache.auth_headers(endpoint) if auth_cache else auth_headers(endpoint)
+            except Exception as exc:  # noqa: BLE001
+                auth_unresolved = f"auth_unresolved:{type(exc).__name__}: {exc}"
+            else:
+                # auth_header=True but headers is empty: the command
+                # succeeded but returned no key. Real failure.
+                if not headers:
+                    auth_unresolved = "auth_unresolved:empty_key"
+        elif auth_required and endpoint.api_key_command and not endpoint.auth_header:
+            # Adapters that deliver the key via query param: probe by
+            # calling resolve_api_key directly to catch exit-code / empty
+            # failures.
+            try:
+                key = (auth_cache.resolve_api_key(endpoint) if auth_cache
+                       else resolve_api_key(endpoint))
+            except Exception as exc:  # noqa: BLE001
+                auth_unresolved = f"auth_unresolved:{type(exc).__name__}: {exc}"
+            else:
+                if not key:
+                    auth_unresolved = "auth_unresolved:empty_key"
+        external_static_ready = has_auth_config and not auth_unresolved
         return [
             _record(
                 endpoint,
@@ -208,7 +250,7 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
                 healthy=external_static_ready,
                 loaded=external_static_ready,
                 state="ready" if external_static_ready else "cold",
-                error=None if external_static_ready else "static_only_missing_auth",
+                error=None if external_static_ready else (auth_unresolved or "static_only_missing_auth"),
                 now=now,
                 model_roots=model_roots,
             )
@@ -295,6 +337,47 @@ def discover_catalog(endpoints: list[EndpointConfig], policies: dict[str, Policy
     records: list[ModelRecord] = []
     default = policies.get("default", Policy())
     for endpoint in endpoints:
-        policy = policies.get(endpoint.name, default)
-        records.extend(discover_endpoint(endpoint, policy, model_roots, auth_cache))
+        endpoint_policy = policies.get(endpoint.name, default)
+        # When the endpoint has static_models and any of them have a model-specific
+        # policy keyed "<endpoint.name>/<model_id>", discover per-model so each
+        # record carries the right context_window/max_output_tokens. Otherwise
+        # fall back to the endpoint-level policy for all models on this endpoint.
+        if endpoint.static_models:
+            allowed = set(endpoint.allowed_models) if endpoint.allowed_models else None
+            per_model_overrides = {
+                m: policies[f"{endpoint.name}/{m}"]
+                for m in endpoint.static_models
+                if f"{endpoint.name}/{m}" in policies
+                and (allowed is None or m in allowed)
+            }
+            if per_model_overrides:
+                # Discover once for the endpoint-level baseline, then for each
+                # overridden model discover with the same endpoint (preserving
+                # allowed_models filtering) and pick out the matching record.
+                seen_ids: set[str] = set()
+                base_records = discover_endpoint(endpoint, endpoint_policy, model_roots, auth_cache)
+                records.extend(base_records)
+                seen_ids.update(r.id for r in base_records)
+                for model_id, model_policy in per_model_overrides.items():
+                    target_id = f"{endpoint.name}/{model_id}"
+                    recs = discover_endpoint(endpoint, model_policy, model_roots, auth_cache)
+                    matched = [r for r in recs if r.id == target_id]
+                    if not matched:
+                        # Endpoint didn't surface this model in its /models
+                        # response; fall back to a static-only record so the
+                        # policy override still takes effect.
+                        from lmo.catalog import _record  # local import to avoid cycles
+                        matched = [_record(
+                            replace(endpoint, static_models=[model_id], allowed_models=None),
+                            model_id, model_policy,
+                            healthy=False, loaded=False, state="cold",
+                            error="not_in_upstream_models",
+                            now=time.time(), model_roots=model_roots,
+                        )]
+                    # Replace any duplicate baseline record for the same id
+                    records = [r for r in records if r.id != target_id]
+                    records.extend(matched)
+                    seen_ids.update(r.id for r in matched)
+                continue
+        records.extend(discover_endpoint(endpoint, endpoint_policy, model_roots, auth_cache))
     return records
