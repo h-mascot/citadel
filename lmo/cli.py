@@ -22,6 +22,7 @@ from .fleet_sync import (
 )
 from .ram import evaluate_ram_gate, macos_memory_status
 from .residency import ensure_ready, health_check, records_in_unload_scope, unload_record, warm_model
+from .onboard import OnboardEndpointError, apply_stub, render_human_report, run_onboard
 from .server import create_server
 from .state import StateStore
 
@@ -264,6 +265,114 @@ def cmd_sync_openclaw(args: argparse.Namespace) -> int:
         return 2
 
 
+def cmd_model_onboard(args: argparse.Namespace) -> int:
+    """Structured discovery + config-stub generator for a new model.
+
+    See ``lmo/onboard.py`` for the per-phase contract. Behaviour:
+
+    * Default (no ``--apply``): print the proposed stub and exit 0.
+    * ``--apply`` alone: ask ``y/N`` on a tty, exit 1 on EOF.
+    * ``--apply --yes``: write the stub to ``args.config`` atomically,
+      preserving ``<config>.bak-<UTC-ts>`` and recording the receive.
+
+    The live config is never modified unless **both** flags are set.
+    """
+    model_id = getattr(args, "model_id", None)
+    if not model_id:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "model_id_required",
+                    "hint": "pass the model id as the first positional, e.g. `model onboard gpt-5.5`",
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    cfg = load_config(args.config)
+    try:
+        report = run_onboard(
+            cfg,
+            model_id,
+            endpoint_override=args.endpoint,
+            provider_hint=args.provider,
+            probe_timeout_seconds=args.probe_timeout,
+        )
+    except OnboardEndpointError as exc:
+        print(json.dumps({"ok": False, "error": "endpoint_unresolvable", "reason": str(exc), "model": model_id}, indent=2, sort_keys=True))
+        return 2
+
+    # Phase A failure is a hard error: we couldn't reach the upstream. Print
+    # the partial report (so the operator still sees the structured trace) but
+    # ALSO emit a clean JSON error and exit non-zero. A user running this in
+    # automation should not assume success on a network failure.
+    phase_a = next((p for p in report.phases if p.name == "reachability"), None)
+    if phase_a is not None and phase_a.status == "unreachable":
+        sys.stdout.write(render_human_report(report))
+        sys.stdout.flush()
+        print(json.dumps({
+            "ok": False,
+            "error": "endpoint_unreachable",
+            "model": model_id,
+            "endpoint": report.endpoint_url,
+            "details": phase_a.details,
+            "phases_summary": {p.name: p.status for p in report.phases},
+        }, indent=2, sort_keys=True), file=sys.stderr)
+        return 1
+
+    if not args.apply:
+        sys.stdout.write(render_human_report(report))
+        sys.stdout.flush()
+        return 0
+
+    apply_yes = bool(args.yes)
+
+    def _confirm() -> bool:
+        if not sys.stdin.isatty():
+            return False
+        try:
+            sys.stdout.write("Apply proposed config entry to {} ? [y/N] ".format(args.config))
+            sys.stdout.flush()
+            answer = sys.stdin.readline().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return answer in ("y", "yes")
+
+    confirmed = apply_yes or _confirm()
+    if not confirmed:
+        sys.stdout.write(render_human_report(report))
+        sys.stdout.flush()
+        print(json.dumps({
+            "ok": False,
+            "error": "apply_requires_yes_flag_or_tty_confirm",
+            "model": model_id,
+            "endpoint": report.endpoint_url,
+            "hint": "re-run with --apply --yes to commit, or pipe `y` to stdin from a tty.",
+        }, indent=2, sort_keys=True), file=sys.stderr)
+        return 1
+
+    receipt = apply_stub(
+        config_path=args.config,
+        stub=report.stub_entry,
+    )
+    receipt_record = {
+        "operation": "model_onboard",
+        "model_id": model_id,
+        "endpoint_name": report.endpoint_name,
+        "endpoint_url": report.endpoint_url,
+        "phases": [{"name": p.name, "status": p.status} for p in report.phases],
+        "applied": receipt.get("applied", False),
+        "applied_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "backup_path": receipt.get("backup_path"),
+        "config_path": receipt.get("config_path"),
+        "error": receipt.get("error"),
+    }
+    print(json.dumps(receipt_record, indent=2, sort_keys=True))
+    return 0 if receipt.get("applied") else 1
+
+
 def cmd_smoke(args: argparse.Namespace) -> int:
     """Lightweight liveness check for the local Citadel gateway.
 
@@ -313,11 +422,33 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(func=cmd_serve)
     m = sub.add_parser("model")
-    m.add_argument("model_id")
+    # The optional slot is populated by `_rewrite_model_onboard_argv` for
+    # `model onboard <id>` and by the existing verb shape for
+    # `model <id> {load,unload,warm,probe}`. Both grammars are accepted.
+    m.add_argument("model_id", nargs="?", help="Required for load/unload/warm/probe; for `onboard` the id comes before this token.")
     msub = m.add_subparsers(dest="model_cmd", required=True)
     for name in ("load", "unload", "warm", "probe"):
         mm = msub.add_parser(name)
         mm.set_defaults(func=cmd_model)
+    onboard = msub.add_parser(
+        "onboard",
+        help="Discover upstream capabilities and synthesise a config stub for <model_id>.",
+        description=(
+            "Run a structured, timeboxed probe against the live endpoint for "
+            "<model_id> and print a proposed Citadel policy entry. With "
+            "--apply --yes the stub is merged into the active config "
+            "atomically; without those flags the live config is not touched."
+        ),
+    )
+    # `onboard` does NOT take its own positional — it inherits `<model_id>`
+    # from the parent `model` parser (so `model onboard <id> ...` and
+    # `model <id> onboard ...` both work after _rewrite_model_onboard_argv).
+    onboard.add_argument("--endpoint", help="Override the endpoint base URL (e.g. https://api.openai.com/v1).")
+    onboard.add_argument("--provider", help="Pin the endpoint by config name (e.g. anthropic, google, azure-openai-responses).")
+    onboard.add_argument("--apply", action="store_true", help="Persist the proposed stub (requires --yes).")
+    onboard.add_argument("--yes", action="store_true", help="Skip the interactive confirm prompt when --apply is set.")
+    onboard.add_argument("--probe-timeout", type=float, default=30.0, help="Per-probe HTTP timeout in seconds (default: 30).")
+    onboard.set_defaults(func=cmd_model_onboard)
     l = sub.add_parser("lease")
     lsub = l.add_subparsers(dest="lease_cmd", required=True)
     la = lsub.add_parser("acquire")
@@ -350,7 +481,73 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _rewrite_model_onboard_argv(argv: list[str]) -> list[str]:
+    """Reorder `model onboard <id> ...` into `model <id> onboard ...`.
+
+    The argparse grammar uses ``model <model_id> {load,unload,warm,probe,onboard}``
+    so the existing shape must stay intact (every ``model <id> load`` invocation
+    still works). But the task grammar is ``model onboard <model_id>``, and
+    ``argparse`` greedily takes the optional ``model_id`` slot first, leaving
+    ``<id>`` to be rejected as an unknown subcommand. We rewrite the argv
+    transparently here so both grammars work.
+
+    The rewrite must handle ``--config /path/to/cfg model onboard <id>``
+    (operator-level flag before the verb) as well as
+    ``model onboard <id> --config /path`` (flag after the verb). In both
+    cases we locate the ``model onboard`` pair and lift the next non-flag
+    token out as ``model_id``.
+    """
+    if len(argv) < 3:
+        return argv
+    # Find the index of `model`.  Anything before it (typically just
+    # `--config` / `--config <path>`) is left untouched.
+    model_idx = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "model":
+            model_idx = i
+            break
+        if argv[i].startswith("--"):
+            # Skip `--config <path>` and friends. Heuristic: a flag with a
+            # leading-dash value gets paired with the next token; `--key=val`
+            # is self-contained.
+            if "=" not in argv[i] and i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                i += 2
+                continue
+        i += 1
+    if model_idx is None:
+        return argv
+    if model_idx + 1 >= len(argv) or argv[model_idx + 1] != "onboard":
+        return argv
+    # Find the first non-flag token after `onboard` to lift as the model_id.
+    tail = argv[model_idx + 2:]
+    new_tail: list[str] = []
+    model_id: str | None = None
+    i = 0
+    while i < len(tail):
+        token = tail[i]
+        if token.startswith("--"):
+            new_tail.append(token)
+            i += 1
+            if i < len(tail) and not tail[i].startswith("--") and "=" not in token:
+                new_tail.append(tail[i])
+                i += 1
+            continue
+        if model_id is None:
+            model_id = token
+            i += 1
+            continue
+        new_tail.append(token)
+        i += 1
+    if model_id is None:
+        return argv
+    return [*argv[:model_idx], "model", model_id, "onboard", *new_tail] + list(argv[model_idx + 2 + len(tail):])  # noqa: E501
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    argv = _rewrite_model_onboard_argv(argv)
     args = build_parser().parse_args(argv)
     return args.func(args)
 
