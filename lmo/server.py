@@ -36,6 +36,15 @@ def _authorized(header_value: str | None, token: str | None) -> bool:
     return bool(header_value and hmac.compare_digest(header_value, f"Bearer {token}"))
 
 
+def _authorized_x_api_key(header_value: str | None, token: str | None) -> bool:
+    """Anthropic-native clients authenticate with a bare ``x-api-key`` header
+    instead of ``Authorization: Bearer``. Accept the same proxy token on
+    either header so ``/v1/messages`` works with unmodified Anthropic SDKs."""
+    if not token:
+        return False
+    return bool(header_value and hmac.compare_digest(header_value, token))
+
+
 def _auth_token(env_name: str | None) -> tuple[bool, str | None]:
     if not env_name:
         return False, None
@@ -94,6 +103,33 @@ def _sse_response(handler: "BaseHTTPRequestHandler", events: list[dict[str, Any]
         # end_headers boundary so the request side is satisfied; mark the
         # handler so the trace-update `finally` block can downgrade the
         # error to a non-failure status.
+        setattr(handler, "_client_disconnected", True)
+
+
+def _relay_stream_response(handler: "BaseHTTPRequestHandler", upstream: Any, headers: dict[str, str] | None = None) -> None:
+    """Relay an upstream streaming response (SSE) to the client verbatim.
+
+    Used by the inbound ``/v1/messages`` passthrough: the upstream speaks the
+    same dialect as the client, so chunks are forwarded untouched as they
+    arrive. No Content-Length is sent — the server speaks HTTP/1.0, so the
+    connection close delimits the body.
+    """
+    handler.send_response(getattr(upstream, "status", 200))
+    handler.send_header("Content-Type", upstream.headers.get("Content-Type", "text/event-stream; charset=utf-8"))
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("X-Accel-Buffering", "no")
+    if headers:
+        for key, value in headers.items():
+            handler.send_header(key, value)
+    handler.end_headers()
+    try:
+        while True:
+            chunk = upstream.read(4096)
+            if not chunk:
+                break
+            handler.wfile.write(chunk)
+            handler.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError):
         setattr(handler, "_client_disconnected", True)
 
 
@@ -474,6 +510,87 @@ def _extract_anthropic_text(payload: dict[str, Any]) -> str:
     return "".join(texts)
 
 
+def _extract_anthropic_result(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]], str]:
+    """Convert an Anthropic Messages response to OpenAI chat-completion pieces."""
+    texts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    for idx, part in enumerate(payload.get("content") or []):
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and part.get("text") is not None:
+            texts.append(str(part.get("text")))
+        elif part.get("type") == "tool_use":
+            raw_args = part.get("input")
+            if not isinstance(raw_args, str):
+                raw_args = json.dumps(raw_args if raw_args is not None else {})
+            tool_calls.append(
+                {
+                    "id": part.get("id") or f"toolu_{idx}",
+                    "type": "function",
+                    "function": {"name": part.get("name") or "", "arguments": raw_args},
+                }
+            )
+    stop_reason = str(payload.get("stop_reason") or "")
+    finish_reason = "tool_calls" if tool_calls or stop_reason == "tool_use" else "stop"
+    return "".join(texts), tool_calls, finish_reason
+
+
+def _anthropic_content_from_chat_content(content: Any) -> str | list[dict[str, Any]]:
+    if isinstance(content, list):
+        parts: list[dict[str, Any]] = []
+        for part in content:
+            if isinstance(part, dict):
+                if part.get("type") in {"text", "input_text", None} and part.get("text") is not None:
+                    parts.append({"type": "text", "text": str(part.get("text"))})
+                elif part.get("content") is not None:
+                    parts.append({"type": "text", "text": str(part.get("content"))})
+            elif part is not None:
+                parts.append({"type": "text", "text": str(part)})
+        return parts or ""
+    return _message_text(content)
+
+
+def _anthropic_tools_from_chat_body(body: dict[str, Any]) -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = []
+    for tool in body.get("tools") or []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if not isinstance(name, str) or not name:
+            continue
+        item: dict[str, Any] = {
+            "name": name,
+            "input_schema": fn.get("parameters") or fn.get("input_schema") or {"type": "object", "properties": {}},
+        }
+        if fn.get("description") is not None:
+            item["description"] = str(fn.get("description"))
+        tools.append(item)
+    return tools
+
+
+def _anthropic_tool_choice_from_chat_body(body: dict[str, Any]) -> dict[str, Any] | None:
+    choice = body.get("tool_choice")
+    if choice is None:
+        return None
+    if isinstance(choice, str):
+        if choice in {"auto", "none"}:
+            return {"type": choice}
+        if choice in {"required", "any"}:
+            return {"type": "any"}
+        return None
+    if isinstance(choice, dict):
+        if choice.get("type") == "function" and isinstance(choice.get("function"), dict):
+            name = choice["function"].get("name")
+            if isinstance(name, str) and name:
+                return {"type": "tool", "name": name}
+        if choice.get("type") in {"auto", "any", "none"}:
+            return {"type": choice.get("type")}
+        if choice.get("type") == "tool" and isinstance(choice.get("name"), str):
+            return {"type": "tool", "name": choice.get("name")}
+    return None
+
+
 def _reasoning_effort_from_chat_body(body: dict[str, Any]) -> str | None:
     raw = body.get("reasoning")
     if isinstance(raw, dict):
@@ -501,6 +618,69 @@ def _anthropic_reasoning_fields_from_chat_body(body: dict[str, Any]) -> dict[str
         return {}
     effort_map = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
     return {"thinking": {"type": "adaptive"}, "output_config": {"effort": effort_map.get(effort, effort)}}
+
+
+# Gemini ``generationConfig.thinkingConfig`` translation.
+#
+# The Gemini Vertex / Gemini API family accepts a ``thinkingConfig`` sub-object
+# inside ``generationConfig``. The dial is ``thinkingBudget`` (integer tokens).
+# Sending ``0`` disables budgeted thinking (matches user-supplied "minimal");
+# sending ``-1`` would request auto/dynamic but we never ask for that here —
+# the caller picks an explicit level.
+#
+# Off / disabled maps to "do nothing": we omit ``thinkingConfig`` entirely so
+# the route falls back to its native non-thinking default. All other supported
+# efforts map to a concrete token budget.
+_GEMINI_THINKING_BUDGET_BY_EFFORT: dict[str, int] = {
+    "minimal": 0,
+    "low": 512,
+    "medium": 2048,
+    "high": 8192,
+    "xhigh": 16384,
+    "max": 32768,
+}
+
+
+def _gemini_summary_from_chat_body(body: dict[str, Any]) -> str | None:
+    """Return the caller's requested reasoning-summary mode, normalized to lowercase.
+
+    Accepts the same shapes as the rest of Citadel's reasoning layer:
+      - ``body["reasoning"]["summary"]`` (preferred; Anthropic/OpenAI style)
+      - ``body["reasoning_summary"]``  (OpenAI-style top-level)
+      - ``body["reasoningSummary"]``   (camelCase mirror)
+
+    Returns ``None`` if no summary field is present so the caller can decide
+    whether to surface ``includeThoughts`` at all.
+    """
+    raw = body.get("reasoning")
+    if isinstance(raw, dict):
+        summary = raw.get("summary")
+        if isinstance(summary, str) and summary:
+            return summary.lower()
+    summary = body.get("reasoning_summary") or body.get("reasoningSummary")
+    if isinstance(summary, str) and summary:
+        return summary.lower()
+    return None
+
+
+def _gemini_thinking_config_from_chat_body(body: dict[str, Any]) -> dict[str, Any]:
+    """Translate a Chat-Completions reasoning dial into Gemini ``thinkingConfig``.
+
+    Returns an empty dict when no reasoning is requested — caller should merge
+    the result into ``generationConfig`` and silently no-op when empty.
+
+    ``includeThoughts`` is only surfaced when the caller asked for a detailed
+    summary (``"detailed"`` or ``"auto"``). Default ``False`` keeps the route
+    from accidentally flooding the response with thought traces.
+    """
+    effort = _reasoning_effort_from_chat_body(body)
+    if not effort:
+        return {}
+    budget = _GEMINI_THINKING_BUDGET_BY_EFFORT.get(effort)
+    if budget is None:
+        return {}
+    include_thoughts = _gemini_summary_from_chat_body(body) in {"detailed", "auto"}
+    return {"thinkingBudget": budget, "includeThoughts": include_thoughts}
 
 
 def _translate_tool(chat_tool: Any) -> dict[str, Any] | None:
@@ -977,7 +1157,11 @@ class LMOHandler(BaseHTTPRequestHandler):
 
     def _require_proxy_auth(self) -> bool:
         configured, token = _auth_token(self.server.config.proxy_api_key_env)
-        if not configured or _authorized(self.headers.get("Authorization"), token):
+        if (
+            not configured
+            or _authorized(self.headers.get("Authorization"), token)
+            or _authorized_x_api_key(self.headers.get("x-api-key"), token)
+        ):
             return True
         _auth_error(self, "proxy")
         return False
@@ -1247,6 +1431,9 @@ class LMOHandler(BaseHTTPRequestHandler):
             if path == "/v1/completions":
                 self._proxy_completion("completions")
                 return
+            if path == "/v1/messages":
+                self._proxy_completion("messages", inbound="anthropic")
+                return
             _json_response(self, 404, {"error": "not_found", "path": path})
         except BodyReadError as exc:
             # Fable 5 hardening (2026-06-17): record a trace + emit Citadel
@@ -1329,10 +1516,12 @@ class LMOHandler(BaseHTTPRequestHandler):
         self.server.store.record_event(f"model_{action}", {"model_id": record["id"], "result": result})
         _json_response(self, 200 if result.get("ok") else 409, {"model_id": record["id"], "action": action, "result": result})
 
-    def _proxy_completion(self, upstream_path: str) -> None:
+    def _proxy_completion(self, upstream_path: str, inbound: str = "chat") -> None:
         body = self._read_body()
         requested = str(body.get("model") or "")
         trace = self._trace_context(f"/v1/{upstream_path}", body)
+        if inbound != "chat":
+            trace["inbound_dialect"] = inbound
         started = time.time()
         record, alias = self._resolve_model(requested)
         trace["alias_target"] = alias.target if alias else None
@@ -1341,6 +1530,33 @@ class LMOHandler(BaseHTTPRequestHandler):
             self._save_trace(trace)
             _json_response(self, 404, {"error": {"type": "model_not_routeable", "model": requested, "stage": "route"}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
             return
+        if inbound == "anthropic":
+            inbound_endpoint = self._endpoint_for(record)
+            inbound_kind = (inbound_endpoint.kind if inbound_endpoint else "openai").lower()
+            if inbound_kind != "anthropic-messages":
+                # v1 scope: /v1/messages is passthrough-only. Cross-dialect
+                # translation (Anthropic inbound -> OpenAI/Google upstream)
+                # is not implemented yet; those models remain reachable via
+                # /v1/chat/completions.
+                trace.update({"status": 400, "ok": False, "error_type": "unsupported_inbound_translation", "latency_ms": int((time.time() - started) * 1000)})
+                self._save_trace(trace)
+                _json_response(
+                    self,
+                    400,
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": (
+                                f"model '{requested}' is served by a '{inbound_kind}' upstream; "
+                                "/v1/messages only routes to anthropic-messages upstreams. "
+                                "Use /v1/chat/completions for this model."
+                            ),
+                        },
+                    },
+                    headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+                )
+                return
         trace.update({"model_resolved": record["id"], "upstream_model": record.get("route_model")})
         policy = self._policy_for(record)
         body, token_warnings = _apply_policy_token_defaults(body, record, policy)
@@ -1521,7 +1737,72 @@ class LMOHandler(BaseHTTPRequestHandler):
             headers = {"Content-Type": "application/json"}
             if endpoint and kind != "google-generative-ai":
                 headers.update(self.server.auth_cache.auth_headers(endpoint))
-            if kind in {"openai-responses", "azure-openai-responses"}:
+            if inbound == "anthropic":
+                # Passthrough: client and upstream both speak Anthropic
+                # Messages. Forward the body verbatim (model rewritten to the
+                # upstream route id) so tool_use/tool_result blocks, thinking
+                # blocks, cache_control, stop_reason, and usage survive
+                # untouched. Cross-dialect targets were rejected before the
+                # concurrency gate.
+                upstream_body = dict(body)
+                upstream_body["model"] = record["route_model"]
+                client_beta = self.headers.get("anthropic-beta")
+                if client_beta:
+                    headers["anthropic-beta"] = client_beta
+                url_base = record["endpoint"].rstrip("/")
+                url = url_base + ("/messages" if url_base.endswith("/v1") else "/v1/messages")
+                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
+                response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
+                if token_warnings:
+                    response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
+                try:
+                    with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                        if body.get("stream") is True:
+                            trace.update({"status": r.status, "stream": True})
+                            _relay_stream_response(self, r, headers=response_headers)
+                            ok = 200 <= r.status < 300
+                        else:
+                            response = r.read()
+                            ok = 200 <= r.status < 300
+                            trace.update({"status": r.status, **self._trace_response_hash(response)})
+                            try:
+                                trace["usage"] = _usage_from_response(json.loads(response.decode("utf-8", "ignore") or "{}"))
+                            except Exception:
+                                trace["usage"] = {}
+                            self.send_response(r.status)
+                            self.send_header("Content-Type", r.headers.get("Content-Type", "application/json"))
+                            for key, value in response_headers.items():
+                                self.send_header(key, value)
+                            self.send_header("Content-Length", str(len(response)))
+                            self.end_headers()
+                            self.wfile.write(response)
+                except urllib.error.HTTPError as exc:
+                    # Passthrough fidelity: forward the Anthropic error
+                    # envelope and status verbatim instead of reshaping it
+                    # into Citadel's classified error form.
+                    response = exc.read()
+                    if endpoint and exc.code in {401, 403}:
+                        self.server.auth_cache.invalidate(endpoint)
+                    if int(exc.code) == 429:
+                        self.server.store.record_429(
+                            record["id"],
+                            window_seconds=self.server.config.storm_429_window_seconds,
+                            threshold=self.server.config.storm_429_threshold,
+                            cooldown_seconds=self.server.config.storm_cooldown_seconds,
+                        )
+                    error = f"upstream_error:{exc.code}"
+                    trace.update({"status": int(exc.code), "error_type": "upstream_error", **self._trace_response_hash(response)})
+                    self.send_response(exc.code)
+                    self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json") if exc.headers else "application/json")
+                    for key, value in response_headers.items():
+                        self.send_header(key, value)
+                    retry_after = exc.headers.get("retry-after") if exc.headers else None
+                    if retry_after:
+                        self.send_header("retry-after", retry_after)
+                    self.send_header("Content-Length", str(len(response)))
+                    self.end_headers()
+                    self.wfile.write(response)
+            elif kind in {"openai-responses", "azure-openai-responses"}:
                 input_items = _responses_input_items(body.get("messages") or [])
                 if not input_items:
                     input_items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": _chat_text(body)}]}]
@@ -1641,6 +1922,9 @@ class LMOHandler(BaseHTTPRequestHandler):
                     generation_config["maxOutputTokens"] = body.get("max_tokens")
                 if body.get("temperature") is not None:
                     generation_config["temperature"] = body.get("temperature")
+                thinking_config = _gemini_thinking_config_from_chat_body(body)
+                if thinking_config:
+                    generation_config["thinkingConfig"] = thinking_config
                 if generation_config:
                     upstream_body["generationConfig"] = generation_config
                 url = record["endpoint"].rstrip("/") + f"/models/{record['route_model']}:generateContent?" + urlencode({"key": key})
@@ -1661,16 +1945,52 @@ class LMOHandler(BaseHTTPRequestHandler):
                     if not isinstance(message, dict):
                         continue
                     role = message.get("role", "user")
-                    text = _message_text(message.get("content"))
                     if role in {"system", "developer"}:
-                        system_text.append(text)
-                    elif text:
-                        messages.append({"role": "assistant" if role == "assistant" else "user", "content": text})
+                        text = _message_text(message.get("content"))
+                        if text:
+                            system_text.append(text)
+                        continue
+                    if role == "tool":
+                        tool_call_id = message.get("tool_call_id")
+                        if isinstance(tool_call_id, str) and tool_call_id:
+                            messages.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_call_id, "content": _message_text(message.get("content"))}]})
+                        continue
+                    if role == "assistant" and message.get("tool_calls"):
+                        content_parts: list[dict[str, Any]] = []
+                        text = _message_text(message.get("content"))
+                        if text:
+                            content_parts.append({"type": "text", "text": text})
+                        for idx, call in enumerate(message.get("tool_calls") or []):
+                            if not isinstance(call, dict):
+                                continue
+                            fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                            raw_args = fn.get("arguments") if isinstance(fn, dict) else "{}"
+                            if isinstance(raw_args, str):
+                                try:
+                                    parsed_args = json.loads(raw_args or "{}")
+                                except Exception:
+                                    parsed_args = {}
+                            elif isinstance(raw_args, dict):
+                                parsed_args = raw_args
+                            else:
+                                parsed_args = {}
+                            content_parts.append({"type": "tool_use", "id": call.get("id") or f"call_{idx}", "name": fn.get("name") or "", "input": parsed_args})
+                        messages.append({"role": "assistant", "content": content_parts})
+                        continue
+                    content = _anthropic_content_from_chat_content(message.get("content"))
+                    if content:
+                        messages.append({"role": "assistant" if role == "assistant" else "user", "content": content})
                 upstream_body = {"model": record["route_model"], "messages": messages or [{"role": "user", "content": _chat_text(body)}], "max_tokens": int(body.get("max_tokens") or 1024)}
                 if system_text:
                     upstream_body["system"] = "\n".join(system_text)
                 if body.get("temperature") is not None and compat.supports_temperature:
                     upstream_body["temperature"] = body.get("temperature")
+                anthropic_tools = _anthropic_tools_from_chat_body(body)
+                if anthropic_tools:
+                    upstream_body["tools"] = anthropic_tools
+                anthropic_tool_choice = _anthropic_tool_choice_from_chat_body(body)
+                if anthropic_tool_choice is not None:
+                    upstream_body["tool_choice"] = anthropic_tool_choice
                 upstream_body.update(_anthropic_reasoning_fields_from_chat_body(body))
                 url_base = record["endpoint"].rstrip("/")
                 url = url_base + ("/messages" if url_base.endswith("/v1") else "/v1/messages")
@@ -1678,12 +1998,58 @@ class LMOHandler(BaseHTTPRequestHandler):
                 with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 ok = True
-                response_obj = _openai_chat_response(record, _extract_anthropic_text(payload), payload.get("usage") or {})
+                content, tool_calls, finish_reason = _extract_anthropic_result(payload)
+                response_obj = _openai_chat_response(record, content, payload.get("usage") or {})
+                choice = response_obj["choices"][0]
+                choice["finish_reason"] = finish_reason
+                if tool_calls:
+                    choice["message"]["tool_calls"] = tool_calls
                 trace.update({"status": 200, "usage": response_obj.get("usage") or {}, **self._trace_response_hash(response_obj)})
                 response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                 if token_warnings:
                     response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
-                _json_response(self, 200, response_obj, headers=response_headers)
+                if body.get("stream"):
+                    # Chat-completions clients requested OpenAI-style SSE, but
+                    # anthropic-messages upstreams are driven non-streaming in
+                    # this translation path. Convert the message response into
+                    # chat.completion.chunk events, including tool calls.
+                    stream_created = int(response_obj.get("created") or time.time())
+                    completion_id = str(response_obj.get("id") or f"citadel-{int(time.time() * 1000)}")
+                    base_delta: dict[str, Any] = {"role": "assistant"}
+                    if content:
+                        base_delta["content"] = content
+                    if tool_calls:
+                        base_delta["tool_calls"] = [
+                            {
+                                "index": idx,
+                                "id": tc["id"],
+                                "type": "function",
+                                "function": {"name": tc["function"]["name"], "arguments": ""},
+                            }
+                            for idx, tc in enumerate(tool_calls)
+                        ]
+                    base_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": stream_created,
+                        "model": record["route_model"],
+                        "choices": [{"index": 0, "delta": base_delta}],
+                    }
+                    intermediate_chunks: list[dict[str, Any]] = []
+                    for idx, tc in enumerate(tool_calls):
+                        intermediate_chunks.append({"id": completion_id, "object": "chat.completion.chunk", "created": stream_created, "model": record["route_model"], "choices": [{"index": 0, "delta": {"tool_calls": [{"index": idx, "function": {"arguments": tc["function"]["arguments"]}}]}}]})
+                    stop_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": stream_created,
+                        "model": record["route_model"],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    }
+                    if response_obj.get("usage"):
+                        stop_chunk["usage"] = response_obj["usage"]
+                    _sse_response(self, [base_chunk, *intermediate_chunks, stop_chunk], headers=response_headers)
+                else:
+                    _json_response(self, 200, response_obj, headers=response_headers)
             else:
                 upstream_body = self._prepare_upstream_body(body, record, endpoint)
                 url = record["endpoint"].rstrip("/") + "/" + upstream_path
