@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import sys
 import threading
 import time
 import urllib.error
@@ -2150,6 +2151,26 @@ class LMOHTTPServer(ThreadingHTTPServer):
             target=self._retention_loop, daemon=True
         )
         self.retention_thread.start()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Silence tracebacks for benign client-side disconnects.
+
+        socketserver's default handle_error() dumps a full traceback to
+        stderr for ANY exception raised while servicing a connection -
+        including ConnectionResetError/BrokenPipeError/TimeoutError, which
+        happen routinely when a client (tailnet keep-alive churn, a mobile
+        client backgrounding, a health probe) closes or resets the socket
+        before/while Citadel reads the request line. These aren't Citadel
+        errors and were flooding ~/.citadel/logs/launchd.err.log. Log one
+        terse line instead; let anything else through to the default
+        (noisy, but actionable) handler.
+        """
+        exc_type = sys.exc_info()[0]
+        if exc_type is not None and issubclass(exc_type, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            if self.verbose:
+                print(f"benign disconnect from {client_address}: {exc_type.__name__}", file=sys.stderr)
+            return
+        super().handle_error(request, client_address)
 
     def server_close(self) -> None:
         self.stop_event.set()
