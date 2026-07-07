@@ -7,6 +7,11 @@ import json, pathlib, sys
 provider = sys.argv[1]
 key_name = sys.argv[2]
 path = pathlib.Path.home() / '.openclaw' / 'openclaw.json'
+if not path.is_file():
+    # Fallback to archived openclaw path
+    candidates = list(pathlib.Path.home().glob('archive/openclaw-retired-*/runtime/.openclaw/openclaw.json'))
+    if candidates:
+        path = candidates[0]
 data = json.loads(path.read_text())
 providers = (data.get('models') or {}).get('providers') or {}
 cfg = providers.get(provider) or {}

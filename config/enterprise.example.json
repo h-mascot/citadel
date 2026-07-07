@@ -9,25 +9,17 @@
     "backup_dir": "/Users/enterprise/.citadel/backups/fleet-sync",
     "targets": [
       {
-        "id": "enterprise-openclaw",
-        "kind": "openclaw",
-        "host": "local",
-        "config_path": "/Users/enterprise/.openclaw/openclaw.json",
-        "models_path": "/Users/enterprise/.openclaw/agents/main/agent/models.json"
-      },
-      {
         "id": "book-hermes",
         "kind": "hermes",
         "host": "local",
         "config_path": "/Users/enterprise/.hermes/config.yaml"
       },
       {
-        "id": "ada-openclaw",
-        "kind": "openclaw",
+        "id": "ada-hermes",
+        "kind": "hermes",
         "host": "ada",
         "ssh_host": "ada",
-        "config_path": "~/.openclaw/openclaw.json",
-        "models_path": "~/.openclaw/agents/main/agent/models.json"
+        "config_path": "~/.hermes/config.yaml"
       },
       {
         "id": "spock-openclaw",
@@ -104,6 +96,14 @@
     }
   },
   "model_aliases": {
+    "citadel/hy3": {
+      "target": "pioneer/tencent/hy3",
+      "description": "Tencent Hunyuan Hy3 (295B MoE) via Nous Portal (Pioneer)"
+    },
+    "citadel/hy3-free": {
+      "target": "pioneer/tencent/hy3:free",
+      "description": "Tencent Hunyuan Hy3 (295B MoE) FREE via Nous Portal (Pioneer)"
+    },
     "citadel/frontier": {
       "target": "azure-openai-responses/gpt-5.5",
       "description": "Default high-quality frontier lane for Enterprise Crew work"
@@ -145,6 +145,11 @@
     "citadel/sonnet5": {
       "target": "anthropic/claude-sonnet-5",
       "description": "Direct Anthropic Claude Sonnet 5 through Citadel."
+    },
+    "citadel/agents-a1": {
+      "target": "/Users/enterprise/models/Agents-A1-4bit",
+      "description": "Experimental local Agents-A1 4-bit MLX route on Enterprise.",
+      "expose": true
     }
   },
   "canary_interval_seconds": 0,
@@ -204,6 +209,20 @@
       "static_models": [
         "mlx-community/Qwen3.6-35B-A3B-4bit"
       ]
+    },
+    {
+      "name": "mlx-agents-a1",
+      "base_url": "http://127.0.0.1:18086/v1",
+      "kind": "openai",
+      "enabled": true,
+      "static_models": [
+        "/Users/enterprise/models/Agents-A1-4bit"
+      ],
+      "allowed_models": [
+        "/Users/enterprise/models/Agents-A1-4bit"
+      ],
+      "requires_auth": false,
+      "auth_header": false
     },
     {
       "name": "ollama",
@@ -370,7 +389,9 @@
         "claude-opus-4-7",
         "claude-opus-4-6",
         "claude-sonnet-4-6",
-        "deepseek-ai/DeepSeek-V4-Flash"
+        "deepseek-ai/DeepSeek-V4-Flash",
+        "tencent/hy3",
+        "tencent/hy3:free"
       ],
       "allowed_models": [
         "claude-fable-5",
@@ -378,7 +399,9 @@
         "claude-opus-4-7",
         "claude-opus-4-6",
         "claude-sonnet-4-6",
-        "deepseek-ai/DeepSeek-V4-Flash"
+        "deepseek-ai/DeepSeek-V4-Flash",
+        "tencent/hy3",
+        "tencent/hy3:free"
       ],
       "api_key_command": "ssh ada /home/henrymascot/clawd/scripts/pioneer-api-key-json.sh",
       "api_key_json_key": "PIONEER_API_KEY",
@@ -424,6 +447,63 @@
       ],
       "requires_auth": false,
       "auth_header": false
+    },
+    {
+      "name": "qwen3-tts-local",
+      "base_url": "http://127.0.0.1:8780/v1",
+      "kind": "tts",
+      "enabled": true,
+      "static_only": true,
+      "static_models": [
+        "qwen3_local"
+      ],
+      "allowed_models": [
+        "qwen3_local"
+      ],
+      "requires_auth": false,
+      "auth_header": false,
+      "compat": {
+        "endpoint_kind": "audio/speech",
+        "interface": "openai-audio",
+        "default_voice": "serena",
+        "default_language": "english",
+        "voices": [
+          "serena", "vivian", "uncle_fu", "ryan", "aiden",
+          "ono_anna", "sohee", "eric", "dylan"
+        ],
+        "languages": [
+          "english", "chinese", "japanese", "korean", "german",
+          "french", "russian", "portuguese", "italian", "spanish", "auto"
+        ],
+        "sample_rate": 24000,
+        "format": "audio/wav"
+      }
+    },
+    {
+      "name": "kokoro-local",
+      "base_url": "http://127.0.0.1:8781/v1",
+      "kind": "tts",
+      "enabled": true,
+      "static_only": true,
+      "static_models": [
+        "kokoro_local"
+      ],
+      "allowed_models": [
+        "kokoro_local"
+      ],
+      "requires_auth": false,
+      "auth_header": false,
+      "compat": {
+        "endpoint_kind": "audio/speech",
+        "interface": "openai-audio",
+        "default_voice": "af_bella",
+        "voices": [
+          "af_bella", "af_nova", "af_sarah", "am_adam", "am_onyx",
+          "bf_alice", "bf_lily", "bm_george", "bm_lewis"
+        ],
+        "sample_rate": 24000,
+        "format": "audio/wav"
+      }
     }
   ],
   "policies": {
@@ -722,6 +802,49 @@
       "max_output_tokens": 64000,
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120
+    },
+    "mlx-agents-a1": {
+      "idle_ttl_seconds": 600,
+      "max_concurrent_requests": 1,
+      "max_resident_models": 1,
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "warmup_prompt": "Reply exactly WARMUP_OK",
+      "context_window": 262144,
+      "max_output_tokens": 4096,
+      "load_timeout_seconds": 180,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 180,
+      "unload_timeout_seconds": 120,
+      "unload_scope": "endpoint",
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.mlx.agents-a1",
+        "--endpoint",
+        "http://127.0.0.1:18086/v1",
+        "--model",
+        "/Users/enterprise/models/Agents-A1-4bit",
+        "--port",
+        "18086",
+        "--timeout",
+        "180"
+      ],
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.mlx.agents-a1",
+        "--endpoint",
+        "http://127.0.0.1:18086/v1",
+        "--model",
+        "/Users/enterprise/models/Agents-A1-4bit",
+        "--port",
+        "18086",
+        "--timeout",
+        "30"
+      ]
     },
     "rapid-mlx-ornith": {
       "idle_ttl_seconds": 600,

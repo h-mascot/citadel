@@ -534,7 +534,7 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
                 "model_count": len(provider["models"]),
             }
             if not dry_run:
-                backup_dir = str(fleet.backup_dir / target.id)
+                backup_dir = str((fleet.backup_dir / target.id) if target.host == "local" and not target.ssh_host else Path(f"~/.citadel/backups/fleet-sync/{target.id}"))
                 write_info = write_target_file(target, target.config_path, rendered, backup_dir)
                 reread = read_target_file(target, target.config_path)
                 file_receipt.update({
