@@ -94,6 +94,8 @@ class Policy:
     health_timeout_seconds: int = 30
     warmup_timeout_seconds: int = 120
     unload_timeout_seconds: int = 120
+    unload_retry_initial_seconds: float = 60.0
+    unload_retry_max_seconds: float = 3600.0
     min_free_ram_gb: float = 0.0
     max_swap_used_gb: float = 0.0
     max_compressor_gb: float = 0.0

@@ -1503,7 +1503,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             if result.get("ok"):
                 scoped_records = records_in_unload_scope(self.server.store.load_catalog(), record, policy)
                 for scoped_record in scoped_records:
-                    self.server.store.update_model_payload(scoped_record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="manual", last_unload_result=result)
+                    self.server.store.update_model_payload(scoped_record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="manual", last_unload_result=result, unload_failure_count=0, unload_retry_at=0.0)
         elif action == "warm":
             result = warm_model(record["endpoint"], record["route_model"], policy.warmup_prompt, timeout=policy.warmup_timeout_seconds, provider=record.get("provider"), keep_alive=policy.ollama_keep_alive)
         elif action == "probe":
@@ -2241,6 +2241,12 @@ class LMOHTTPServer(ThreadingHTTPServer):
             handled_scopes.add(scope_key)
             scoped_records = records_in_unload_scope(self.store.load_catalog(), record, policy)
             scoped_model_ids = [str(scoped_record.get("id")) for scoped_record in scoped_records]
+            scope_retry_at = max(
+                (float(scoped_record.get("unload_retry_at", 0) or 0) for scoped_record in scoped_records),
+                default=0.0,
+            )
+            if scope_retry_at > time.time():
+                continue
             active_scoped = [
                 str(scoped_record.get("id"))
                 for scoped_record in scoped_records
@@ -2255,12 +2261,27 @@ class LMOHTTPServer(ThreadingHTTPServer):
             result = unload_record(record, policy, reason="idle_ttl_expired")
             if result.get("ok"):
                 for scoped_record in scoped_records:
-                    self.store.update_model_payload(scoped_record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="idle_ttl_expired", last_unload_result=result)
+                    self.store.update_model_payload(scoped_record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="idle_ttl_expired", last_unload_result=result, unload_failure_count=0, unload_retry_at=0.0)
                 self.store.record_event("unload_succeeded", {"model_id": record["id"], "scope": list(scope_key), "scope_model_ids": scoped_model_ids, "reason": "idle_ttl_expired", "result": result})
             else:
-                for scoped_record in scoped_records:
-                    self.store.update_model_payload(scoped_record["id"], state="failed", error=json.dumps(result, sort_keys=True)[:1000], last_unload_result=result, last_error_at=time.time())
-                self.store.record_event("unload_failed", {"model_id": record["id"], "scope": list(scope_key), "scope_model_ids": scoped_model_ids, "reason": "idle_ttl_expired", "result": result})
+                failure_count = 1 + max(
+                    (int(scoped_record.get("unload_failure_count", 0) or 0) for scoped_record in scoped_records),
+                    default=0,
+                )
+                initial_retry = max(0.0, float(policy.unload_retry_initial_seconds))
+                max_retry = max(initial_retry, float(policy.unload_retry_max_seconds))
+                retry_delay = min(max_retry, initial_retry * (2 ** min(failure_count - 1, 30)))
+                retry_at = time.time() + retry_delay
+                self.store.update_models_payload(
+                    scoped_model_ids,
+                    state="failed",
+                    error=json.dumps(result, sort_keys=True)[:1000],
+                    last_unload_result=result,
+                    last_error_at=time.time(),
+                    unload_failure_count=failure_count,
+                    unload_retry_at=retry_at,
+                )
+                self.store.record_event("unload_failed", {"model_id": record["id"], "scope": list(scope_key), "scope_model_ids": scoped_model_ids, "reason": "idle_ttl_expired", "result": result, "failure_count": failure_count, "retry_delay_seconds": retry_delay, "retry_at": retry_at})
             results.append({"model_id": record["id"], "scope": list(scope_key), "scope_model_ids": scoped_model_ids, "result": result})
         return results
 

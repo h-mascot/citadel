@@ -85,6 +85,8 @@ RUNTIME_FIELDS = {
     "last_unload_reason",
     "last_load_result",
     "last_unload_result",
+    "unload_failure_count",
+    "unload_retry_at",
     "last_probe",
     "last_error_at",
     "recent_429_ts",
@@ -450,6 +452,28 @@ class StateStore:
             self.record_event("model_state_updated", {"model_id": model_id, "fields": sorted(fields)})
             return payload
 
+    def update_models_payload(self, model_ids: list[str], **fields: Any) -> list[dict[str, Any]]:
+        """Atomically apply identical runtime state to every model in an unload scope."""
+        updated: list[dict[str, Any]] = []
+        now = time.time()
+        with self._lock, self.conn:
+            for model_id in model_ids:
+                payload = self._existing_payload(model_id)
+                if not payload:
+                    continue
+                payload.update(fields)
+                payload["checked_at"] = now
+                self.conn.execute(
+                    "update model_snapshots set payload=?, checked_at=? where model_id=?",
+                    (json.dumps(payload, sort_keys=True), now, model_id),
+                )
+                self.conn.execute(
+                    "insert into events (ts, kind, payload) values (?, ?, ?)",
+                    (now, "model_state_updated", json.dumps({"model_id": model_id, "fields": sorted(fields)}, sort_keys=True)),
+                )
+                updated.append(payload)
+        return updated
+
     def try_begin_request(
         self,
         model_id: str,
@@ -784,6 +808,9 @@ class StateStore:
             if not policy or getattr(policy, "keep_resident", False):
                 continue
             if not record.get("loaded") or record.get("active_requests", 0):
+                continue
+            retry_at = float(record.get("unload_retry_at", 0) or 0)
+            if retry_at > now:
                 continue
             if record.get("provider") != "ollama" and not getattr(policy, "unload_command", []):
                 continue

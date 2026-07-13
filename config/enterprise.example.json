@@ -427,12 +427,15 @@
       "auth_header": false
     },
     {
-      "name": "mlxvlm-gemma4-12b",
+      "name": "ds4",
       "base_url": "http://127.0.0.1:18085/v1",
       "kind": "openai",
       "enabled": true,
       "static_models": [
-        "/Users/enterprise/models/gemma-4-12B-it-4bit"
+        "deepseek-v4-flash"
+      ],
+      "allowed_models": [
+        "deepseek-v4-flash"
       ],
       "requires_auth": false,
       "auth_header": false
@@ -888,47 +891,16 @@
         "30"
       ]
     },
-    "mlxvlm-gemma4-12b": {
+    "ds4": {
       "idle_ttl_seconds": 600,
+      "keep_resident": true,
       "max_concurrent_requests": 1,
       "max_resident_models": 1,
       "benchmark_eligible": false,
       "expose_to_openclaw": false,
-      "warmup_prompt": "Return exactly WARMUP_OK",
-      "max_output_tokens": 1024,
-      "load_timeout_seconds": 180,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 180,
-      "unload_timeout_seconds": 120,
-      "unload_scope": "endpoint",
-      "load_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "load",
-        "--label",
-        "com.enterprise.mlxvlm.gemma4-12b",
-        "--endpoint",
-        "http://127.0.0.1:18085/v1",
-        "--model",
-        "/Users/enterprise/models/gemma-4-12B-it-4bit",
-        "--port",
-        "18085",
-        "--timeout",
-        "180"
-      ],
-      "unload_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "unload",
-        "--label",
-        "com.enterprise.mlxvlm.gemma4-12b",
-        "--endpoint",
-        "http://127.0.0.1:18085/v1",
-        "--model",
-        "/Users/enterprise/models/gemma-4-12B-it-4bit",
-        "--port",
-        "18085",
-        "--timeout",
-        "30"
-      ]
+      "context_window": 4096,
+      "max_output_tokens": 4096,
+      "health_timeout_seconds": 30
     },
     "mlxvlm-minicpmv46": {
       "idle_ttl_seconds": 600,

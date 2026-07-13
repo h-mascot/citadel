@@ -2043,6 +2043,8 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         try:
             before = {r["id"]: r["state"] for r in store.load_catalog()}
             self.assertEqual(before, {"fake/tiny-model": "ready", "fake/medium-model": "ready"})
+            for model_id in before:
+                store.update_model_payload(model_id, unload_failure_count=3, unload_retry_at=0.0)
             results = srv.run_idle_reaper_once()
             self.assertEqual(len(results), 1)
             self.assertEqual(unload_count.read_text(), "1")
@@ -2052,6 +2054,9 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
                 "fake/tiny-model": ("cold", False, False, "idle_ttl_expired"),
                 "fake/medium-model": ("cold", False, False, "idle_ttl_expired"),
             })
+            for record in store.load_catalog():
+                self.assertEqual(record["unload_failure_count"], 0)
+                self.assertEqual(record["unload_retry_at"], 0.0)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
@@ -2094,10 +2099,12 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         cfg = load_config(Path(__file__).resolve().parents[1] / "config" / "enterprise.example.json")
         expected = {
             "rapid-mlx-ornith": ("com.enterprise.rapidmlx.ornith", "8022"),
-            "mlxvlm-gemma4-12b": ("com.enterprise.mlxvlm.gemma4-12b", "18085"),
             "mlxvlm-minicpmv46": ("com.enterprise.mlxvlm.minicpmv46", "18084"),
         }
         endpoints = {endpoint.name: endpoint for endpoint in cfg.endpoints}
+        self.assertIn("ds4", endpoints)
+        self.assertEqual(endpoints["ds4"].static_models, ["deepseek-v4-flash"])
+        self.assertTrue(cfg.policies["ds4"].keep_resident)
         for name, (label, port) in expected.items():
             with self.subTest(name=name):
                 self.assertIn(name, endpoints)
@@ -2128,11 +2135,39 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
             results = srv.run_idle_reaper_once()
             self.assertEqual(len(results), 1)
             self.assertFalse(results[0]["result"]["ok"])
-            states = {r["id"]: (r["state"], r["loaded"], r["healthy"]) for r in store.load_catalog()}
-            self.assertEqual(states, {
-                "fake/tiny-model": ("failed", True, True),
-                "fake/medium-model": ("failed", True, True),
-            })
+            states = {
+                r["id"]: (
+                    r["state"],
+                    r["loaded"],
+                    r["healthy"],
+                    r.get("unload_failure_count"),
+                    r.get("unload_retry_at"),
+                )
+                for r in store.load_catalog()
+            }
+            self.assertEqual(states["fake/tiny-model"][:4], ("failed", True, True, 1))
+            self.assertEqual(states["fake/medium-model"][:4], ("failed", True, True, 1))
+            retry_at = states["fake/tiny-model"][4]
+            self.assertIsInstance(retry_at, float)
+            self.assertGreaterEqual(retry_at, time.time() + 50)
+            self.assertEqual(states["fake/medium-model"][4], retry_at)
+            store.update_model_payload("fake/tiny-model", unload_retry_at=0.0)
+            self.assertEqual(srv.run_idle_reaper_once(), [])
+
+            for model_id in states:
+                store.update_model_payload(model_id, unload_retry_at=0.0)
+            second = srv.run_idle_reaper_once()
+            self.assertEqual(len(second), 1)
+            after_second = {r["id"]: r for r in store.load_catalog()}
+            self.assertEqual(after_second["fake/tiny-model"]["unload_failure_count"], 2)
+            self.assertGreaterEqual(after_second["fake/tiny-model"]["unload_retry_at"], time.time() + 110)
+
+            for model_id in states:
+                store.update_model_payload(model_id, unload_failure_count=100, unload_retry_at=0.0)
+            capped = srv.run_idle_reaper_once()
+            self.assertEqual(len(capped), 1)
+            failure_events = [event for event in store.recent_events(10) if event["kind"] == "unload_failed"]
+            self.assertEqual(failure_events[0]["payload"]["retry_delay_seconds"], 3600.0)
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 

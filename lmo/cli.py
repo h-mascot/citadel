@@ -159,7 +159,7 @@ def cmd_model(args: argparse.Namespace) -> int:
         result = unload_record(record, policy, reason="manual")
         if result.get("ok"):
             for scoped_record in records_in_unload_scope(store.load_catalog(), record, policy):
-                store.update_model_payload(scoped_record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="manual", last_unload_result=result)
+                store.update_model_payload(scoped_record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="manual", last_unload_result=result, unload_failure_count=0, unload_retry_at=0.0)
     elif args.model_cmd == "probe":
         result = health_check(record["endpoint"], record["route_model"], provider=record.get("provider"), timeout=policy.health_timeout_seconds)
         store.update_model_payload(record["id"], healthy=bool(result.get("ok")), loaded=bool(result.get("ok")), state="ready" if result.get("ok") else "cold", last_probe=result)
