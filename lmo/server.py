@@ -19,7 +19,7 @@ from .auth import AuthCache
 from .config import CanaryConfig, Compat, EndpointConfig, LMOConfig, ModelAlias, Policy
 from .fleet_sync import parse_fleet_sync_config, read_latest_fleet_receipt
 from .ram import evaluate_ram_gate, macos_memory_status
-from .residency import ensure_ready, health_check, load_model, records_in_unload_scope, unload_record, unload_scope_key, warm_model
+from .residency import ensure_ready, health_check, is_ollama_record, load_model, records_in_unload_scope, unload_record, unload_scope_key, warm_model
 from .state import StateStore
 
 
@@ -1435,6 +1435,9 @@ class LMOHandler(BaseHTTPRequestHandler):
             if path == "/v1/messages":
                 self._proxy_completion("messages", inbound="anthropic")
                 return
+            if path == "/v1/responses":
+                self._proxy_responses()
+                return
             _json_response(self, 404, {"error": "not_found", "path": path})
         except BodyReadError as exc:
             # Fable 5 hardening (2026-06-17): record a trace + emit Citadel
@@ -1593,7 +1596,8 @@ class LMOHandler(BaseHTTPRequestHandler):
             0.05,
             _class_queue_seconds(fairness, str(trace["traffic_class"]), "queue_poll_seconds", 0.25),
         )
-        if not (record.get("healthy") and record.get("loaded") and record.get("state") in {"ready", "idle", "busy"}):
+        managed_cold_load = bool(policy.load_command) or is_ollama_record(record)
+        if managed_cold_load and not (record.get("healthy") and record.get("loaded") and record.get("state") in {"ready", "idle", "busy"}):
             gate = evaluate_ram_gate(macos_memory_status(), self.server.config.ram_gate)
             if not gate.get("ok"):
                 trace.update({"status": 503, "ok": False, "error_type": "ram_gate_blocked", "latency_ms": int((time.time() - started) * 1000)})
@@ -2097,6 +2101,325 @@ class LMOHandler(BaseHTTPRequestHandler):
             _write_classified_error(self, classification, model=requested, trace_id=trace["trace_id"], extra=extra)
         except Exception as exc:
             classification = _classify_upstream_exception(exc, default_timeout=self.server.proxy_timeout)
+            error = f"{classification['error_type']}:{type(exc).__name__}: {exc}"[:1000]
+            trace.update({"status": int(classification["status"]), "error_type": classification["error_type"]})
+            _write_classified_error(
+                self,
+                classification,
+                model=requested,
+                trace_id=trace["trace_id"],
+                extra={
+                    "max_concurrent_requests": effective_max_concurrent,
+                    "available_concurrency": max(0, effective_max_concurrent - int((self.server.store.get_model(record["id"]) or {}).get("active_requests", 0) or 0)),
+                },
+            )
+        finally:
+            self.server.store.end_request(record["id"], ok=ok, error=error, request_id=trace["trace_id"])
+            trace.update({
+                "status": trace.get("status") or (200 if ok else 502),
+                "ok": ok,
+                "error_type": error.split(":", 1)[0] if error else None,
+                "latency_ms": int((time.time() - started) * 1000),
+            })
+            self._save_trace(trace)
+
+
+    def _proxy_responses(self) -> None:
+        """Inbound /v1/responses passthrough (OpenAI Responses API).
+
+        Codex CLI 0.145+ requires wire_api="responses" for custom providers,
+        sending POST {base_url}/responses. This route accepts Responses-format
+        requests, verifies the resolved model's endpoint kind is
+        openai-responses or azure-openai-responses, then forwards the body
+        verbatim (model rewritten to route_model) to {endpoint}/responses and
+        relays the upstream response — including SSE streams — untouched.
+
+        Mirrors the proven /v1/messages Anthropic passthrough (commit 84f6355).
+        """
+        body = self._read_body()
+        requested = str(body.get("model") or "")
+        trace = self._trace_context("/v1/responses", body)
+        trace["inbound_dialect"] = "responses"
+        started = time.time()
+        record, alias = self._resolve_model(requested)
+        trace["alias_target"] = alias.target if alias else None
+        if not record or not record.get("routeable"):
+            trace.update({"status": 404, "ok": False, "error_type": "model_not_routeable", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _json_response(self, 404, {"error": {"type": "model_not_routeable", "model": requested, "stage": "route"}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+            return
+        # Kind gate: only openai-responses / azure-openai-responses upstreams
+        # speak the Responses dialect. Other kinds were rejected.
+        responses_endpoint = self._endpoint_for(record)
+        responses_kind = (responses_endpoint.kind if responses_endpoint else "openai").lower()
+        if responses_kind not in {"openai-responses", "azure-openai-responses"}:
+            trace.update({"status": 400, "ok": False, "error_type": "unsupported_inbound_translation", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _json_response(
+                self,
+                400,
+                {
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": (
+                            f"model '{requested}' is served by a '{responses_kind}' upstream; "
+                            "/v1/responses only routes to openai-responses or azure-openai-responses upstreams. "
+                            "Use /v1/chat/completions for this model."
+                        ),
+                    }
+                },
+                headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+            )
+            return
+        trace.update({"model_resolved": record["id"], "upstream_model": record.get("route_model")})
+        policy = self._policy_for(record)
+        body, token_warnings = _apply_policy_token_defaults(body, record, policy)
+        if token_warnings:
+            trace["token_budget_warnings"] = token_warnings
+            trace["max_tokens_effective"] = body.get("max_tokens")
+            try:
+                self.server.store.record_event(
+                    "token_budget_warning",
+                    {
+                        "trace_id": trace["trace_id"],
+                        "model": requested,
+                        "warnings": token_warnings,
+                        "max_tokens_effective": body.get("max_tokens"),
+                    },
+                )
+            except Exception:
+                pass
+        effective_max_concurrent = _effective_max_concurrent(
+            policy.max_concurrent_requests,
+            alias,
+            self.server.config.concurrency_floor,
+        )
+        trace["max_concurrent_requests"] = effective_max_concurrent
+        fairness = _fairness_for_model(self.server.config, requested, record, alias)
+        trace["traffic_class"] = _traffic_class_from_trace(trace)
+        trace["caller_group"] = _caller_group_from_trace(trace)
+        queue_timeout_seconds = max(
+            0.0,
+            _class_queue_seconds(fairness, str(trace["traffic_class"]), "queue_timeout_seconds", 0.0),
+        )
+        queue_poll_seconds = max(
+            0.05,
+            _class_queue_seconds(fairness, str(trace["traffic_class"]), "queue_poll_seconds", 0.25),
+        )
+        if not (record.get("healthy") and record.get("loaded") and record.get("state") in {"ready", "idle", "busy"}):
+            gate = evaluate_ram_gate(macos_memory_status(), self.server.config.ram_gate)
+            if not gate.get("ok"):
+                trace.update({"status": 503, "ok": False, "error_type": "ram_gate_blocked", "latency_ms": int((time.time() - started) * 1000)})
+                self._save_trace(trace)
+                _json_response(self, 503, {"error": {"type": "ram_gate_blocked", "model": requested, "stage": "ram_gate", "detail": gate, "retryable": True}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+                return
+            with self.server.load_lock:
+                fresh_record = self._find_record(record["id"]) or record
+                result = ensure_ready(fresh_record, policy)
+                self.server.store.record_event("proxy_ensure_ready", {"model_id": record["id"], "result": result})
+                if not result.get("ok"):
+                    self.server.store.update_model_payload(record["id"], healthy=False, loaded=False, state="failed", error=json.dumps(result, sort_keys=True)[:1000], last_error_at=time.time())
+                    trace.update({"status": 503, "ok": False, "error_type": "local_model_unavailable", "latency_ms": int((time.time() - started) * 1000)})
+                    self._save_trace(trace)
+                    _json_response(self, 503, {"error": {"type": "local_model_unavailable", "model": requested, "stage": result.get("stage"), "detail": result, "retryable": True}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+                    return
+                self.server.store.update_model_payload(record["id"], healthy=True, loaded=True, state="ready", error=None, last_load_result=result)
+                record = self._find_record(record["id"]) or record
+        throttle_gate = self.server.store.evaluate_throttle_gate(
+            record["id"],
+            self.server.config.storm_429_threshold,
+            self.server.config.storm_cooldown_seconds,
+            window_seconds=self.server.config.storm_429_window_seconds,
+        )
+        if throttle_gate.get("throttled"):
+            retry_after_ms = int(float(throttle_gate.get("retry_after_seconds") or 0.0) * 1000)
+            trace.update({"status": 503, "ok": False, "error_type": "model_throttled", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _write_classified_error(
+                self,
+                {
+                    "status": 503,
+                    "error_type": "model_throttled",
+                    "retryable": True,
+                    "retry_after_ms": retry_after_ms,
+                    "hint": "recent 429 storm detected; backing off this model briefly to let the upstream drain",
+                    "upstream_status": 429,
+                },
+                model=requested,
+                trace_id=trace["trace_id"],
+                stage="throttle_gate",
+                extra={
+                    "recent_429_count": int(throttle_gate.get("recent_429_count") or 0),
+                    "max_concurrent_requests": effective_max_concurrent,
+                    "available_concurrency": max(0, effective_max_concurrent - int(record.get("active_requests", 0) or 0)),
+                },
+            )
+            return
+        queue_started = time.time()
+        queue_attempts = 0
+        queue_deadline = queue_started + queue_timeout_seconds
+        begin_result: dict[str, Any] = {}
+        while True:
+            queue_attempts += 1
+            begin_result = self.server.store.try_begin_request(
+                record["id"],
+                effective_max_concurrent,
+                request=trace,
+                fairness=fairness,
+            )
+            if begin_result.get("ok"):
+                break
+            if queue_timeout_seconds <= 0 or time.time() >= queue_deadline:
+                break
+            time.sleep(min(queue_poll_seconds, max(0.0, queue_deadline - time.time())))
+        queue_wait_ms = int((time.time() - queue_started) * 1000)
+        if queue_attempts > 1 or queue_wait_ms > 0:
+            trace["queue_attempts"] = queue_attempts
+            trace["queue_wait_ms"] = queue_wait_ms
+        if not begin_result.get("ok"):
+            fairness_reason = begin_result.get("reason") or ""
+            is_fairness_reject = (
+                fairness_reason in {"reserved_capacity", "caller_busy"}
+                or (fairness_reason.endswith("_busy") and fairness_reason != "model_busy")
+            )
+            storm: dict[str, Any] = {}
+            if not is_fairness_reject:
+                storm = self.server.store.record_429(
+                    record["id"],
+                    window_seconds=self.server.config.storm_429_window_seconds,
+                    threshold=self.server.config.storm_429_threshold,
+                    cooldown_seconds=self.server.config.storm_cooldown_seconds,
+                )
+            storm_triggered = bool(storm) and int(storm.get("recent_429_count") or 0) >= int(self.server.config.storm_429_threshold)
+            retry_after_ms = max(1000, int(float(storm.get("retry_after_seconds") or 0.0) * 1000))
+            error_status = 503 if storm_triggered else 429
+            if storm_triggered:
+                error_type = "model_throttled"
+            elif is_fairness_reject:
+                error_type = fairness_reason
+            else:
+                error_type = "model_busy"
+            if is_fairness_reject:
+                hint = (
+                    f"fairness policy rejected this request ({fairness_reason}); "
+                    f"reduce per-{trace.get('traffic_class') or 'interactive'} burst or wait for a slot"
+                )
+            elif storm_triggered:
+                hint = "recent 429 storm detected; backing off this model briefly to let the upstream drain"
+            else:
+                hint = "Citadel concurrency gate is full for this model; back off briefly"
+            recent_429_count = int(storm.get("recent_429_count") or 0)
+            trace.update({"status": error_status, "ok": False, "error_type": error_type, "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _write_classified_error(
+                self,
+                {
+                    "status": error_status,
+                    "error_type": error_type,
+                    "retryable": True,
+                    "retry_after_ms": retry_after_ms,
+                    "hint": hint,
+                    "upstream_status": 429,
+                },
+                model=requested,
+                trace_id=trace["trace_id"],
+                stage="concurrency_gate",
+                extra={
+                    "active_requests": int(begin_result.get("active_requests", 0) or 0),
+                    "active_callers": begin_result.get("active_callers") or {},
+                    "max_concurrent_requests": effective_max_concurrent,
+                    "available_concurrency": 0,
+                    "recent_429_count": recent_429_count,
+                    "fairness_reason": fairness_reason,
+                    "traffic_class": trace.get("traffic_class"),
+                    "caller_group": trace.get("caller_group"),
+                    "queue_attempts": queue_attempts,
+                    "queue_wait_ms": queue_wait_ms,
+                    "reserved_gap": begin_result.get("reserved_gap"),
+                    "active_caller_group": begin_result.get("active_caller_group"),
+                    "active_class": begin_result.get("active_class"),
+                },
+            )
+            return
+        ok = False
+        error: str | None = None
+        endpoint: EndpointConfig | None = None
+        try:
+            endpoint = self._endpoint_for(record)
+            kind = (endpoint.kind if endpoint else "openai").lower()
+            headers = {"Content-Type": "application/json"}
+            if endpoint and kind != "google-generative-ai":
+                headers.update(self.server.auth_cache.auth_headers(endpoint))
+            # Passthrough: client and upstream both speak the OpenAI
+            # Responses dialect. Forward the body verbatim (model rewritten
+            # to the upstream route id) so input items, tools, tool_choice,
+            # reasoning, include, metadata, and usage survive untouched.
+            # Responses API uses max_output_tokens, not max_tokens.
+            # Codex CLI sends max_tokens (Chat Completions dialect);
+            # _apply_policy_token_defaults may also set max_tokens.
+            # Translate before forwarding so the upstream Responses
+            # endpoint doesn't reject with unknown_parameter.
+            if "max_tokens" in body and "max_output_tokens" not in body:
+                body["max_output_tokens"] = body.pop("max_tokens")
+                trace["param_translated"] = "max_tokens→max_output_tokens"
+            upstream_body = dict(body)
+            upstream_body["model"] = record["route_model"]
+            if endpoint and endpoint.params:
+                upstream_body = {**endpoint.params, **upstream_body}
+            url = record["endpoint"].rstrip("/") + "/responses"
+            req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
+            response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
+            if token_warnings:
+                response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
+            try:
+                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                    if body.get("stream") is True:
+                        trace.update({"status": r.status, "stream": True})
+                        _relay_stream_response(self, r, headers=response_headers)
+                        ok = 200 <= r.status < 300
+                    else:
+                        response = r.read()
+                        ok = 200 <= r.status < 300
+                        trace.update({"status": r.status, **self._trace_response_hash(response)})
+                        try:
+                            trace["usage"] = _usage_from_response(json.loads(response.decode("utf-8", "ignore") or "{}"))
+                        except Exception:
+                            trace["usage"] = {}
+                        self.send_response(r.status)
+                        self.send_header("Content-Type", r.headers.get("Content-Type", "application/json"))
+                        for key, value in response_headers.items():
+                            self.send_header(key, value)
+                        self.send_header("Content-Length", str(len(response)))
+                        self.end_headers()
+                        self.wfile.write(response)
+            except urllib.error.HTTPError as exc:
+                # Passthrough fidelity: forward the upstream error envelope
+                # and status verbatim instead of reshaping it.
+                response = exc.read()
+                if endpoint and exc.code in {401, 403}:
+                    self.server.auth_cache.invalidate(endpoint)
+                if int(exc.code) == 429:
+                    self.server.store.record_429(
+                        record["id"],
+                        window_seconds=self.server.config.storm_429_window_seconds,
+                        threshold=self.server.config.storm_429_threshold,
+                        cooldown_seconds=self.server.config.storm_cooldown_seconds,
+                    )
+                error = f"upstream_error:{exc.code}"
+                trace.update({"status": int(exc.code), "error_type": "upstream_error", **self._trace_response_hash(response)})
+                self.send_response(exc.code)
+                self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json") if exc.headers else "application/json")
+                for key, value in response_headers.items():
+                    self.send_header(key, value)
+                retry_after = exc.headers.get("retry-after") if exc.headers else None
+                if retry_after:
+                    self.send_header("retry-after", retry_after)
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+        except Exception as exc:
+            classification = _classify_upstream_error(exc)
+            ok = False
             error = f"{classification['error_type']}:{type(exc).__name__}: {exc}"[:1000]
             trace.update({"status": int(classification["status"]), "error_type": classification["error_type"]})
             _write_classified_error(

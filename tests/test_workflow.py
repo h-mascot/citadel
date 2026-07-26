@@ -2205,6 +2205,49 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         finally:
             srv.shutdown(); srv.server_close(); store.close(); ollama.shutdown(); ollama.server_close()
 
+    def test_proxy_cold_remote_without_load_command_bypasses_ram_gate(self):
+        cfg_path = Path(self.tmp.name) / "remote-config.json"
+        state_path = Path(self.tmp.name) / "remote-state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 999999},
+            "endpoints": [{
+                "name": "fake",
+                "base_url": self.base,
+                "enabled": True,
+                "static_models": ["tiny-model"],
+            }],
+            "policies": {"default": {"expose_to_openclaw": True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            store.update_model_payload(
+                "fake/tiny-model",
+                healthy=False,
+                loaded=False,
+                state="cold",
+                error="stale_catalog_record",
+            )
+            root = f"http://127.0.0.1:{srv.server_port}"
+            req = urllib.request.Request(
+                root + "/v1/chat/completions",
+                data=json.dumps({
+                    "model": "fake/tiny-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as response:
+                out = json.loads(response.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+            updated = store.get_model("fake/tiny-model")
+            self.assertTrue(updated["healthy"])
+            self.assertTrue(updated["loaded"])
+            self.assertEqual(updated["state"], "idle")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
     def test_ram_gate_blocks_benchmark_lease_when_threshold_violated(self):
         cfg_path=Path(self.tmp.name)/"config.json"
         state_path=Path(self.tmp.name)/"state.sqlite"

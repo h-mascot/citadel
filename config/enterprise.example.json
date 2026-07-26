@@ -1,266 +1,142 @@
 {
-  "state_path": "/Users/enterprise/.citadel/state.sqlite",
-  "receipt_dir": "/Users/enterprise/.citadel/receipts",
-  "max_body_bytes": 16777216,
-  "fleet_sync": {
-    "proxy_base_url": "http://100.104.229.62:18100/v1",
-    "health_url": "http://100.104.229.62:18100/admin/status",
-    "latest_receipt_path": "/Users/enterprise/.citadel/fleet-sync/latest.json",
-    "backup_dir": "/Users/enterprise/.citadel/backups/fleet-sync",
-    "targets": [
-      {
-        "id": "book-hermes",
-        "kind": "hermes",
-        "host": "local",
-        "config_path": "/Users/enterprise/.hermes/config.yaml"
-      },
-      {
-        "id": "ada-hermes",
-        "kind": "hermes",
-        "host": "ada",
-        "ssh_host": "ada",
-        "config_path": "~/.hermes/config.yaml"
-      },
-      {
-        "id": "spock-openclaw",
-        "kind": "openclaw",
-        "host": "spock",
-        "ssh_host": "spock",
-        "config_path": "~/.openclaw/openclaw.json",
-        "models_path": "~/.openclaw/agents/main/agent/models.json"
-      },
-      {
-        "id": "scotty-openclaw",
-        "kind": "openclaw",
-        "host": "scotty",
-        "ssh_host": "scotty",
-        "config_path": "~/.openclaw/openclaw.json",
-        "models_path": "~/.openclaw/agents/main/agent/models.json"
-      },
-      {
-        "id": "zora-openclaw",
-        "kind": "openclaw",
-        "host": "mascotm3",
-        "ssh_host": "mascotm3",
-        "config_path": "~/.openclaw-zora/openclaw.json",
-        "models_path": "~/.openclaw-zora/agents/main/agent/models.json"
-      }
-    ],
-    "fallback_replacements": {
-      "zai/glm-5.1": "zai/glm-5.2",
-      "zai/glm-5": "zai/glm-5.2",
-      "zai/glm-4.7": "zai/glm-5.2",
-      "zai/glm-5-turbo": "zai/glm-5.2",
-      "kimi-code/kimi-for-coding": "kimi-code/kimi-k2.7-code",
-      "moonshot/kimi-k2.7-code": "kimi-code/kimi-k2.7-code"
-    }
-  },
-  "ram_gate": {
-    "min_free_gb": 5,
-    "warn_free_gb": 12
-  },
-  "trace_enabled": true,
-  "trace_payload_hashes": true,
-  "trace_retention_limit": 10000,
-  "concurrency_floor": 1,
-  "storm_429_threshold": 3,
-  "storm_429_window_seconds": 5,
-  "storm_cooldown_seconds": 5,
-  "upstream_timeout_seconds": 300,
-  "fairness": {
-    "models": {
-      "azure-openai-responses/gpt-5.5": {
-        "enabled": true,
-        "known_callers": [
-          "Ada",
-          "Book",
-          "Scotty",
-          "Spock",
-          "Zora"
-        ],
-        "classes": {
-          "interactive": {
-            "reserved_per_caller": 1,
-            "burst_per_caller": 3,
-            "queue_timeout_seconds": 90,
-            "queue_poll_seconds": 0.5
-          },
-          "cron": {
-            "max_concurrent": 2,
-            "burst_per_caller": 1,
-            "queue_timeout_seconds": 30,
-            "queue_poll_seconds": 1
-          }
-        }
-      }
-    }
-  },
-  "model_aliases": {
-    "citadel/hy3": {
-      "target": "pioneer/tencent/hy3",
-      "description": "Tencent Hunyuan Hy3 (295B MoE) via Nous Portal (Pioneer)"
-    },
-    "citadel/hy3-free": {
-      "target": "pioneer/tencent/hy3:free",
-      "description": "Tencent Hunyuan Hy3 (295B MoE) FREE via Nous Portal (Pioneer)"
-    },
-    "citadel/frontier": {
-      "target": "azure-openai-responses/gpt-5.5",
-      "description": "Default high-quality frontier lane for Enterprise Crew work"
-    },
-    "citadel/code": {
-      "target": "kimi-code/kimi-k2.7-code",
-      "description": "Code-specialized lane; prefers Kimi K2.7 Code via the kimi-code endpoint while older Kimi models remain in the catalog."
-    },
-    "citadel/fast": {
-      "target": "azure-openai-responses/gpt-5.4-mini",
-      "description": "Lower-latency everyday lane"
-    },
-    "citadel/reviewer": {
-      "target": "azure-openai-responses/gpt-5.5",
-      "description": "Strict review lane with trace receipts"
-    },
-    "citadel/fable": {
-      "target": "anthropic/claude-fable-5",
-      "description": "Direct Anthropic Claude Fable 5 through Citadel."
-    },
-    "glm5.2": "zai/glm-5.2",
-    "glm52": "zai/glm-5.2",
-    "k2.7code": "kimi-code/kimi-k2.7-code",
-    "kimi2.7code": "kimi-code/kimi-k2.7-code",
-    "kimi27code": "kimi-code/kimi-k2.7-code",
-    "citadel/opus48": {
-      "target": "anthropic/claude-opus-4-8",
-      "description": "Direct Anthropic Claude Opus 4.8 through Citadel.",
-      "max_concurrent_requests": 10
-    },
-    "citadel/opus46": {
-      "target": "anthropic/claude-opus-4-6",
-      "description": "Direct Anthropic Claude Opus 4.6 through Citadel."
-    },
-    "citadel/sonnet46": {
-      "target": "anthropic/claude-sonnet-4-6",
-      "description": "Direct Anthropic Claude Sonnet 4.6 through Citadel."
-    },
-    "citadel/sonnet5": {
-      "target": "anthropic/claude-sonnet-5",
-      "description": "Direct Anthropic Claude Sonnet 5 through Citadel."
-    },
-    "citadel/agents-a1": {
-      "target": "/Users/enterprise/models/Agents-A1-4bit",
-      "description": "Experimental local Agents-A1 4-bit MLX route on Enterprise.",
-      "expose": true
-    }
-  },
-  "canary_interval_seconds": 0,
   "canaries": [
     {
-      "id": "frontier",
-      "model": "citadel/frontier",
-      "prompt": "Reply exactly: CITADEL_OK",
       "expect_contains": "CITADEL_OK",
-      "max_tokens": 64
+      "id": "frontier",
+      "max_tokens": 64,
+      "model": "citadel/frontier",
+      "prompt": "Reply exactly: CITADEL_OK"
     },
     {
-      "id": "code",
-      "model": "citadel/code",
-      "prompt": "Reply exactly: CITADEL_OK",
       "expect_contains": "CITADEL_OK",
-      "max_tokens": 64
+      "id": "code",
+      "max_tokens": 64,
+      "model": "citadel/code",
+      "prompt": "Reply exactly: CITADEL_OK"
+    },
+    {
+      "expect_contains": "DAYSTROM_CITADEL_OK",
+      "id": "daystrom-qwen36",
+      "max_tokens": 32,
+      "model": "daystrom/qwen36",
+      "prompt": "Reply exactly: DAYSTROM_CITADEL_OK",
+      "timeout_seconds": 60
+    },
+    {
+      "expect_contains": "DAYSTROM_QWEN_EC_OK",
+      "id": "daystrom-qwen-ec",
+      "max_tokens": 64,
+      "model": "daystrom/qwen",
+      "prompt": "Reply exactly: DAYSTROM_QWEN_EC_OK",
+      "timeout_seconds": 60
+    },
+    {
+      "expect_contains": "DAYSTROM_LAGUNA_EC_OK",
+      "id": "daystrom-laguna-ec",
+      "max_tokens": 64,
+      "model": "daystrom/laguna",
+      "prompt": "Reply exactly: DAYSTROM_LAGUNA_EC_OK",
+      "timeout_seconds": 60
     }
   ],
-  "model_roots": [
-    "/Users/enterprise/models",
-    "/Users/enterprise/omlx-models"
-  ],
+  "canary_interval_seconds": 0,
+  "concurrency_floor": 10,
   "endpoints": [
     {
-      "name": "omlx",
       "base_url": "http://127.0.0.1:18000/v1",
+      "enabled": true,
       "kind": "openai",
-      "enabled": true
+      "name": "omlx"
     },
     {
-      "name": "vmlx",
+      "auth_header": false,
       "base_url": "http://127.0.0.1:18080/v1",
-      "kind": "openai",
       "enabled": true,
+      "kind": "openai",
+      "name": "vmlx",
+      "requires_auth": false,
       "static_models": [
         "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq"
       ],
-      "static_only": true,
-      "requires_auth": false,
-      "auth_header": false
+      "static_only": true
     },
     {
-      "name": "rapid-mlx",
       "base_url": "http://127.0.0.1:18083/v1",
-      "kind": "openai",
       "enabled": true,
+      "kind": "openai",
+      "name": "rapid-mlx",
       "static_models": [
         "qwen35-2b-mlx4"
       ]
     },
     {
-      "name": "rapid-mlx-qwen36",
       "base_url": "http://127.0.0.1:18082/v1",
-      "kind": "openai",
       "enabled": true,
+      "kind": "openai",
+      "name": "rapid-mlx-qwen36",
       "static_models": [
         "mlx-community/Qwen3.6-35B-A3B-4bit"
       ]
     },
     {
-      "name": "mlx-agents-a1",
-      "base_url": "http://127.0.0.1:18086/v1",
-      "kind": "openai",
-      "enabled": true,
-      "static_models": [
-        "/Users/enterprise/models/Agents-A1-4bit"
-      ],
       "allowed_models": [
         "/Users/enterprise/models/Agents-A1-4bit"
       ],
-      "requires_auth": false,
-      "auth_header": false
-    },
-    {
-      "name": "ollama",
-      "base_url": "http://127.0.0.1:11434/v1",
-      "kind": "ollama",
-      "enabled": true
-    },
-    {
-      "name": "azure-openai-responses",
-      "base_url": "https://henry-keys-eastus2-2e652.openai.azure.com/openai/v1",
-      "kind": "azure-openai-responses",
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18086/v1",
       "enabled": true,
-      "static_only": true,
+      "kind": "openai",
+      "name": "mlx-agents-a1",
+      "requires_auth": false,
       "static_models": [
-        "gpt-5.5",
-        "gpt-5.4",
-        "gpt-5.4-pro",
-        "gpt-5.4-mini",
-        "gpt-5.3-codex"
-      ],
+        "/Users/enterprise/models/Agents-A1-4bit"
+      ]
+    },
+    {
+      "base_url": "http://127.0.0.1:11434/v1",
+      "enabled": true,
+      "kind": "ollama",
+      "name": "ollama"
+    },
+    {
       "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh azure-openai-responses AZURE_OPENAI_API_KEY",
       "api_key_json_key": "AZURE_OPENAI_API_KEY",
       "auth_header": true,
       "auth_header_name": "api-key",
       "auth_header_prefix": "",
+      "base_url": "https://henry-keys-eastus2-2e652.openai.azure.com/openai/v1",
+      "compat": {
+        "supportsTemperature": false
+      },
+      "enabled": true,
+      "kind": "azure-openai-responses",
+      "name": "azure-openai-responses",
       "params": {
         "store": false
       },
-      "compat": {
-        "supportsTemperature": false
-      }
+      "static_models": [
+        "gpt-5.5",
+        "gpt-5.6-sol",
+        "gpt-5.6-luna",
+        "gpt-5.6-terra",
+        "gpt-5.4",
+        "gpt-5.4-pro",
+        "gpt-5.4-mini",
+        "gpt-5.3-codex"
+      ],
+      "static_only": true
     },
     {
-      "name": "zai",
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh ZAI_API_KEY",
+      "api_key_json_key": "ZAI_API_KEY",
+      "auth_header": true,
       "base_url": "https://api.z.ai/api/coding/paas/v4",
-      "kind": "openai",
       "enabled": true,
-      "static_only": true,
+      "headers": {
+        "Accept-Language": "en-US,en"
+      },
+      "kind": "openai",
+      "name": "zai",
       "static_models": [
         "glm-5.2",
         "glm-5.1",
@@ -268,40 +144,38 @@
         "glm-4.7",
         "glm-5-turbo"
       ],
-      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh zai GLM_API_KEY",
-      "api_key_json_key": "GLM_API_KEY",
-      "auth_header": true,
-      "headers": {
-        "Accept-Language": "en-US,en"
-      }
+      "static_only": true
     },
     {
-      "name": "kimi-code",
-      "base_url": "https://api.kimi.com/coding/v1",
-      "kind": "openai",
-      "enabled": true,
-      "static_only": true,
-      "static_models": [
-        "kimi-k2.7-code",
-        "kimi-for-coding"
-      ],
-      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh kimi-code KIMI_API_KEY",
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh KIMI_API_KEY",
       "api_key_json_key": "KIMI_API_KEY",
       "auth_header": true,
+      "base_url": "https://api.kimi.com/coding/v1",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsTemperature": false
+      },
+      "enabled": true,
       "headers": {
         "User-Agent": "KimiCLI/0.77"
       },
-      "compat": {
-        "supportsTemperature": false,
-        "supportsDeveloperRole": false
-      }
+      "kind": "openai",
+      "name": "kimi-code",
+      "static_models": [
+        "kimi-k2.7-code",
+        "kimi-for-coding",
+        "k3"
+      ],
+      "static_only": true
     },
     {
-      "name": "google",
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh GOOGLE_API_KEY",
+      "api_key_json_key": "GOOGLE_API_KEY",
+      "auth_header_name": "",
       "base_url": "https://generativelanguage.googleapis.com/v1beta",
-      "kind": "google-generative-ai",
       "enabled": true,
-      "static_only": true,
+      "kind": "google-generative-ai",
+      "name": "google",
       "static_models": [
         "gemini-3.1-pro-preview",
         "gemini-3-flash-preview",
@@ -311,52 +185,37 @@
         "gemini-omni-flash-preview",
         "veo-3.1-lite-generate-preview"
       ],
-      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh GOOGLE_API_KEY",
-      "api_key_json_key": "GOOGLE_API_KEY",
-      "auth_header_name": ""
+      "static_only": true
     },
     {
-      "name": "xai",
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh xai XAI_API_KEY",
+      "api_key_json_key": "XAI_API_KEY",
+      "auth_header": true,
       "base_url": "https://api.x.ai/v1",
-      "kind": "openai",
       "enabled": true,
-      "static_only": true,
+      "kind": "openai",
+      "name": "xai",
       "static_models": [
         "grok-3",
         "grok-3-fast"
       ],
-      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh xai XAI_API_KEY",
-      "api_key_json_key": "XAI_API_KEY",
-      "auth_header": true
+      "static_only": true
     },
     {
-      "name": "minimax",
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh minimax MINIMAX_API_KEY",
+      "api_key_json_key": "MINIMAX_API_KEY",
+      "auth_header": true,
       "base_url": "https://api.minimax.io/anthropic",
-      "kind": "anthropic-messages",
       "enabled": true,
-      "static_only": true,
+      "kind": "anthropic-messages",
+      "name": "minimax",
       "static_models": [
         "MiniMax-M3",
         "MiniMax-M2.5"
       ],
-      "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh minimax MINIMAX_API_KEY",
-      "api_key_json_key": "MINIMAX_API_KEY",
-      "auth_header": true
+      "static_only": true
     },
     {
-      "name": "anthropic",
-      "base_url": "https://api.anthropic.com/v1",
-      "kind": "anthropic-messages",
-      "enabled": true,
-      "static_only": true,
-      "static_models": [
-        "claude-fable-5",
-        "claude-opus-4-6",
-        "claude-opus-4-7",
-        "claude-opus-4-8",
-        "claude-sonnet-4-6",
-        "claude-sonnet-5"
-      ],
       "allowed_models": [
         "claude-fable-5",
         "claude-opus-4-6",
@@ -370,29 +229,28 @@
       "auth_header": true,
       "auth_header_name": "x-api-key",
       "auth_header_prefix": "",
-      "headers": {
-        "anthropic-version": "2023-06-01"
-      },
+      "base_url": "https://api.anthropic.com/v1",
       "compat": {
         "supportsDeveloperRole": false,
         "supportsTemperature": false
-      }
-    },
-    {
-      "name": "pioneer",
-      "base_url": "https://api.pioneer.ai/v1",
-      "kind": "openai",
-      "enabled": true,
+      },
+      "enabled": false,
+      "headers": {
+        "anthropic-version": "2023-06-01"
+      },
+      "kind": "anthropic-messages",
+      "name": "anthropic",
       "static_models": [
         "claude-fable-5",
-        "claude-opus-4-8",
-        "claude-opus-4-7",
         "claude-opus-4-6",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
         "claude-sonnet-4-6",
-        "deepseek-ai/DeepSeek-V4-Flash",
-        "tencent/hy3",
-        "tencent/hy3:free"
+        "claude-sonnet-5"
       ],
+      "static_only": true
+    },
+    {
       "allowed_models": [
         "claude-fable-5",
         "claude-opus-4-8",
@@ -406,420 +264,643 @@
       "api_key_command": "ssh ada /home/henrymascot/clawd/scripts/pioneer-api-key-json.sh",
       "api_key_json_key": "PIONEER_API_KEY",
       "auth_header": true,
-      "params": {
-        "store": false
-      },
+      "base_url": "https://api.pioneer.ai/v1",
       "compat": {
         "requiresStringContent": true,
         "strictMessageKeys": true,
         "supportsDeveloperRole": false
-      }
+      },
+      "enabled": false,
+      "kind": "openai",
+      "name": "pioneer",
+      "params": {
+        "store": false
+      },
+      "static_models": [
+        "claude-fable-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "deepseek-ai/DeepSeek-V4-Flash",
+        "tencent/hy3",
+        "tencent/hy3:free"
+      ]
     },
     {
-      "name": "rapid-mlx-ornith",
+      "auth_header": false,
       "base_url": "http://127.0.0.1:8022/v1",
-      "kind": "openai",
       "enabled": true,
+      "kind": "openai",
+      "name": "rapid-mlx-ornith",
+      "requires_auth": false,
       "static_models": [
         "ornith-1.0-9b-mlx-4bit"
-      ],
-      "requires_auth": false,
-      "auth_header": false
+      ]
     },
     {
-      "name": "ds4",
-      "base_url": "http://127.0.0.1:18085/v1",
-      "kind": "openai",
-      "enabled": true,
-      "static_models": [
-        "deepseek-v4-flash"
-      ],
       "allowed_models": [
         "deepseek-v4-flash"
       ],
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18085/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "ds4",
       "requires_auth": false,
-      "auth_header": false
+      "static_models": [
+        "deepseek-v4-flash"
+      ]
     },
     {
-      "name": "mlxvlm-minicpmv46",
+      "auth_header": false,
       "base_url": "http://127.0.0.1:18084/v1",
-      "kind": "openai",
       "enabled": true,
+      "kind": "openai",
+      "name": "mlxvlm-minicpmv46",
+      "requires_auth": false,
       "static_models": [
         "/Users/enterprise/models/MiniCPM-V-4.6"
-      ],
-      "requires_auth": false,
-      "auth_header": false
+      ]
     },
     {
-      "name": "qwen3-tts-local",
+      "allowed_models": [
+        "qwen3_local"
+      ],
+      "auth_header": false,
       "base_url": "http://127.0.0.1:8780/v1",
-      "kind": "tts",
+      "compat": {
+        "default_language": "english",
+        "default_voice": "serena",
+        "endpoint_kind": "audio/speech",
+        "format": "audio/wav",
+        "interface": "openai-audio",
+        "languages": [
+          "english",
+          "chinese",
+          "japanese",
+          "korean",
+          "german",
+          "french",
+          "russian",
+          "portuguese",
+          "italian",
+          "spanish",
+          "auto"
+        ],
+        "sample_rate": 24000,
+        "voices": [
+          "serena",
+          "vivian",
+          "uncle_fu",
+          "ryan",
+          "aiden",
+          "ono_anna",
+          "sohee",
+          "eric",
+          "dylan"
+        ]
+      },
       "enabled": true,
-      "static_only": true,
+      "kind": "tts",
+      "name": "qwen3-tts-local",
+      "requires_auth": false,
       "static_models": [
         "qwen3_local"
       ],
-      "allowed_models": [
-        "qwen3_local"
-      ],
-      "requires_auth": false,
-      "auth_header": false,
-      "compat": {
-        "endpoint_kind": "audio/speech",
-        "interface": "openai-audio",
-        "default_voice": "serena",
-        "default_language": "english",
-        "voices": [
-          "serena", "vivian", "uncle_fu", "ryan", "aiden",
-          "ono_anna", "sohee", "eric", "dylan"
-        ],
-        "languages": [
-          "english", "chinese", "japanese", "korean", "german",
-          "french", "russian", "portuguese", "italian", "spanish", "auto"
-        ],
-        "sample_rate": 24000,
-        "format": "audio/wav"
-      }
+      "static_only": true
     },
     {
-      "name": "kokoro-local",
-      "base_url": "http://127.0.0.1:8781/v1",
-      "kind": "tts",
-      "enabled": true,
-      "static_only": true,
-      "static_models": [
-        "kokoro_local"
-      ],
       "allowed_models": [
         "kokoro_local"
       ],
-      "requires_auth": false,
       "auth_header": false,
+      "base_url": "http://127.0.0.1:8781/v1",
       "compat": {
-        "endpoint_kind": "audio/speech",
-        "interface": "openai-audio",
         "default_voice": "af_bella",
-        "voices": [
-          "af_bella", "af_nova", "af_sarah", "am_adam", "am_onyx",
-          "bf_alice", "bf_lily", "bm_george", "bm_lewis"
-        ],
+        "endpoint_kind": "audio/speech",
+        "format": "audio/wav",
+        "interface": "openai-audio",
         "sample_rate": 24000,
-        "format": "audio/wav"
-      }
+        "voices": [
+          "af_bella",
+          "af_nova",
+          "af_sarah",
+          "am_adam",
+          "am_onyx",
+          "bf_alice",
+          "bf_lily",
+          "bm_george",
+          "bm_lewis"
+        ]
+      },
+      "enabled": true,
+      "kind": "tts",
+      "name": "kokoro-local",
+      "requires_auth": false,
+      "static_models": [
+        "kokoro_local"
+      ],
+      "static_only": true
+    },
+    {
+      "allowed_models": [
+        "qwen36"
+      ],
+      "auth_header": false,
+      "base_url": "http://100.88.127.69:8000/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "daystrom",
+      "params": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "requires_auth": false,
+      "static_models": [
+        "qwen36"
+      ],
+      "static_only": false
+    },
+    {
+      "allowed_models": [
+        "deepseek-v4-flash-dspark"
+      ],
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18888/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "daystrom-dspark",
+      "requires_auth": false,
+      "static_models": [
+        "deepseek-v4-flash-dspark"
+      ],
+      "static_only": false
+    },
+    {
+      "allowed_models": [
+        "poolside/Laguna-S-2.1-NVFP4"
+      ],
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18088/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "daystrom-laguna",
+      "params": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "requires_auth": false,
+      "static_models": [
+        "poolside/Laguna-S-2.1-NVFP4"
+      ],
+      "static_only": false
+    },
+    {
+      "allowed_models": [
+        "qwen36-fast-howtospark"
+      ],
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18087/v1",
+      "enabled": true,
+      "kind": "openai",
+      "max_concurrent_requests": 10,
+      "name": "daystrom-u1-qwen",
+      "params": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "requires_auth": false,
+      "static_models": [
+        "qwen36-fast-howtospark"
+      ],
+      "static_only": false
+    },
+    {
+      "allowed_models": [
+        "BTL-3"
+      ],
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18087/v1",
+      "enabled": true,
+      "kind": "openai",
+      "max_concurrent_requests": 10,
+      "name": "daystrom-btl3",
+      "params": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "requires_auth": false,
+      "static_models": [
+        "BTL-3"
+      ],
+      "static_only": false
     }
   ],
+  "fairness": {
+    "models": {
+      "azure-openai-responses/gpt-5.5": {
+        "classes": {
+          "cron": {
+            "burst_per_caller": 1,
+            "max_concurrent": 2,
+            "queue_poll_seconds": 1,
+            "queue_timeout_seconds": 30
+          },
+          "interactive": {
+            "burst_per_caller": 3,
+            "queue_poll_seconds": 0.5,
+            "queue_timeout_seconds": 90,
+            "reserved_per_caller": 1
+          }
+        },
+        "enabled": true,
+        "known_callers": [
+          "Ada",
+          "Book",
+          "Scotty",
+          "Spock",
+          "Zora"
+        ]
+      }
+    }
+  },
+  "fleet_sync": {
+    "backup_dir": "/Users/enterprise/.citadel/backups/fleet-sync",
+    "fallback_replacements": {
+      "kimi-code/kimi-for-coding": "kimi-code/kimi-k2.7-code",
+      "moonshot/kimi-k2.7-code": "kimi-code/kimi-k2.7-code",
+      "zai/glm-4.7": "zai/glm-5.2",
+      "zai/glm-5": "zai/glm-5.2",
+      "zai/glm-5-turbo": "zai/glm-5.2",
+      "zai/glm-5.1": "zai/glm-5.2"
+    },
+    "health_url": "http://100.104.229.62:18100/admin/status",
+    "latest_receipt_path": "/Users/enterprise/.citadel/fleet-sync/latest.json",
+    "proxy_base_url": "http://100.104.229.62:18100/v1",
+    "targets": [
+      {
+        "config_path": "/Users/enterprise/.hermes/config.yaml",
+        "host": "local",
+        "id": "book-hermes",
+        "kind": "hermes"
+      },
+      {
+        "config_path": "~/.hermes/config.yaml",
+        "host": "ada",
+        "id": "ada-hermes",
+        "kind": "hermes",
+        "ssh_host": "ada"
+      },
+      {
+        "config_path": "~/.openclaw/openclaw.json",
+        "host": "spock",
+        "id": "spock-openclaw",
+        "kind": "openclaw",
+        "models_path": "~/.openclaw/agents/main/agent/models.json",
+        "ssh_host": "spock"
+      },
+      {
+        "config_path": "~/.openclaw/openclaw.json",
+        "host": "scotty",
+        "id": "scotty-openclaw",
+        "kind": "openclaw",
+        "models_path": "~/.openclaw/agents/main/agent/models.json",
+        "ssh_host": "scotty"
+      },
+      {
+        "config_path": "~/.openclaw-zora/openclaw.json",
+        "host": "mascotm3",
+        "id": "zora-openclaw",
+        "kind": "openclaw",
+        "models_path": "~/.openclaw-zora/agents/main/agent/models.json",
+        "ssh_host": "mascotm3"
+      }
+    ]
+  },
+  "max_body_bytes": 16777216,
+  "model_aliases": {
+    "citadel/agents-a1": {
+      "description": "Experimental local Agents-A1 4-bit MLX route on Enterprise.",
+      "expose": true,
+      "target": "/Users/enterprise/models/Agents-A1-4bit"
+    },
+    "citadel/code": {
+      "description": "Code-specialized lane; prefers Kimi K2.7 Code via the kimi-code endpoint while older Kimi models remain in the catalog.",
+      "target": "kimi-code/kimi-k2.7-code"
+    },
+    "citadel/fable": {
+      "description": "Direct Anthropic Claude Fable 5 through Citadel. [ARCHIVED: anthropic API endpoint disabled 2026-07-11, credits exhausted, auto-reload off. Re-enable endpoint to restore.]",
+      "fail_closed": true,
+      "target": "anthropic/claude-fable-5"
+    },
+    "citadel/fast": {
+      "description": "Lower-latency everyday lane",
+      "target": "azure-openai-responses/gpt-5.4-mini"
+    },
+    "citadel/frontier": {
+      "description": "Default high-quality frontier lane for Enterprise Crew work",
+      "target": "azure-openai-responses/gpt-5.5"
+    },
+    "citadel/hy3": {
+      "description": "Tencent Hunyuan Hy3 (295B MoE) via Nous Portal (Pioneer) [ARCHIVED: pioneer disabled 2026-07-08]",
+      "fail_closed": true,
+      "target": "pioneer/tencent/hy3"
+    },
+    "citadel/hy3-free": {
+      "description": "Tencent Hunyuan Hy3 (295B MoE) FREE via Nous Portal (Pioneer) [ARCHIVED: pioneer disabled 2026-07-08]",
+      "fail_closed": true,
+      "target": "pioneer/tencent/hy3:free"
+    },
+    "citadel/opus46": {
+      "description": "Direct Anthropic Claude Opus 4.6 through Citadel. [ARCHIVED: anthropic API endpoint disabled 2026-07-11. Re-enable endpoint to restore.]",
+      "fail_closed": true,
+      "target": "anthropic/claude-opus-4-6"
+    },
+    "citadel/opus48": {
+      "description": "Direct Anthropic Claude Opus 4.8 through Citadel. [ARCHIVED: anthropic API endpoint disabled 2026-07-11. Re-enable endpoint to restore.]",
+      "fail_closed": true,
+      "max_concurrent_requests": 10,
+      "target": "anthropic/claude-opus-4-8"
+    },
+    "citadel/reviewer": {
+      "description": "Strict review lane with trace receipts",
+      "target": "azure-openai-responses/gpt-5.5"
+    },
+    "citadel/sonnet46": {
+      "description": "Direct Anthropic Claude Sonnet 4.6 through Citadel. [ARCHIVED: anthropic API endpoint disabled 2026-07-11. Re-enable endpoint to restore.]",
+      "fail_closed": true,
+      "target": "anthropic/claude-sonnet-4-6"
+    },
+    "citadel/sonnet5": {
+      "description": "Direct Anthropic Claude Sonnet 5 through Citadel. [ARCHIVED: anthropic API endpoint disabled 2026-07-11. Re-enable endpoint to restore.]",
+      "fail_closed": true,
+      "target": "anthropic/claude-sonnet-5"
+    },
+    "daystrom/btl3": {
+      "description": "Daystrom U1 BTL-3 RL-0013 exact qualification route; explicit fail-closed, not broadly promoted",
+      "expose": false,
+      "fail_closed": true,
+      "max_concurrent_requests": 10,
+      "target": "daystrom-btl3/BTL-3"
+    },
+    "daystrom/deepseek": {
+      "description": "Daystrom U1+U2 DeepSeek V4 Flash DSpark rev 2171fe5f; explicit fail-closed route",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 10,
+      "target": "daystrom-dspark/deepseek-v4-flash-dspark"
+    },
+    "daystrom/laguna": {
+      "description": "Daystrom U2 Laguna S 2.1 NVFP4 rev 07614121b31898586430f189d27a25a0be310843; explicit fail-closed route",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 10,
+      "target": "daystrom-laguna/poolside/Laguna-S-2.1-NVFP4"
+    },
+    "daystrom/qwen": {
+      "description": "Daystrom U1 HowToSpark Qwen3.6 Fast rev 11fb1afff493ad0d94c808ceecdf73b8215ccc7a; explicit fail-closed route",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 10,
+      "target": "daystrom-u1-qwen/qwen36-fast-howtospark"
+    },
+    "daystrom/qwen36": {
+      "description": "Daystrom U2 Qwen3.6-35B-A3B-NVFP4 rev 491c2f1e; 65536 context; tailnet ACL boundary",
+      "expose": false,
+      "fail_closed": true,
+      "max_concurrent_requests": 10,
+      "target": "daystrom/qwen36"
+    },
+    "glm5.2": "zai/glm-5.2",
+    "glm52": "zai/glm-5.2",
+    "k2.7code": "kimi-code/kimi-k2.7-code",
+    "kimi2.7code": "kimi-code/kimi-k2.7-code",
+    "kimi27code": "kimi-code/kimi-k2.7-code"
+  },
+  "model_roots": [
+    "/Users/enterprise/models",
+    "/Users/enterprise/omlx-models"
+  ],
   "policies": {
-    "default": {
-      "idle_ttl_seconds": 1200,
-      "max_concurrent_requests": 1,
+    "anthropic": {
       "benchmark_eligible": false,
-      "expose_to_openclaw": false
-    },
-    "omlx": {
-      "idle_ttl_seconds": 1200,
-      "max_concurrent_requests": 1,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": false,
-      "max_output_tokens": 32768,
-      "unload_scope": "endpoint",
-      "load_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "load",
-        "--label",
-        "net.enterprise.omlx",
-        "--endpoint",
-        "http://127.0.0.1:18000/v1",
-        "--model",
-        "Bonsai-1.7B",
-        "--port",
-        "18000",
-        "--timeout",
-        "120"
-      ],
-      "unload_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "unload",
-        "--label",
-        "net.enterprise.omlx",
-        "--endpoint",
-        "http://127.0.0.1:18000/v1",
-        "--model",
-        "Bonsai-1.7B",
-        "--port",
-        "18000",
-        "--timeout",
-        "30"
-      ]
-    },
-    "vmlx": {
-      "idle_ttl_seconds": 1200,
-      "max_concurrent_requests": 1,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": false,
-      "max_output_tokens": 4096,
-      "unload_scope": "endpoint",
-      "load_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "load",
-        "--label",
-        "net.enterprise.vmlx-qwen",
-        "--endpoint",
-        "http://127.0.0.1:18080/v1",
-        "--model",
-        "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq",
-        "--port",
-        "18080",
-        "--timeout",
-        "180"
-      ],
-      "unload_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "unload",
-        "--label",
-        "net.enterprise.vmlx-qwen",
-        "--endpoint",
-        "http://127.0.0.1:18080/v1",
-        "--model",
-        "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq",
-        "--port",
-        "18080",
-        "--timeout",
-        "30"
-      ]
-    },
-    "rapid-mlx": {
-      "idle_ttl_seconds": 600,
-      "max_concurrent_requests": 1,
-      "max_resident_models": 1,
-      "benchmark_eligible": true,
+      "context_window": 200000,
       "expose_to_openclaw": true,
-      "warmup_prompt": "Return exactly WARMUP_OK",
-      "max_output_tokens": 1024,
-      "load_timeout_seconds": 120,
       "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120,
-      "unload_timeout_seconds": 120,
-      "unload_scope": "endpoint",
-      "load_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "load",
-        "--label",
-        "com.enterprise.rapidmlx.qwen35-2b",
-        "--endpoint",
-        "http://127.0.0.1:18083/v1",
-        "--model",
-        "qwen35-2b-mlx4",
-        "--port",
-        "18083",
-        "--timeout",
-        "120"
-      ],
-      "unload_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "unload",
-        "--label",
-        "com.enterprise.rapidmlx.qwen35-2b",
-        "--endpoint",
-        "http://127.0.0.1:18083/v1",
-        "--model",
-        "qwen35-2b-mlx4",
-        "--port",
-        "18083",
-        "--timeout",
-        "30"
-      ]
-    },
-    "rapid-mlx-qwen36": {
-      "idle_ttl_seconds": 600,
-      "max_concurrent_requests": 1,
-      "max_resident_models": 1,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": false,
-      "warmup_prompt": "Return exactly WARMUP_OK",
-      "max_output_tokens": 4096,
-      "load_timeout_seconds": 120,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120,
-      "unload_timeout_seconds": 120,
-      "unload_scope": "endpoint",
-      "load_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "load",
-        "--label",
-        "com.enterprise.rapidmlx.qwen36-35b",
-        "--endpoint",
-        "http://127.0.0.1:18082/v1",
-        "--model",
-        "mlx-community/Qwen3.6-35B-A3B-4bit",
-        "--port",
-        "18082",
-        "--timeout",
-        "120"
-      ],
-      "unload_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "unload",
-        "--label",
-        "com.enterprise.rapidmlx.qwen36-35b",
-        "--endpoint",
-        "http://127.0.0.1:18082/v1",
-        "--model",
-        "mlx-community/Qwen3.6-35B-A3B-4bit",
-        "--port",
-        "18082",
-        "--timeout",
-        "30"
-      ]
-    },
-    "ollama": {
-      "idle_ttl_seconds": 1200,
-      "ollama_keep_alive": "20m",
-      "max_concurrent_requests": 1,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": true,
-      "warmup_prompt": "Return exactly WARMUP_OK",
-      "max_output_tokens": 8192,
-      "load_timeout_seconds": 120,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120,
-      "unload_timeout_seconds": 120
-    },
-    "pioneer": {
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": true,
-      "context_window": 1048576,
-      "max_output_tokens": 65536,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120
-    },
-    "azure-openai-responses": {
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": true,
-      "context_window": 1000000,
-      "max_output_tokens": 70000,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120
-    },
-    "azure-openai-responses/gpt-5.5": {
       "idle_ttl_seconds": 1200,
       "keep_resident": true,
       "max_concurrent_requests": 10,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": true,
-      "context_window": 1000000,
-      "max_output_tokens": 70000,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120
-    },
-    "zai": {
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": true,
-      "context_window": 128000,
-      "max_output_tokens": 16384,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120
-    },
-    "kimi-code": {
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": true,
-      "context_window": 262144,
-      "max_output_tokens": 32768,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120
-    },
-    "google": {
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": true,
-      "context_window": 1048576,
-      "max_output_tokens": 65536,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120
-    },
-    "xai": {
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": true,
-      "context_window": 131072,
-      "max_output_tokens": 131072,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120
-    },
-    "minimax": {
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": true,
-      "context_window": 1000000,
-      "max_output_tokens": 8192,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120
-    },
-    "anthropic": {
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": true,
-      "context_window": 200000,
       "max_output_tokens": 64000,
-      "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120
     },
     "anthropic/claude-fable-5": {
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
       "benchmark_eligible": false,
-      "expose_to_openclaw": true,
       "context_window": 1000000,
-      "max_output_tokens": 128000,
+      "expose_to_openclaw": true,
       "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120
-    },
-    "anthropic/claude-opus-4-8": {
       "idle_ttl_seconds": 1200,
       "keep_resident": true,
       "max_concurrent_requests": 10,
+      "max_output_tokens": 128000,
+      "warmup_timeout_seconds": 120
+    },
+    "anthropic/claude-opus-4-8": {
       "benchmark_eligible": false,
-      "expose_to_openclaw": true,
       "context_window": 200000,
-      "max_output_tokens": 64000,
+      "expose_to_openclaw": true,
       "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 64000,
+      "warmup_timeout_seconds": 120
+    },
+    "azure-openai-responses": {
+      "benchmark_eligible": false,
+      "context_window": 1000000,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 70000,
+      "warmup_timeout_seconds": 120
+    },
+    "azure-openai-responses/gpt-5.5": {
+      "benchmark_eligible": false,
+      "context_window": 1000000,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 70000,
+      "warmup_timeout_seconds": 120
+    },
+    "azure-openai-responses/gpt-5.6-luna": {
+      "benchmark_eligible": false,
+      "context_window": 400000,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 128000,
+      "warmup_timeout_seconds": 120
+    },
+    "azure-openai-responses/gpt-5.6-sol": {
+      "benchmark_eligible": false,
+      "context_window": 400000,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 128000,
+      "warmup_timeout_seconds": 120
+    },
+    "azure-openai-responses/gpt-5.6-terra": {
+      "benchmark_eligible": false,
+      "context_window": 400000,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 128000,
+      "warmup_timeout_seconds": 120
+    },
+    "daystrom": {
+      "benchmark_eligible": false,
+      "context_window": 65536,
+      "default_max_tokens": 2048,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 3600,
+      "keep_resident": false,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 16000,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 0,
+      "warmup_timeout_seconds": 120
+    },
+    "daystrom-btl3": {
+      "benchmark_eligible": true,
+      "context_window": 262144,
+      "default_max_tokens": 4096,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 3600,
+      "keep_resident": false,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 16000,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 0,
+      "warmup_timeout_seconds": 180
+    },
+    "daystrom-dspark": {
+      "benchmark_eligible": false,
+      "context_window": 1048576,
+      "default_max_tokens": 4096,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 3600,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 65536,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 0,
+      "warmup_timeout_seconds": 180
+    },
+    "daystrom-laguna": {
+      "benchmark_eligible": false,
+      "context_window": 262144,
+      "default_max_tokens": 4096,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 3600,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 16000,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 0,
+      "warmup_timeout_seconds": 180
+    },
+    "daystrom-u1-qwen": {
+      "benchmark_eligible": false,
+      "context_window": 262144,
+      "default_max_tokens": 2048,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 10,
+      "idle_ttl_seconds": 600,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 16000,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 0,
+      "warmup_timeout_seconds": 120
+    },
+    "default": {
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "idle_ttl_seconds": 1200,
+      "max_concurrent_requests": 10
+    },
+    "ds4": {
+      "benchmark_eligible": false,
+      "context_window": 4096,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 600,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 4096,
+      "max_resident_models": 1
+    },
+    "google": {
+      "benchmark_eligible": false,
+      "context_window": 1048576,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 65536,
+      "warmup_timeout_seconds": 120
+    },
+    "kimi-code": {
+      "benchmark_eligible": false,
+      "context_window": 262144,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 32768,
+      "warmup_timeout_seconds": 120
+    },
+    "minimax": {
+      "benchmark_eligible": false,
+      "context_window": 1000000,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 8192,
       "warmup_timeout_seconds": 120
     },
     "mlx-agents-a1": {
-      "idle_ttl_seconds": 600,
-      "max_concurrent_requests": 1,
-      "max_resident_models": 1,
       "benchmark_eligible": false,
-      "expose_to_openclaw": false,
-      "warmup_prompt": "Reply exactly WARMUP_OK",
       "context_window": 262144,
-      "max_output_tokens": 4096,
-      "load_timeout_seconds": 180,
+      "expose_to_openclaw": false,
       "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 180,
-      "unload_timeout_seconds": 120,
-      "unload_scope": "endpoint",
+      "idle_ttl_seconds": 600,
       "load_command": [
         "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
         "load",
@@ -834,6 +915,10 @@
         "--timeout",
         "180"
       ],
+      "load_timeout_seconds": 180,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 4096,
+      "max_resident_models": 1,
       "unload_command": [
         "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
         "unload",
@@ -847,74 +932,17 @@
         "18086",
         "--timeout",
         "30"
-      ]
-    },
-    "rapid-mlx-ornith": {
-      "idle_ttl_seconds": 600,
-      "max_concurrent_requests": 1,
-      "max_resident_models": 1,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": false,
-      "warmup_prompt": "Return exactly WARMUP_OK",
-      "max_output_tokens": 32768,
-      "load_timeout_seconds": 180,
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 180,
-      "unload_timeout_seconds": 120,
-      "unload_scope": "endpoint",
-      "load_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "load",
-        "--label",
-        "com.enterprise.rapidmlx.ornith",
-        "--endpoint",
-        "http://127.0.0.1:8022/v1",
-        "--model",
-        "ornith-1.0-9b-mlx-4bit",
-        "--port",
-        "8022",
-        "--timeout",
-        "180"
       ],
-      "unload_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "unload",
-        "--label",
-        "com.enterprise.rapidmlx.ornith",
-        "--endpoint",
-        "http://127.0.0.1:8022/v1",
-        "--model",
-        "ornith-1.0-9b-mlx-4bit",
-        "--port",
-        "8022",
-        "--timeout",
-        "30"
-      ]
-    },
-    "ds4": {
-      "idle_ttl_seconds": 600,
-      "keep_resident": true,
-      "max_concurrent_requests": 1,
-      "max_resident_models": 1,
-      "benchmark_eligible": false,
-      "expose_to_openclaw": false,
-      "context_window": 4096,
-      "max_output_tokens": 4096,
-      "health_timeout_seconds": 30
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Reply exactly WARMUP_OK",
+      "warmup_timeout_seconds": 180
     },
     "mlxvlm-minicpmv46": {
-      "idle_ttl_seconds": 600,
-      "max_concurrent_requests": 1,
-      "max_resident_models": 1,
       "benchmark_eligible": false,
       "expose_to_openclaw": false,
-      "warmup_prompt": "Return exactly WARMUP_OK",
-      "max_output_tokens": 512,
-      "load_timeout_seconds": 180,
       "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 180,
-      "unload_timeout_seconds": 120,
-      "unload_scope": "endpoint",
+      "idle_ttl_seconds": 600,
       "load_command": [
         "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
         "load",
@@ -929,6 +957,10 @@
         "--timeout",
         "180"
       ],
+      "load_timeout_seconds": 180,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 512,
+      "max_resident_models": 1,
       "unload_command": [
         "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
         "unload",
@@ -942,7 +974,268 @@
         "18084",
         "--timeout",
         "30"
-      ]
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "warmup_timeout_seconds": 180
+    },
+    "ollama": {
+      "benchmark_eligible": false,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "load_timeout_seconds": 120,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 8192,
+      "ollama_keep_alive": "20m",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "warmup_timeout_seconds": 120
+    },
+    "omlx": {
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "idle_ttl_seconds": 1200,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "net.enterprise.omlx",
+        "--endpoint",
+        "http://127.0.0.1:18000/v1",
+        "--model",
+        "Bonsai-1.7B",
+        "--port",
+        "18000",
+        "--timeout",
+        "120"
+      ],
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 32768,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "net.enterprise.omlx",
+        "--endpoint",
+        "http://127.0.0.1:18000/v1",
+        "--model",
+        "Bonsai-1.7B",
+        "--port",
+        "18000",
+        "--timeout",
+        "30"
+      ],
+      "unload_scope": "endpoint"
+    },
+    "pioneer": {
+      "benchmark_eligible": false,
+      "context_window": 1048576,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": false,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 65536,
+      "warmup_timeout_seconds": 120
+    },
+    "rapid-mlx": {
+      "benchmark_eligible": true,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 600,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.rapidmlx.qwen35-2b",
+        "--endpoint",
+        "http://127.0.0.1:18083/v1",
+        "--model",
+        "qwen35-2b-mlx4",
+        "--port",
+        "18083",
+        "--timeout",
+        "120"
+      ],
+      "load_timeout_seconds": 120,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 1024,
+      "max_resident_models": 1,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.rapidmlx.qwen35-2b",
+        "--endpoint",
+        "http://127.0.0.1:18083/v1",
+        "--model",
+        "qwen35-2b-mlx4",
+        "--port",
+        "18083",
+        "--timeout",
+        "30"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "warmup_timeout_seconds": 120
+    },
+    "rapid-mlx-ornith": {
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 600,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.rapidmlx.ornith",
+        "--endpoint",
+        "http://127.0.0.1:8022/v1",
+        "--model",
+        "ornith-1.0-9b-mlx-4bit",
+        "--port",
+        "8022",
+        "--timeout",
+        "180"
+      ],
+      "load_timeout_seconds": 180,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 32768,
+      "max_resident_models": 1,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.rapidmlx.ornith",
+        "--endpoint",
+        "http://127.0.0.1:8022/v1",
+        "--model",
+        "ornith-1.0-9b-mlx-4bit",
+        "--port",
+        "8022",
+        "--timeout",
+        "30"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "warmup_timeout_seconds": 180
+    },
+    "rapid-mlx-qwen36": {
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 600,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.rapidmlx.qwen36-35b",
+        "--endpoint",
+        "http://127.0.0.1:18082/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "--port",
+        "18082",
+        "--timeout",
+        "120"
+      ],
+      "load_timeout_seconds": 120,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 4096,
+      "max_resident_models": 1,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.rapidmlx.qwen36-35b",
+        "--endpoint",
+        "http://127.0.0.1:18082/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "--port",
+        "18082",
+        "--timeout",
+        "30"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "warmup_timeout_seconds": 120
+    },
+    "vmlx": {
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "idle_ttl_seconds": 1200,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "net.enterprise.vmlx-qwen",
+        "--endpoint",
+        "http://127.0.0.1:18080/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq",
+        "--port",
+        "18080",
+        "--timeout",
+        "180"
+      ],
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 4096,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "net.enterprise.vmlx-qwen",
+        "--endpoint",
+        "http://127.0.0.1:18080/v1",
+        "--model",
+        "mlx-community/Qwen3.6-35B-A3B-4.4bit-msq",
+        "--port",
+        "18080",
+        "--timeout",
+        "30"
+      ],
+      "unload_scope": "endpoint"
+    },
+    "xai": {
+      "benchmark_eligible": false,
+      "context_window": 131072,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 131072,
+      "warmup_timeout_seconds": 120
+    },
+    "zai": {
+      "benchmark_eligible": false,
+      "context_window": 128000,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 16384,
+      "warmup_timeout_seconds": 120
     }
-  }
+  },
+  "ram_gate": {
+    "min_free_gb": 5,
+    "warn_free_gb": 12
+  },
+  "receipt_dir": "/Users/enterprise/.citadel/receipts",
+  "state_path": "/Users/enterprise/.citadel/state.sqlite",
+  "storm_429_threshold": 3,
+  "storm_429_window_seconds": 5,
+  "storm_cooldown_seconds": 5,
+  "trace_enabled": true,
+  "trace_payload_hashes": true,
+  "trace_retention_limit": 10000,
+  "upstream_timeout_seconds": 300
 }
