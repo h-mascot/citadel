@@ -1290,14 +1290,24 @@ class LMOHandler(BaseHTTPRequestHandler):
             active = self.server.store.active_lease()
             memory = macos_memory_status()
             fleet = parse_fleet_sync_config(self.server.config.fleet_sync)
+            catalog = self.server.store.load_catalog()
+            models = []
+            for record in catalog:
+                policy = self._policy_for(record)
+                effective_max = _effective_max_concurrent(
+                    policy.max_concurrent_requests,
+                    None,
+                    self.server.config.concurrency_floor,
+                )
+                models.append({**record, "max_concurrent_requests": effective_max})
             _json_response(self, 200, {
                 "ok": True,
                 "host": "enterprise",
-                "catalog_count": len(self.server.store.load_catalog()),
+                "catalog_count": len(catalog),
                 "active_lease": active,
                 "memory": memory,
                 "ram_gate": evaluate_ram_gate(memory, self.server.config.ram_gate),
-                "models": self.server.store.load_catalog(),
+                "models": models,
                 "recent_events": self.server.store.recent_events(20),
                 "recent_traces": self.server.store.recent_traces(20),
                 "route_health": self.server.store.route_health(),
