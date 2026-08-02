@@ -4,6 +4,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 import urllib.error
 import urllib.request
@@ -20,7 +22,7 @@ from lmo.catalog import ModelRecord, discover_catalog, parse_models_payload
 from lmo.auth import AuthCache
 from lmo.config import EndpointConfig, Policy, load_config
 from lmo.fleet_sync import alias_records_from_config, merge_hermes_provider, merge_openclaw_provider, openclaw_provider_block, openclaw_provider_blocks, parse_fleet_sync_config, sync_fleet
-from lmo.server import create_server
+from lmo.server import LMOHandler, create_server
 from lmo.state import StateStore
 
 
@@ -2680,6 +2682,87 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         self.assertEqual(summary["p50_delta_ms"], -20.0, summary)
         self.assertEqual(len(pairs), 2)
         self.assertEqual({(p["model"], p["trial"]) for p in pairs}, {("m1", 1), ("m1", 2)})
+
+
+class AdminStatusHTTPCase(unittest.TestCase):
+    def test_admin_status_reports_effective_model_concurrency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = tmp_path / "config.json"
+            state_path = tmp_path / "state.sqlite"
+            cfg_path.write_text(json.dumps({
+                "state_path": str(state_path),
+                "receipt_dir": str(tmp_path / "receipts"),
+                "ram_gate": {"min_free_gb": 0},
+                "concurrency_floor": 2,
+                "policies": {
+                    "default": {"expose_to_openclaw": True, "max_concurrent_requests": 1},
+                    "fake/tiny-model": {"expose_to_openclaw": True, "max_concurrent_requests": 5},
+                },
+            }))
+            config = load_config(cfg_path)
+            store = StateStore(state_path)
+            store.save_catalog([
+                ModelRecord(
+                    id="fake/tiny-model",
+                    provider="fake",
+                    endpoint="http://unused/v1",
+                    route_model="tiny-model",
+                    configured=True,
+                    routeable=True,
+                    healthy=True,
+                    loaded=False,
+                    state="cold",
+                    benchmark_eligible=False,
+                    expose_to_openclaw=True,
+                    checked_at=1.0,
+                ),
+                ModelRecord(
+                    id="fake/medium-model",
+                    provider="fake",
+                    endpoint="http://unused/v1",
+                    route_model="medium-model",
+                    configured=True,
+                    routeable=True,
+                    healthy=True,
+                    loaded=False,
+                    state="cold",
+                    benchmark_eligible=False,
+                    expose_to_openclaw=True,
+                    checked_at=1.0,
+                ),
+            ])
+            server = SimpleNamespace(
+                config=config,
+                store=store,
+                auth_cache=AuthCache(),
+                verbose=False,
+                canary_interval=0.0,
+                idle_reaper_interval=0.0,
+            )
+            try:
+                client, handler_socket = socket.socketpair()
+                try:
+                    client.settimeout(2)
+                    client.sendall(b"GET /admin/status HTTP/1.1\r\nHost: citadel\r\nConnection: close\r\n\r\n")
+                    client.shutdown(socket.SHUT_WR)
+                    LMOHandler(handler_socket, ("local", 0), server)
+                    response = client.recv(65536)
+                finally:
+                    client.close()
+                    handler_socket.close()
+
+                _, body = response.split(b"\r\n\r\n", 1)
+                models = {record["id"]: record for record in json.loads(body)["models"]}
+                catalog = {record["id"]: record for record in store.load_catalog()}
+                self.assertEqual(set(models), set(catalog))
+                for model_id, record in catalog.items():
+                    self.assertEqual({key: models[model_id][key] for key in record}, record)
+                self.assertEqual(models["fake/tiny-model"]["max_concurrent_requests"], 5)
+                self.assertEqual(models["fake/medium-model"]["max_concurrent_requests"], 2)
+                self.assertNotIn("max_concurrent_requests", catalog["fake/tiny-model"])
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":
