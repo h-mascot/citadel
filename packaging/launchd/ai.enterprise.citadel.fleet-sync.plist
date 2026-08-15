@@ -30,6 +30,12 @@
     <key>Minute</key>
     <integer>20</integer>
   </dict>
+  <key>StartInterval</key>
+  <integer>600</integer>
+  <key>WatchPaths</key>
+  <array>
+    <string>/Users/enterprise/Code/citadel/config/enterprise.example.json</string>
+  </array>
   <key>RunAtLoad</key>
   <true/>
   <key>StandardOutPath</key>
