@@ -228,6 +228,8 @@ def ensure_ready(record: dict[str, Any], policy: Policy) -> dict[str, Any]:
 
 
 def ensure_ready_in_scope(store: Any, record: dict[str, Any], policy: Policy) -> dict[str, Any]:
+    if not is_ollama_record(record) and not policy.load_command:
+        return ensure_ready(record, policy)
     scope = prepare_load_scope(store, store.load_catalog(), record, policy)
     if not scope.get("ok"):
         return {"ok": False, "stage": "exclusive_scope", "scope": scope}

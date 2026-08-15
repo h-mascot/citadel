@@ -123,11 +123,12 @@ class AtomicScopeCase(unittest.TestCase):
 
     def test_failed_target_load_probes_and_restores_still_running_peer(self) -> None:
         store = _MutableStore([self.target, self.peer])
+        managed_policy = Policy(unload_scope="endpoint", load_command=["/usr/bin/false"])
         with (
             mock.patch.object(residency, "ensure_ready", return_value={"ok": False, "stage": "load"}),
             mock.patch.object(residency, "health_check", return_value={"ok": True, "models": [self.peer["route_model"]]}),
         ):
-            result = residency.ensure_ready_in_scope(store, self.target, self.policy)
+            result = residency.ensure_ready_in_scope(store, self.target, managed_policy)
         self.assertFalse(result["ok"])
         self.assertTrue(result["exclusive_scope_reconciliation"][0]["restored_ready"])
         restored = store.records[self.peer["id"]]
@@ -137,15 +138,28 @@ class AtomicScopeCase(unittest.TestCase):
 
     def test_target_load_exception_still_reconciles_peer_state(self) -> None:
         store = _MutableStore([self.target, self.peer])
+        managed_policy = Policy(unload_scope="endpoint", load_command=["/usr/bin/false"])
         with (
             mock.patch.object(residency, "ensure_ready", side_effect=RuntimeError("fixture launch error")),
             mock.patch.object(residency, "health_check", return_value={"ok": True, "models": [self.peer["route_model"]]}),
         ):
-            result = residency.ensure_ready_in_scope(store, self.target, self.policy)
+            result = residency.ensure_ready_in_scope(store, self.target, managed_policy)
         self.assertFalse(result["ok"])
         self.assertEqual(result["stage"], "load_exception")
         self.assertTrue(result["exclusive_scope_reconciliation"][0]["restored_ready"])
         self.assertEqual(store.records[self.peer["id"]]["state"], "ready")
+
+    def test_missing_load_command_does_not_mutate_peer_state(self) -> None:
+        store = _MutableStore([self.target, self.peer])
+
+        result = residency.ensure_ready_in_scope(store, self.target, self.policy)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "no_load_command_configured")
+        peer = store.records[self.peer["id"]]
+        self.assertTrue(peer["healthy"])
+        self.assertTrue(peer["loaded"])
+        self.assertEqual(peer["state"], "ready")
 
 
 class AtomicLaunchControlCase(unittest.TestCase):
