@@ -21,7 +21,7 @@ from .fleet_sync import (
     sync_fleet,
 )
 from .ram import evaluate_ram_gate, macos_memory_status
-from .residency import ensure_ready, health_check, records_in_unload_scope, unload_record, warm_model
+from .residency import ensure_ready_in_scope, health_check, records_in_unload_scope, unload_record, warm_model
 from .onboard import OnboardEndpointError, apply_stub, render_human_report, run_onboard
 from .server import create_server
 from .state import StateStore
@@ -152,7 +152,7 @@ def cmd_model(args: argparse.Namespace) -> int:
         return 1
     policy = cfg.policies.get(record["id"]) or cfg.policies.get(record["provider"]) or cfg.policies["default"]
     if args.model_cmd == "load":
-        result = ensure_ready(record, policy)
+        result = ensure_ready_in_scope(store, record, policy)
         if result.get("ok"):
             store.update_model_payload(record["id"], healthy=True, loaded=True, state="ready", error=None, last_load_result=result)
     elif args.model_cmd == "unload":

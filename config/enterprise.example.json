@@ -499,6 +499,23 @@
         "BTL-3"
       ],
       "static_only": false
+    },
+    {
+      "allowed_models": [
+        "qwen38-27b-ad-iq2s",
+        "qwen38-27b-ad-iq3s"
+      ],
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18090/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "llama-qwen38",
+      "requires_auth": false,
+      "static_models": [
+        "qwen38-27b-ad-iq2s",
+        "qwen38-27b-ad-iq3s"
+      ],
+      "static_only": false
     }
   ],
   "fairness": {
@@ -680,7 +697,21 @@
     "glm52": "zai/glm-5.2",
     "k2.7code": "kimi-code/kimi-k2.7-code",
     "kimi2.7code": "kimi-code/kimi-k2.7-code",
-    "kimi27code": "kimi-code/kimi-k2.7-code"
+    "kimi27code": "kimi-code/kimi-k2.7-code",
+    "qwen38/atomic-iq2s": {
+      "description": "Experimental text-only Atomic Qwen3.8-27B AD-IQ2_S capacity canary; derivative license caveat pending.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 1,
+      "target": "llama-qwen38/qwen38-27b-ad-iq2s"
+    },
+    "qwen38/atomic-iq3s": {
+      "description": "Experimental text-only Atomic Qwen3.8-27B AD-IQ3_S compact route; derivative license caveat pending.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 1,
+      "target": "llama-qwen38/qwen38-27b-ad-iq3s"
+    }
   },
   "model_roots": [
     "/Users/enterprise/models",
@@ -883,6 +914,106 @@
       "max_concurrent_requests": 10,
       "max_output_tokens": 32768,
       "warmup_timeout_seconds": 120
+    },
+    "llama-qwen38/qwen38-27b-ad-iq2s": {
+      "benchmark_eligible": false,
+      "context_window": 8192,
+      "default_max_tokens": 1024,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 600,
+      "idle_ttl_seconds": 600,
+      "keep_resident": false,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "ai.enterprise.llama-qwen38-iq2s",
+        "--endpoint",
+        "http://127.0.0.1:18090/v1",
+        "--model",
+        "qwen38-27b-ad-iq2s",
+        "--port",
+        "18090",
+        "--exclusive-label",
+        "ai.enterprise.llama-qwen38-iq2s",
+        "--exclusive-label",
+        "ai.enterprise.llama-qwen38-iq3s",
+        "--timeout",
+        "600"
+      ],
+      "load_timeout_seconds": 900,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 4096,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 17.377,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "ai.enterprise.llama-qwen38-iq2s",
+        "--endpoint",
+        "http://127.0.0.1:18090/v1",
+        "--model",
+        "qwen38-27b-ad-iq2s",
+        "--port",
+        "18090",
+        "--timeout",
+        "60"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Reply exactly: MC1306_CITADEL_WARMUP_OK",
+      "warmup_timeout_seconds": 600
+    },
+    "llama-qwen38/qwen38-27b-ad-iq3s": {
+      "benchmark_eligible": false,
+      "context_window": 8192,
+      "default_max_tokens": 1024,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 600,
+      "idle_ttl_seconds": 600,
+      "keep_resident": false,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "ai.enterprise.llama-qwen38-iq3s",
+        "--endpoint",
+        "http://127.0.0.1:18090/v1",
+        "--model",
+        "qwen38-27b-ad-iq3s",
+        "--port",
+        "18090",
+        "--exclusive-label",
+        "ai.enterprise.llama-qwen38-iq2s",
+        "--exclusive-label",
+        "ai.enterprise.llama-qwen38-iq3s",
+        "--timeout",
+        "600"
+      ],
+      "load_timeout_seconds": 900,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 4096,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 19.888,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "ai.enterprise.llama-qwen38-iq3s",
+        "--endpoint",
+        "http://127.0.0.1:18090/v1",
+        "--model",
+        "qwen38-27b-ad-iq3s",
+        "--port",
+        "18090",
+        "--timeout",
+        "60"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Reply exactly: MC1306_CITADEL_WARMUP_OK",
+      "warmup_timeout_seconds": 600
     },
     "minimax": {
       "benchmark_eligible": false,

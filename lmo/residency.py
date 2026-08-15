@@ -90,6 +90,58 @@ def records_in_unload_scope(catalog: list[dict[str, Any]], record: dict[str, Any
     return [record]
 
 
+def prepare_load_scope(store: Any, catalog: list[dict[str, Any]], record: dict[str, Any], policy: Policy) -> dict[str, Any]:
+    """Fail closed on active peers, then make a shared endpoint cold before switching it."""
+    target_id = str(record.get("id") or "")
+    scoped_records = records_in_unload_scope(catalog, record, policy)
+    conflicts = [
+        {
+            "model_id": str(peer.get("id") or ""),
+            "active_requests": int(peer.get("active_requests", 0) or 0),
+        }
+        for peer in scoped_records
+        if str(peer.get("id") or "") != target_id and int(peer.get("active_requests", 0) or 0) > 0
+    ]
+    if conflicts:
+        return {
+            "ok": False,
+            "reason": "residency_scope_busy",
+            "target_model_id": target_id,
+            "conflicts": conflicts,
+        }
+
+    transitioned: list[str] = []
+    previous_peers: list[dict[str, Any]] = []
+    for peer in scoped_records:
+        peer_id = str(peer.get("id") or "")
+        if not peer_id or peer_id == target_id:
+            continue
+        previous_peers.append(
+            {
+                "model_id": peer_id,
+                "provider": peer.get("provider"),
+                "endpoint": peer.get("endpoint"),
+                "route_model": peer.get("route_model"),
+            }
+        )
+        store.update_model_payload(
+            peer_id,
+            healthy=False,
+            loaded=False,
+            state="cold",
+            error=None,
+            last_unload_reason=f"exclusive_scope_switch_to:{target_id}",
+        )
+        transitioned.append(peer_id)
+    return {
+        "ok": True,
+        "target_model_id": target_id,
+        "scope": unload_scope_key(record, policy)[0],
+        "transitioned_to_cold": transitioned,
+        "previous_peers": previous_peers,
+    }
+
+
 def unload_record(record: dict[str, Any], policy: Policy, *, reason: str = "manual") -> dict[str, Any]:
     if is_ollama_record(record):
         result = ollama_generate(record["endpoint"], record["route_model"], prompt="", keep_alive=0, timeout=policy.unload_timeout_seconds)
@@ -173,3 +225,37 @@ def ensure_ready(record: dict[str, Any], policy: Policy) -> dict[str, Any]:
     if not steps["warmup"].get("ok"):
         return {"ok": False, "stage": "warmup", "steps": steps}
     return {"ok": True, "stage": "ready", "steps": steps}
+
+
+def ensure_ready_in_scope(store: Any, record: dict[str, Any], policy: Policy) -> dict[str, Any]:
+    scope = prepare_load_scope(store, store.load_catalog(), record, policy)
+    if not scope.get("ok"):
+        return {"ok": False, "stage": "exclusive_scope", "scope": scope}
+    try:
+        result = ensure_ready(record, policy)
+    except Exception as exc:  # noqa: BLE001 - preserve scope state on operator command failures
+        result = {
+            "ok": False,
+            "stage": "load_exception",
+            "reason": f"{type(exc).__name__}: {exc}"[:1000],
+        }
+    result["exclusive_scope"] = scope
+    if result.get("ok"):
+        return result
+
+    reconciliation: list[dict[str, Any]] = []
+    for peer in scope.get("previous_peers", []):
+        probe = health_check(
+            str(peer.get("endpoint") or ""),
+            str(peer.get("route_model") or ""),
+            timeout=min(5.0, float(policy.health_timeout_seconds)),
+            provider=peer.get("provider"),
+        )
+        peer_id = str(peer.get("model_id") or "")
+        if probe.get("ok"):
+            store.update_model_payload(peer_id, healthy=True, loaded=True, state="ready", error=None, last_probe=probe)
+        else:
+            store.update_model_payload(peer_id, healthy=False, loaded=False, state="cold", last_probe=probe)
+        reconciliation.append({"model_id": peer_id, "restored_ready": bool(probe.get("ok")), "probe": probe})
+    result["exclusive_scope_reconciliation"] = reconciliation
+    return result

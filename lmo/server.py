@@ -19,7 +19,7 @@ from .auth import AuthCache
 from .config import CanaryConfig, Compat, EndpointConfig, LMOConfig, ModelAlias, Policy
 from .fleet_sync import parse_fleet_sync_config, read_latest_fleet_receipt
 from .ram import evaluate_ram_gate, macos_memory_status
-from .residency import ensure_ready, health_check, is_ollama_record, load_model, records_in_unload_scope, unload_record, unload_scope_key, warm_model
+from .residency import ensure_ready_in_scope, health_check, is_ollama_record, load_model, records_in_unload_scope, unload_record, unload_scope_key, warm_model
 from .state import StateStore
 
 
@@ -1201,6 +1201,30 @@ class LMOHandler(BaseHTTPRequestHandler):
     def _find_record(self, model_id: str) -> dict[str, Any] | None:
         return next((r for r in self.server.store.load_catalog() if r.get("id") == model_id or r.get("route_model") == model_id), None)
 
+    def _try_begin_request_guarded(
+        self,
+        record: dict[str, Any],
+        max_concurrent: int,
+        request: dict[str, Any],
+        fairness: dict[str, Any],
+        managed_residency: bool,
+    ) -> dict[str, Any]:
+        if not managed_residency:
+            return self.server.store.try_begin_request(record["id"], max_concurrent, request=request, fairness=fairness)
+        with self.server.load_lock:
+            fresh_record = self._find_record(record["id"])
+            if not fresh_record or not (
+                fresh_record.get("healthy")
+                and fresh_record.get("loaded")
+                and fresh_record.get("state") in {"ready", "idle", "busy"}
+            ):
+                return {
+                    "ok": False,
+                    "reason": "residency_changed",
+                    "model_id": record["id"],
+                }
+            return self.server.store.try_begin_request(record["id"], max_concurrent, request=request, fairness=fairness)
+
     def _resolve_model(self, model_id: str) -> tuple[dict[str, Any] | None, ModelAlias | None]:
         alias = self.server.config.model_aliases.get(model_id)
         target = alias.target if alias else model_id
@@ -1508,7 +1532,8 @@ class LMOHandler(BaseHTTPRequestHandler):
                 _json_response(self, 503, {"model_id": record["id"], "action": action, "result": {"ok": False, "stage": "ram_gate", "gate": gate}})
                 return
             with self.server.load_lock:
-                result = ensure_ready(record, policy)
+                fresh_record = self._find_record(record["id"]) or record
+                result = ensure_ready_in_scope(self.server.store, fresh_record, policy)
             if result.get("ok"):
                 self.server.store.update_model_payload(record["id"], healthy=True, loaded=True, state="ready", error=None, last_load_result=result)
         elif action == "unload":
@@ -1616,7 +1641,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 return
             with self.server.load_lock:
                 fresh_record = self._find_record(record["id"]) or record
-                result = ensure_ready(fresh_record, policy)
+                result = ensure_ready_in_scope(self.server.store, fresh_record, policy)
                 self.server.store.record_event("proxy_ensure_ready", {"model_id": record["id"], "result": result})
                 if not result.get("ok"):
                     self.server.store.update_model_payload(record["id"], healthy=False, loaded=False, state="failed", error=json.dumps(result, sort_keys=True)[:1000], last_error_at=time.time())
@@ -1662,11 +1687,12 @@ class LMOHandler(BaseHTTPRequestHandler):
         begin_result: dict[str, Any] = {}
         while True:
             queue_attempts += 1
-            begin_result = self.server.store.try_begin_request(
-                record["id"],
+            begin_result = self._try_begin_request_guarded(
+                record,
                 effective_max_concurrent,
-                request=trace,
-                fairness=fairness,
+                trace,
+                fairness,
+                managed_cold_load,
             )
             if begin_result.get("ok"):
                 break
@@ -1677,6 +1703,16 @@ class LMOHandler(BaseHTTPRequestHandler):
         if queue_attempts > 1 or queue_wait_ms > 0:
             trace["queue_attempts"] = queue_attempts
             trace["queue_wait_ms"] = queue_wait_ms
+        if begin_result.get("reason") == "residency_changed":
+            trace.update({"status": 503, "ok": False, "error_type": "residency_changed", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _json_response(
+                self,
+                503,
+                {"error": {"type": "residency_changed", "model": requested, "stage": "exclusive_scope", "detail": begin_result, "retryable": True}},
+                headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+            )
+            return
         if not begin_result.get("ok"):
             fairness_reason = begin_result.get("reason") or ""
             is_fairness_reject = (
@@ -2216,6 +2252,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             0.05,
             _class_queue_seconds(fairness, str(trace["traffic_class"]), "queue_poll_seconds", 0.25),
         )
+        managed_cold_load = bool(policy.load_command) or is_ollama_record(record)
         if not (record.get("healthy") and record.get("loaded") and record.get("state") in {"ready", "idle", "busy"}):
             gate = evaluate_ram_gate(macos_memory_status(), self.server.config.ram_gate)
             if not gate.get("ok"):
@@ -2225,7 +2262,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 return
             with self.server.load_lock:
                 fresh_record = self._find_record(record["id"]) or record
-                result = ensure_ready(fresh_record, policy)
+                result = ensure_ready_in_scope(self.server.store, fresh_record, policy)
                 self.server.store.record_event("proxy_ensure_ready", {"model_id": record["id"], "result": result})
                 if not result.get("ok"):
                     self.server.store.update_model_payload(record["id"], healthy=False, loaded=False, state="failed", error=json.dumps(result, sort_keys=True)[:1000], last_error_at=time.time())
@@ -2271,11 +2308,12 @@ class LMOHandler(BaseHTTPRequestHandler):
         begin_result: dict[str, Any] = {}
         while True:
             queue_attempts += 1
-            begin_result = self.server.store.try_begin_request(
-                record["id"],
+            begin_result = self._try_begin_request_guarded(
+                record,
                 effective_max_concurrent,
-                request=trace,
-                fairness=fairness,
+                trace,
+                fairness,
+                managed_cold_load,
             )
             if begin_result.get("ok"):
                 break
@@ -2286,6 +2324,16 @@ class LMOHandler(BaseHTTPRequestHandler):
         if queue_attempts > 1 or queue_wait_ms > 0:
             trace["queue_attempts"] = queue_attempts
             trace["queue_wait_ms"] = queue_wait_ms
+        if begin_result.get("reason") == "residency_changed":
+            trace.update({"status": 503, "ok": False, "error_type": "residency_changed", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _json_response(
+                self,
+                503,
+                {"error": {"type": "residency_changed", "model": requested, "stage": "exclusive_scope", "detail": begin_result, "retryable": True}},
+                headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+            )
+            return
         if not begin_result.get("ok"):
             fairness_reason = begin_result.get("reason") or ""
             is_fairness_reject = (
