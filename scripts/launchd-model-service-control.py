@@ -124,12 +124,10 @@ def endpoint_healthy(endpoint: str, route_model: str, timeout: float = 5.0) -> d
 def _model_alias_match(expected: str, discovered: str) -> bool:
     expected_name = str(expected).rstrip("/").rsplit("/", 1)[-1]
     discovered_name = str(discovered).rstrip("/").rsplit("/", 1)[-1]
-    if expected_name == discovered_name:
-        return True
     # Some MLX servers list local snapshot/cache paths while callers route by
-    # repo id. Treat matching final repo/model names as a health signal, not a
-    # catalog rewrite.
-    return bool(expected_name and discovered_name and expected_name in discovered_name)
+    # repo id. Match only the exact final repo/model name so a sibling or
+    # attacker-controlled superset cannot satisfy the health gate.
+    return bool(expected_name and discovered_name and expected_name == discovered_name)
 
 
 def wait_healthy(endpoint: str, route_model: str, timeout: float) -> dict[str, Any]:

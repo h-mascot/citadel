@@ -208,6 +208,11 @@ class AtomicLaunchControlCase(unittest.TestCase):
         self.assertFalse(ownership["ok"])
         self.assertEqual(ownership["reason"], "lease_metadata_missing")
 
+    def test_model_alias_match_accepts_only_exact_name_or_path_suffix(self) -> None:
+        expected = "org/qwen38-27b-ad-iq3s"
+        self.assertTrue(CONTROL._model_alias_match(expected, "/models/qwen38-27b-ad-iq3s"))
+        self.assertFalse(CONTROL._model_alias_match(expected, "qwen38-27b-ad-iq3s-other"))
+
     def test_healthy_unowned_endpoint_fails_closed(self) -> None:
         with (
             mock.patch.object(CONTROL, "endpoint_healthy", return_value={"ok": True, "models": ["qwen38-27b-ad-iq3s"]}),
