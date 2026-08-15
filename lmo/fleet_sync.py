@@ -405,7 +405,7 @@ def _run_python(target: FleetTarget, code: str, args: list[str], input_text: str
 _READ_CODE = """
 import pathlib, sys
 p=pathlib.Path(sys.argv[1]).expanduser()
-print(p.read_text())
+sys.stdout.write(p.read_text())
 """
 
 _WRITE_CODE = """
@@ -490,25 +490,32 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
                 paths.append(target.models_path)
             for path in paths:
                 original_text = read_target_file(target, path)
-                updated = merge_openclaw_provider(json.loads(original_text), provider_blocks, fallback_replacements=fleet.fallback_replacements)
+                original = json.loads(original_text)
+                updated = merge_openclaw_provider(original, provider_blocks, fallback_replacements=fleet.fallback_replacements)
                 rendered = render_json(updated)
                 file_receipt = {
                     "path": redacted_path(path),
                     "sha256_before": sha256_text(original_text),
                     "sha256_after_expected": sha256_text(rendered),
-                    "changed": sha256_text(original_text) != sha256_text(rendered),
+                    "changed": updated != original,
                     "model_count": len(records),
                     "provider_count": len(provider_blocks),
                     "bucket_counts": bucket_counts,
                 }
                 if not dry_run:
-                    backup_dir = str((fleet.backup_dir / target.id) if target.host == "local" and not target.ssh_host else Path(f"~/.citadel/backups/fleet-sync/{target.id}"))
-                    write_info = write_target_file(target, path, rendered, backup_dir)
+                    write_info: dict[str, Any] | None = None
+                    if file_receipt["changed"]:
+                        backup_dir = str((fleet.backup_dir / target.id) if target.host == "local" and not target.ssh_host else Path(f"~/.citadel/backups/fleet-sync/{target.id}"))
+                        write_info = write_target_file(target, path, rendered, backup_dir)
                     reread = read_target_file(target, path)
+                    try:
+                        verified = json.loads(reread) == updated
+                    except (TypeError, ValueError):
+                        verified = False
                     file_receipt.update({
                         "sha256_after": sha256_text(reread),
-                        "backup_path": redacted_path(write_info["backup_path"]),
-                        "verified": "citadel" in reread and fleet.proxy_base_url in reread,
+                        "backup_path": redacted_path(write_info["backup_path"]) if write_info else None,
+                        "verified": verified,
                     })
                 result["files"].append(file_receipt)
         elif target.kind == "hermes":
@@ -530,17 +537,23 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
                 "path": redacted_path(target.config_path),
                 "sha256_before": sha256_text(original_text),
                 "sha256_after_expected": sha256_text(rendered),
-                "changed": sha256_text(original_text) != sha256_text(rendered),
+                "changed": updated != parsed,
                 "model_count": len(provider["models"]),
             }
             if not dry_run:
-                backup_dir = str((fleet.backup_dir / target.id) if target.host == "local" and not target.ssh_host else Path(f"~/.citadel/backups/fleet-sync/{target.id}"))
-                write_info = write_target_file(target, target.config_path, rendered, backup_dir)
+                write_info = None
+                if file_receipt["changed"]:
+                    backup_dir = str((fleet.backup_dir / target.id) if target.host == "local" and not target.ssh_host else Path(f"~/.citadel/backups/fleet-sync/{target.id}"))
+                    write_info = write_target_file(target, target.config_path, rendered, backup_dir)
                 reread = read_target_file(target, target.config_path)
+                try:
+                    verified = yaml.safe_load(reread) == updated
+                except Exception:
+                    verified = False
                 file_receipt.update({
                     "sha256_after": sha256_text(reread),
-                    "backup_path": redacted_path(write_info["backup_path"]),
-                    "verified": "citadel" in reread and fleet.proxy_base_url in reread,
+                    "backup_path": redacted_path(write_info["backup_path"]) if write_info else None,
+                    "verified": verified,
                 })
             result["files"].append(file_receipt)
         else:
@@ -565,8 +578,13 @@ def sync_fleet(cfg: LMOConfig, fleet: FleetSyncConfig, *, dry_run: bool, receipt
     """Run the fleet sync. The same AuthCache is used for catalog discovery and
     gateway-health probe so a CLI process can show cache hits in its receipt."""
     cache = auth_cache or AuthCache()
-    records = [r.to_dict() for r in discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots, cache) if r.routeable]
-    records = _dedupe_records(records + alias_records_from_config(records, cfg))
+    routeable_records = [
+        r.to_dict()
+        for r in discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots, cache)
+        if r.routeable
+    ]
+    exposed_records = [r for r in routeable_records if r["expose_to_openclaw"]]
+    records = _dedupe_records(exposed_records + alias_records_from_config(routeable_records, cfg))
     health = gateway_health(fleet.health_url)
     receipt: dict[str, Any] = {
         "operation": "sync_fleet",

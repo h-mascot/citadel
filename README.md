@@ -27,7 +27,9 @@ Status: MVP vertical slice built from the Enterprise Local Model Orchestrator Su
 - Fleet sync:
   - `GET /admin/fleet-sync`
   - `citadel sync-fleet --dry-run|--no-dry-run`
-  - daily LaunchAgent `ai.enterprise.citadel.fleet-sync` syncs Citadel into Book/Hermes plus Enterprise/Ada/Spock/Scotty/Zora OpenClaw configs with backups and readback receipts
+  - `citadel model onboard <model-id> --apply --yes` immediately syncs the newly configured model and exposed aliases into configured fleet targets; incomplete propagation returns non-zero with a partial receipt
+  - LaunchAgent `ai.enterprise.citadel.fleet-sync` watches `config/enterprise.example.json`, retries every 600 seconds, and keeps the daily 04:20 sync as a backstop; idempotent no-ops preserve configs and backups
+  - sync mutates catalog/allowlist files directly and does not itself restart agent gateways; runtime adoption must be verified separately
 - Residency:
   - request active-count and `last_used_at` tracking
   - per-policy concurrency guard with `429 model_busy`
@@ -100,6 +102,14 @@ Fleet sync receipt:
 cat /Users/enterprise/.citadel/fleet-sync/latest.json
 launchctl print gui/$(id -u)/ai.enterprise.citadel.fleet-sync
 ```
+
+Onboarding and retry behavior:
+
+```bash
+python3 -m lmo --config config/enterprise.example.json model onboard <model-id> --apply --yes
+```
+
+The onboarding receipt includes `fleet_sync`. It is marked `skipped` with reason `no_fleet_sync_targets` for a generic config, `ok: true` after complete propagation, and `partial: true` with a non-zero exit when the Citadel config applied but a fleet target failed. The fleet-sync LaunchAgent also reacts to edits of `config/enterprise.example.json` and retries on a bounded 600-second interval; the daily 04:20 trigger remains a backstop. Fleet sync mutates catalog and allowlist files but does not itself restart agent gateways; runtime adoption must be verified separately.
 
 ## Test / gate
 

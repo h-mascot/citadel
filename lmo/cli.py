@@ -368,9 +368,49 @@ def cmd_model_onboard(args: argparse.Namespace) -> int:
         "backup_path": receipt.get("backup_path"),
         "config_path": receipt.get("config_path"),
         "error": receipt.get("error"),
+        "ok": bool(receipt.get("applied")),
     }
+    if receipt.get("applied"):
+        try:
+            applied_cfg = load_config(args.config)
+            fleet = parse_fleet_sync_config(applied_cfg.fleet_sync)
+            if not fleet.targets:
+                receipt_record["fleet_sync"] = {
+                    "status": "skipped",
+                    "reason": "no_fleet_sync_targets",
+                }
+            else:
+                try:
+                    fleet_receipt = sync_fleet(
+                        applied_cfg,
+                        fleet,
+                        dry_run=False,
+                        auth_cache=AuthCache(),
+                    )
+                except Exception as exc:  # noqa: BLE001 - preserve partial apply receipt
+                    fleet_receipt = {
+                        "operation": "sync_fleet",
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                receipt_record["fleet_sync"] = fleet_receipt
+                if fleet_receipt.get("ok") is not True:
+                    receipt_record["ok"] = False
+                    receipt_record["partial"] = True
+                    receipt_record["error"] = "fleet_sync_incomplete"
+        except Exception as exc:  # noqa: BLE001 - preserve partial apply receipt
+            receipt_record.update({
+                "ok": False,
+                "partial": True,
+                "error": "fleet_sync_incomplete",
+                "fleet_sync": {
+                    "status": "failed",
+                    "reason": "config_reload_failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            })
     print(json.dumps(receipt_record, indent=2, sort_keys=True))
-    return 0 if receipt.get("applied") else 1
+    return 0 if receipt_record["ok"] else 1
 
 
 def cmd_smoke(args: argparse.Namespace) -> int:

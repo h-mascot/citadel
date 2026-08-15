@@ -5,7 +5,9 @@ This directory contains a user-level launchd plist for running Citadel as a loca
 ## Files
 
 - `ai.enterprise.citadel.plist` — daemon template bound to Enterprise's Tailscale IP `100.104.229.62:18100` so Enterprise Caddy can reach it.
-- `ai.enterprise.citadel.fleet-sync.plist` — daily 04:20 fleet sync job that runs `citadel sync-fleet --no-dry-run` with health checks and receipts.
+- `ai.enterprise.citadel.fleet-sync.plist` — fleet sync job that runs `citadel sync-fleet --no-dry-run` on config edits, every 600 seconds while retrying unreachable targets, and daily at 04:20 as a backstop. Health checks, per-target partial results, readback hashes, and backups are recorded in the receipt.
+
+`citadel model onboard <model-id> --apply --yes` reloads the applied config and performs the same non-dry-run sync immediately when fleet targets are configured. A partial receipt and non-zero exit mean the Citadel config was applied but one or more agents still need propagation; retrying is safe because unchanged target files are read back without another write or backup. Fleet sync mutates catalog and allowlist files but does not itself restart agent gateways; runtime adoption must be verified separately.
 
 ## Install manually
 
@@ -29,6 +31,8 @@ launchctl print "gui/$(id -u)/ai.enterprise.citadel.fleet-sync"
 python3 -m lmo smoke --base-url http://100.104.229.62:18100
 cat /Users/enterprise/.citadel/fleet-sync/latest.json
 ```
+
+After editing `config/enterprise.example.json`, launchd notices the file through `WatchPaths`. The 600-second interval retries transiently unreachable hosts, and the daily calendar trigger remains the recovery backstop. Inspect `targets`, `files`, `changed`, `sha256_after`, and `backup_path` in the receipt to distinguish a no-op, an applied update, and a partial fleet result.
 
 ## Uninstall
 
