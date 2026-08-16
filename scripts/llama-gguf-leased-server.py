@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import datetime as _datetime
 import fcntl
 import hashlib
@@ -11,6 +12,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import signal
 import socket
 import stat
@@ -120,9 +122,27 @@ def _validate_loopback_host(host: str) -> str:
 
 
 def _validate_lease_name(lease_name: str) -> str:
-    if not lease_name or lease_name in {".", ".."} or Path(lease_name).name != lease_name:
-        raise PrelaunchError("lease-name must be a single path component")
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", lease_name) is None:
+        raise PrelaunchError("lease-name must contain only ASCII letters, digits, dot, underscore, or hyphen")
     return lease_name
+
+
+def _clone_open_file(source_fd: int, pin_path: Path) -> None:
+    directory_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0)
+    directory_fd = os.open(pin_path.parent, directory_flags)
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        try:
+            clone = libc.fclonefileat
+        except AttributeError as exc:
+            raise PrelaunchError("model snapshot creation requires fclonefileat") from exc
+        clone.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+        clone.restype = ctypes.c_int
+        if clone(source_fd, directory_fd, os.fsencode(pin_path.name), 0) != 0:
+            error_number = ctypes.get_errno()
+            raise PrelaunchError(f"model snapshot creation failed: {os.strerror(error_number)}")
+    finally:
+        os.close(directory_fd)
 
 
 def _validate_artifact(args: argparse.Namespace, state_dir: Path, lease_id: str) -> tuple[dict[str, Any], Any, Path]:
@@ -151,38 +171,41 @@ def _validate_artifact(args: argparse.Namespace, state_dir: Path, lease_id: str)
         actual_bytes = source_stat.st_size
         if actual_bytes != args.expected_bytes:
             raise PrelaunchError("model byte count does not match expected-bytes")
-        digest = hashlib.sha256()
-        try:
-            fcntl.fcntl(source_stream.fileno(), fcntl.F_NOCACHE, 1)
-        except (AttributeError, OSError, ValueError):
-            pass
-        for block in iter(lambda: source_stream.read(1024 * 1024), b""):
-            digest.update(block)
-        actual_sha = digest.hexdigest()
-        if actual_sha != expected_sha:
-            raise PrelaunchError("model SHA-256 does not match expected-sha256")
-        final_stat = os.fstat(source_stream.fileno())
-        if (final_stat.st_dev, final_stat.st_ino, final_stat.st_size) != (
-            source_stat.st_dev,
-            source_stat.st_ino,
-            source_stat.st_size,
-        ):
-            raise PrelaunchError("model changed while being hashed")
-
         pin_path = state_dir / f".{args.lease_name}.{lease_id}.model.pin"
         try:
-            os.link(model_path, pin_path, follow_symlinks=False)
+            _clone_open_file(source_stream.fileno(), pin_path)
         except (OSError, ValueError) as exc:
             raise PrelaunchError("model pin creation failed") from exc
+        pin_stream: Any | None = None
         try:
-            pin_stat = os.stat(pin_path, follow_symlinks=False)
-            if not stat.S_ISREG(pin_stat.st_mode) or (
+            pin_fd = os.open(pin_path, open_flags)
+            pin_stream = os.fdopen(pin_fd, "rb")
+            pin_stat = os.fstat(pin_stream.fileno())
+            if not stat.S_ISREG(pin_stat.st_mode) or pin_stat.st_size != source_stat.st_size:
+                raise PrelaunchError("model pin does not match hashed model")
+            if (pin_stat.st_dev, pin_stat.st_ino) == (source_stat.st_dev, source_stat.st_ino):
+                raise PrelaunchError("model pin must be a separate copy-on-write snapshot")
+            os.fchmod(pin_stream.fileno(), 0o400)
+            digest = hashlib.sha256()
+            try:
+                fcntl.fcntl(pin_stream.fileno(), fcntl.F_NOCACHE, 1)
+            except (AttributeError, OSError, ValueError):
+                pass
+            for block in iter(lambda: pin_stream.read(1024 * 1024), b""):
+                digest.update(block)
+            actual_sha = digest.hexdigest()
+            if actual_sha != expected_sha:
+                raise PrelaunchError("model SHA-256 does not match expected-sha256")
+            final_stat = os.fstat(pin_stream.fileno())
+            if (final_stat.st_dev, final_stat.st_ino, final_stat.st_size) != (
                 pin_stat.st_dev,
                 pin_stat.st_ino,
                 pin_stat.st_size,
-            ) != (source_stat.st_dev, source_stat.st_ino, source_stat.st_size):
-                raise PrelaunchError("model pin does not match hashed model")
+            ):
+                raise PrelaunchError("model snapshot changed while being hashed")
         except BaseException:
+            if pin_stream is not None:
+                pin_stream.close()
             try:
                 pin_path.unlink()
             except FileNotFoundError:
@@ -195,9 +218,11 @@ def _validate_artifact(args: argparse.Namespace, state_dir: Path, lease_id: str)
             "actual_bytes": actual_bytes,
             "expected_sha256": expected_sha,
             "actual_sha256": actual_sha,
-            "device": source_stat.st_dev,
-            "inode": source_stat.st_ino,
-        }, source_stream, pin_path
+            "device": pin_stat.st_dev,
+            "inode": pin_stat.st_ino,
+            "source_device": source_stat.st_dev,
+            "source_inode": source_stat.st_ino,
+        }, pin_stream, pin_path
     except BaseException:
         source_stream.close()
         raise
