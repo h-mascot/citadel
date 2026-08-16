@@ -328,6 +328,23 @@ class AtomicRegistrationContractCase(unittest.TestCase):
             self.assertEqual(policy["unload_scope"], "endpoint")
             self.assertEqual(policy["max_resident_models"], 1)
 
+    def test_load_commands_match_iq2_and_iq3_load_budgets(self) -> None:
+        config = json.loads((ROOT / "config" / "enterprise.example.json").read_text())
+        policies = {
+            name.rsplit("/", 1)[-1]: policy
+            for name, policy in config["policies"].items()
+            if name.startswith("llama-qwen38/")
+        }
+
+        def command_timeout(policy: dict) -> str:
+            command = policy["load_command"]
+            return command[command.index("--timeout") + 1]
+
+        self.assertEqual(command_timeout(policies["qwen38-27b-ad-iq2s"]), "600")
+        self.assertEqual(command_timeout(policies["qwen38-27b-ad-iq3s"]), "900")
+        self.assertEqual(policies["qwen38-27b-ad-iq2s"]["load_timeout_seconds"], 900)
+        self.assertEqual(policies["qwen38-27b-ad-iq3s"]["load_timeout_seconds"], 900)
+
     def test_launchagents_share_one_artifact_verified_lease(self) -> None:
         lease_names = set()
         ports = set()

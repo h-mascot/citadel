@@ -989,7 +989,7 @@
         "--exclusive-label",
         "ai.enterprise.llama-qwen38-iq3s",
         "--timeout",
-        "600"
+        "900"
       ],
       "load_timeout_seconds": 900,
       "max_concurrent_requests": 1,
