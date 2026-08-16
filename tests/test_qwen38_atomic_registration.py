@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 import plistlib
+import stat
 import subprocess
 import threading
 import unittest
@@ -335,6 +336,8 @@ class AtomicRegistrationContractCase(unittest.TestCase):
             with path.open("rb") as stream:
                 plist = plistlib.load(stream)
             argv = [str(value) for value in plist["ProgramArguments"]]
+            wrapper = ROOT / "scripts" / Path(argv[0]).name
+            self.assertTrue(wrapper.stat().st_mode & stat.S_IXUSR, f"{wrapper} must be executable by owner")
             self.assertEqual(plist["Label"], expected["label"])
             self.assertFalse(plist["KeepAlive"])
             self.assertFalse(plist["RunAtLoad"])
