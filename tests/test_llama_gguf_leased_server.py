@@ -32,7 +32,7 @@ class _StatusHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *_args):
+    def log_message(self, format, *args):
         return
 
 
@@ -199,16 +199,17 @@ class LlamaGGUFLeasedServerCase(unittest.TestCase):
             argv = ast.literal_eval(self.log.read_text().splitlines()[0])
             pinned_model = Path(argv[argv.index("--model") + 1])
             original_inode = self.model.stat().st_ino
+            pinned_inode = pinned_model.stat().st_ino
             original_bytes = self.model.read_bytes()
             self.assertEqual(pinned_model.parent, self.root / "leases")
             self.assertNotEqual(pinned_model, self.model)
-            self.assertEqual(pinned_model.stat().st_ino, original_inode)
+            self.assertNotEqual(pinned_inode, original_inode)
             self.assertEqual(pinned_model.read_bytes(), original_bytes)
             replacement = self.root / "replacement.gguf"
             replacement.write_bytes(b"replaced model fixture")
             os.replace(replacement, self.model)
             self.assertEqual(self.model.read_bytes(), b"replaced model fixture")
-            self.assertEqual(pinned_model.stat().st_ino, original_inode)
+            self.assertEqual(pinned_model.stat().st_ino, pinned_inode)
             self.assertEqual(pinned_model.read_bytes(), original_bytes)
             self.assertEqual(
                 argv,
@@ -253,6 +254,38 @@ class LlamaGGUFLeasedServerCase(unittest.TestCase):
             self.assertNotIn("--spec-type", argv)
         finally:
             self._stop_wrapper(process)
+
+    def test_pinned_model_is_immutable_snapshot_of_validated_bytes(self):
+        process = self._start_wrapper()
+        try:
+            argv = ast.literal_eval(self.log.read_text().splitlines()[0])
+            pinned_model = Path(argv[argv.index("--model") + 1])
+            original_bytes = self.model.read_bytes()
+            self.model.write_bytes(b"X" * len(original_bytes))
+            self.assertNotEqual(self.model.read_bytes(), original_bytes)
+            self.assertEqual(pinned_model.read_bytes(), original_bytes)
+            self.assertNotEqual(pinned_model.stat().st_ino, self.model.stat().st_ino)
+        finally:
+            self._stop_wrapper(process)
+
+    def test_glob_lease_name_cannot_delete_unrelated_pin(self):
+        state_dir = self.root / "leases"
+        state_dir.mkdir()
+        unrelated_pin = state_dir / ".other.dead.model.pin"
+        unrelated_pin.write_bytes(b"unrelated")
+        args = self._wrapper_args()
+        args[args.index("--lease-name") + 1] = "*"
+        args[args.index("--model-path") + 1] = str(self.root / "missing.gguf")
+        result = subprocess.run(
+            args,
+            env={**os.environ, "FAKE_CHILD_LOG": str(self.log)},
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 64)
+        self.assertTrue(unrelated_pin.exists())
+        self.assertIn("lease-name", result.stderr)
 
     def test_ram_status_and_artifact_failures_start_no_child(self):
         cases = [
