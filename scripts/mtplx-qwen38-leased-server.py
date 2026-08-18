@@ -35,7 +35,17 @@ from typing import Any
 
 
 PRELAUNCH_EXIT = 64
-SHUTDOWN_TIMEOUT_SECONDS = 5.0
+# MTPLX 2.8.3's parent watchdog waits 5.0s after SIGTERM, then 0.5s after
+# SIGINT, then 1.0s after SIGKILL.  The wrapper and launchd must outlive it.
+MTPLX_2_8_3_TERMINATE_GRACE_SECONDS = 5.0
+MTPLX_2_8_3_INTERRUPT_GRACE_SECONDS = 0.5
+MTPLX_2_8_3_KILL_GRACE_SECONDS = 1.0
+MTPLX_2_8_3_MAX_SHUTDOWN_SECONDS = (
+    MTPLX_2_8_3_TERMINATE_GRACE_SECONDS
+    + MTPLX_2_8_3_INTERRUPT_GRACE_SECONDS
+    + MTPLX_2_8_3_KILL_GRACE_SECONDS
+)
+SHUTDOWN_TIMEOUT_SECONDS = 10.0
 MANIFEST_SCHEMA_VERSION = 1
 EXPECTED_REPOSITORY = "Youssofal/Qwen3.8-27B-MTPLX-Bare-Speed"
 EXPECTED_REVISION = "645e6c1d87ce8660879296562c358647e721f3cd"
@@ -407,6 +417,8 @@ def _install_signal_handlers(child_ref: dict[str, subprocess.Popen[bytes] | None
         if child is not None and child.poll() is None:
             try:
                 child.send_signal(signum)
+                if signal_state["forwarded_signal"] is None:
+                    signal_state["forwarded_signal"] = signum
             except ProcessLookupError:
                 pass
 
@@ -420,6 +432,16 @@ def _restore_signal_handlers(previous: dict[int, Any]) -> None:
         signal.signal(signum, handler)
 
 
+def _is_controlled_shutdown(
+    forwarded_signal: int | None,
+    child_rc: int | None,
+    fatal_error: str | None,
+) -> bool:
+    if forwarded_signal not in (signal.SIGTERM, signal.SIGINT) or fatal_error is not None:
+        return False
+    return child_rc in (0, 128 + forwarded_signal)
+
+
 def _release_receipt(
     last_path: Path,
     lease_id: str,
@@ -427,6 +449,8 @@ def _release_receipt(
     error: str | None,
     released_at: str,
     state: str | None = None,
+    shutdown_signal: int | None = None,
+    controlled_shutdown: bool = False,
 ) -> None:
     _atomic_json_write(
         last_path,
@@ -437,6 +461,8 @@ def _release_receipt(
             "child_return_code": child_rc,
             "error": error,
             "released_at": released_at,
+            "shutdown_signal": shutdown_signal,
+            "controlled_shutdown": controlled_shutdown,
         },
     )
 
@@ -455,7 +481,7 @@ def run(args: argparse.Namespace) -> int:
     last_path = state_dir / f"{args.lease_name}.last.json"
     lease_id = uuid.uuid4().hex
     child_ref: dict[str, subprocess.Popen[bytes] | None] = {"child": None}
-    signal_state: dict[str, int | None] = {"received": None}
+    signal_state: dict[str, int | None] = {"received": None, "forwarded_signal": None}
     previous_handlers: dict[int, Any] = {}
     lock_stream = lock_path.open("a+")
     acquired = False
@@ -465,6 +491,7 @@ def run(args: argparse.Namespace) -> int:
     fatal_error: str | None = None
     popen_attempted = False
     popen_failed = False
+    controlled_shutdown = False
     try:
         try:
             fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -511,7 +538,15 @@ def run(args: argparse.Namespace) -> int:
         _atomic_json_write(active_path, starting_payload)
         active_written = True
         popen_attempted = True
-        child = subprocess.Popen(argv, shell=False, close_fds=True, pass_fds=(lock_stream.fileno(),))
+        child_env = os.environ.copy()
+        child_env["MTPLX_APP_PARENT_PID"] = str(os.getpid())
+        child = subprocess.Popen(
+            argv,
+            env=child_env,
+            shell=False,
+            close_fds=True,
+            pass_fds=(lock_stream.fileno(),),
+        )
         child_ref["child"] = child
         child_started_at = _utc_now()
         starting_payload.update(
@@ -546,14 +581,21 @@ def run(args: argparse.Namespace) -> int:
                     error = cleanup_error
                 if fatal_error is None:
                     fatal_error = cleanup_error
+            controlled_shutdown = _is_controlled_shutdown(
+                signal_state["forwarded_signal"],
+                child_rc,
+                fatal_error,
+            )
             try:
                 _release_receipt(
                     last_path,
                     lease_id,
                     child_rc,
-                    error,
+                    None if controlled_shutdown else error,
                     _utc_now(),
-                    state="released" if popen_failed else None,
+                    state="released" if popen_failed or controlled_shutdown else None,
+                    shutdown_signal=signal_state["forwarded_signal"],
+                    controlled_shutdown=controlled_shutdown,
                 )
             except BaseException as exc:
                 receipt_error = _error_text(exc)
@@ -567,6 +609,8 @@ def run(args: argparse.Namespace) -> int:
         lock_stream.close()
     if fatal_error is not None:
         raise PrelaunchError(fatal_error)
+    if controlled_shutdown:
+        return 0
     return child_rc if child_rc is not None and child_rc >= 0 else 128 + abs(child_rc or 1)
 
 

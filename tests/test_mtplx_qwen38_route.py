@@ -131,6 +131,15 @@ class MtplxRouteContractCase(unittest.TestCase):
         self.assertEqual(argv[argv.index("--port") + 1], "18086")
         self.assertNotIn("/Users/enterprise/Library/LaunchAgents/ai.enterprise.mtplx-qwen38-fast.plist", [str(p) for p in ROOT.parents])
 
+    def test_shutdown_timeout_order_outlives_mtplx_watchdog_and_launchd(self):
+        with PLIST.open("rb") as stream:
+            plist = plistlib.load(stream)
+        self.assertGreater(
+            LAUNCHER.SHUTDOWN_TIMEOUT_SECONDS,
+            LAUNCHER.MTPLX_2_8_3_MAX_SHUTDOWN_SECONDS,
+        )
+        self.assertGreater(plist["ExitTimeOut"], LAUNCHER.SHUTDOWN_TIMEOUT_SECONDS)
+
 
 class MtplxLauncherCase(unittest.TestCase):
     FILES = {
@@ -178,18 +187,46 @@ class MtplxLauncherCase(unittest.TestCase):
             "files": manifest_files,
         }))
         self.child_log = self.root / "child.json"
+        self.child_env_log = self.root / "child-env.json"
+        self.grandchild_pid_log = self.root / "grandchild.pid"
         self.fake_server = self.root / "fake-mtplx.py"
         self.fake_server.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, signal, socket, sys\n"
             "with open(os.environ['FAKE_CHILD_LOG'], 'w', encoding='utf-8') as f: json.dump(sys.argv[1:], f)\n"
+            "with open(os.environ['FAKE_CHILD_ENV_LOG'], 'w', encoding='utf-8') as f: json.dump({'parent_pid': os.environ.get('MTPLX_APP_PARENT_PID')}, f)\n"
             "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
             "sock = socket.socket(); sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); sock.bind(('127.0.0.1', port)); sock.listen(1)\n"
-            "def stop(signum, frame): sock.close(); raise SystemExit(0)\n"
+            "def stop(signum, frame):\n"
+            "    sock.close()\n"
+            "    mode = os.environ.get('FAKE_CHILD_SIGNAL_EXIT', '0')\n"
+            "    if mode == '-11': os.kill(os.getpid(), signal.SIGSEGV)\n"
+            "    raise SystemExit(int(mode) if mode else 0)\n"
             "signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)\n"
+            "if os.environ.get('FAKE_CHILD_SPONTANEOUS_EXIT'):\n"
+            "    raise SystemExit(int(os.environ['FAKE_CHILD_SPONTANEOUS_EXIT']))\n"
             "signal.pause()\n"
         )
         self.fake_server.chmod(0o755)
+        self.slow_watchdog = self.root / "slow-watchdog.py"
+        self.slow_watchdog.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, signal, subprocess, sys\n"
+            "with open(os.environ['FAKE_CHILD_LOG'], 'w', encoding='utf-8') as f: f.write('slow-watchdog')\n"
+            "grandchild = subprocess.Popen([sys.executable, '-c', \"import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGINT, signal.SIG_IGN); signal.pause()\"])\n"
+            "with open(os.environ['FAKE_GRANDCHILD_PID_LOG'], 'w', encoding='utf-8') as f: f.write(str(grandchild.pid))\n"
+            "def stop(signum, frame):\n"
+            "    try: grandchild.terminate(); grandchild.wait(timeout=5.0)\n"
+            "    except subprocess.TimeoutExpired:\n"
+            "        try: grandchild.send_signal(signal.SIGINT); grandchild.wait(timeout=0.5)\n"
+            "        except subprocess.TimeoutExpired:\n"
+            "            try: grandchild.kill()\n"
+            "            except ProcessLookupError: pass\n"
+            "            grandchild.wait(timeout=1.0)\n"
+            "    raise SystemExit(128 + signum)\n"
+            "signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop); signal.pause()\n"
+        )
+        self.slow_watchdog.chmod(0o755)
         self.status = ThreadingHTTPServer(("127.0.0.1", 0), _StatusHandler)
         self.status_thread = threading.Thread(target=self.status.serve_forever, daemon=True)
         self.status_thread.start()
@@ -268,10 +305,16 @@ class MtplxLauncherCase(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"path did not appear: {path}")
 
-    def start(self):
+    def start(self, *, child_signal_exit: str | None = None, server_bin: Path | None = None):
         process = subprocess.Popen(
-            self.args(),
-            env={**os.environ, "FAKE_CHILD_LOG": str(self.child_log)},
+            self.args(server_bin=server_bin),
+            env={
+                **os.environ,
+                "FAKE_CHILD_LOG": str(self.child_log),
+                "FAKE_CHILD_ENV_LOG": str(self.child_env_log),
+                "FAKE_GRANDCHILD_PID_LOG": str(self.grandchild_pid_log),
+                **({"FAKE_CHILD_SIGNAL_EXIT": child_signal_exit} if child_signal_exit else {}),
+            },
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -280,10 +323,123 @@ class MtplxLauncherCase(unittest.TestCase):
         self.wait_for(self.child_log)
         return process
 
+    def test_outer_shutdown_waits_for_slow_nested_watchdog_and_reaps_grandchild(self):
+        process = self.start(server_bin=self.slow_watchdog)
+        self.wait_for(self.grandchild_pid_log)
+        grandchild_pid = int(self.grandchild_pid_log.read_text())
+        try:
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(process.wait(timeout=9), 0)
+            process.communicate(timeout=1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(grandchild_pid, 0)
+            last = json.loads((self.root / "leases" / "fixture-mtplx.last.json").read_text())
+            self.assertEqual(last["child_return_code"], 143)
+            self.assertTrue(last["controlled_shutdown"])
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            try:
+                os.kill(grandchild_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate(timeout=1)
+
     def stop(self, process):
         process.terminate()
         process.wait(timeout=5)
         process.communicate(timeout=1)
+
+    def test_controlled_mtplx_mapped_exit_releases_same_lease_and_preserves_raw_rc(self):
+        sentinel = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+        process = self.start(child_signal_exit="143")
+        try:
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(process.wait(timeout=5), 0)
+            process.communicate(timeout=1)
+            self.assertFalse((self.root / "leases" / "fixture-mtplx.active.json").exists())
+            last = json.loads((self.root / "leases" / "fixture-mtplx.last.json").read_text())
+            self.assertEqual(last["state"], "released")
+            self.assertEqual(last["child_return_code"], 143)
+            self.assertEqual(last["shutdown_signal"], signal.SIGTERM)
+            self.assertTrue(last["controlled_shutdown"])
+            self.assertIsNone(sentinel.poll())
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            sentinel.terminate()
+            sentinel.wait(timeout=5)
+
+    def test_spontaneous_mapped_exit_143_remains_failed(self):
+        env = {
+            **os.environ,
+            "FAKE_CHILD_LOG": str(self.child_log),
+            "FAKE_CHILD_ENV_LOG": str(self.child_env_log),
+            "FAKE_CHILD_SPONTANEOUS_EXIT": "143",
+        }
+        result = subprocess.run(self.args(), env=env, text=True, capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        last = json.loads((self.root / "leases" / "fixture-mtplx.last.json").read_text())
+        self.assertEqual(last["state"], "failed")
+        self.assertEqual(last["child_return_code"], 143)
+        self.assertFalse(last.get("controlled_shutdown", False))
+
+    def test_wrapper_signal_with_sigsegv_child_remains_failed(self):
+        process = self.start(child_signal_exit="-11")
+        process.send_signal(signal.SIGTERM)
+        self.assertNotEqual(process.wait(timeout=5), 0)
+        process.communicate(timeout=1)
+        last = json.loads((self.root / "leases" / "fixture-mtplx.last.json").read_text())
+        self.assertEqual(last["state"], "failed")
+        self.assertEqual(last["child_return_code"], -11)
+        self.assertEqual(last["shutdown_signal"], signal.SIGTERM)
+        self.assertFalse(last.get("controlled_shutdown", False))
+
+    def test_controlled_shutdown_requires_signal_forwarding(self):
+        self.assertFalse(LAUNCHER._is_controlled_shutdown(None, 143, None))
+        self.assertFalse(LAUNCHER._is_controlled_shutdown(signal.SIGTERM, 130, None))
+        self.assertTrue(LAUNCHER._is_controlled_shutdown(signal.SIGTERM, 143, None))
+
+    def test_repeated_signal_cannot_relabel_first_forwarded_signal(self):
+        class Child:
+            def __init__(self):
+                self.running = True
+                self.sent = []
+
+            def poll(self):
+                return None if self.running else 0
+
+            def send_signal(self, signum):
+                self.sent.append(signum)
+                self.running = False
+
+        child = Child()
+        signal_state = {"received": None, "forwarded_signal": None}
+        installed = {}
+
+        def install(signum, handler):
+            installed[signum] = handler
+            return signal.SIG_DFL
+
+        with mock.patch.object(LAUNCHER.signal, "signal", side_effect=install):
+            LAUNCHER._install_signal_handlers({"child": child}, signal_state)
+        installed[signal.SIGTERM](signal.SIGTERM, None)
+        installed[signal.SIGINT](signal.SIGINT, None)
+
+        self.assertEqual(child.sent, [signal.SIGTERM])
+        self.assertEqual(signal_state["forwarded_signal"], signal.SIGTERM)
+        self.assertFalse(LAUNCHER._is_controlled_shutdown(signal_state["forwarded_signal"], 130, None))
+        self.assertTrue(LAUNCHER._is_controlled_shutdown(signal_state["forwarded_signal"], 143, None))
+
+    def test_popen_child_environment_names_this_wrapper_as_mtplx_parent(self):
+        process = self.start()
+        try:
+            child_environment = json.loads(self.child_env_log.read_text())
+            self.assertEqual(child_environment["parent_pid"], str(process.pid))
+        finally:
+            self.stop(process)
 
     def test_launcher_uses_exact_safe_mtplex_argv(self):
         process = self.start()

@@ -11,6 +11,8 @@
     <key>PYTHONUNBUFFERED</key>
     <string>1</string>
   </dict>
+  <key>ExitTimeOut</key>
+  <integer>15</integer>
   <key>KeepAlive</key>
   <false/>
   <key>Label</key>
