@@ -93,6 +93,21 @@
       ]
     },
     {
+      "allowed_models": [
+        "qwen3.8-27b-mtp-fast"
+      ],
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18086/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "mtplx-qwen38",
+      "requires_auth": false,
+      "static_models": [
+        "qwen3.8-27b-mtp-fast"
+      ],
+      "static_only": false
+    },
+    {
       "base_url": "http://127.0.0.1:11434/v1",
       "enabled": true,
       "kind": "ollama",
@@ -711,6 +726,13 @@
       "fail_closed": true,
       "max_concurrent_requests": 1,
       "target": "llama-qwen38/qwen38-27b-ad-iq3s"
+    },
+    "qwen38/mtp-fast": {
+      "description": "fastest credible usable MacBook route found; speed-optimized quant with quality tradeoff; on-demand.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 1,
+      "target": "mtplx-qwen38/qwen3.8-27b-mtp-fast"
     }
   },
   "model_roots": [
@@ -1014,6 +1036,54 @@
       "unload_timeout_seconds": 120,
       "warmup_prompt": "Reply exactly: MC1306_CITADEL_WARMUP_OK",
       "warmup_timeout_seconds": 600
+    },
+    "mtplx-qwen38/qwen3.8-27b-mtp-fast": {
+      "benchmark_eligible": false,
+      "context_window": 262144,
+      "default_max_tokens": 1024,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 600,
+      "keep_resident": false,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "ai.enterprise.mtplx-qwen38-fast",
+        "--endpoint",
+        "http://127.0.0.1:18086/v1",
+        "--model",
+        "qwen3.8-27b-mtp-fast",
+        "--port",
+        "18086",
+        "--exclusive-label",
+        "com.enterprise.mlx.agents-a1",
+        "--timeout",
+        "120"
+      ],
+      "load_timeout_seconds": 180,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 8192,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 16.0,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "ai.enterprise.mtplx-qwen38-fast",
+        "--endpoint",
+        "http://127.0.0.1:18086/v1",
+        "--model",
+        "qwen3.8-27b-mtp-fast",
+        "--port",
+        "18086",
+        "--timeout",
+        "60"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Reply exactly: CITADEL_QWEN38_MTP_FAST_WARMUP_OK",
+      "warmup_timeout_seconds": 120
     },
     "minimax": {
       "benchmark_eligible": false,

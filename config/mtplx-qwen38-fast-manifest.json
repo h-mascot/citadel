@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "repository": "Youssofal/Qwen3.8-27B-MTPLX-Bare-Speed",
+  "revision": "645e6c1d87ce8660879296562c358647e721f3cd",
+  "model_dir": "/Users/enterprise/.mtplx/models/Youssofal--Qwen3.8-27B-MTPLX-Bare-Speed",
+  "total_files": 17,
+  "total_bytes": 16924164062,
+  "files": [
+    {"path": ".gitattributes", "bytes": 1570, "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930"},
+    {"path": "README.md", "bytes": 3294, "sha256": "3bc36bbc5c1649ef6f823f578d4bd5f7e677106571a856ef354a1e7a589316a4"},
+    {"path": "chat_template.jinja", "bytes": 8952, "sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"},
+    {"path": "config.json", "bytes": 4514, "sha256": "6624ca7fe8015baec6da321276cf1d9840e1b24f6abb215ba24c1ab41883b605"},
+    {"path": "generation_config.json", "bytes": 202, "sha256": "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e"},
+    {"path": "model-00001-of-00003.safetensors", "bytes": 5328325648, "sha256": "075eac5fbba3951bc4870c1ac65d684c32e0abb24284201bd27f49df56735963"},
+    {"path": "model-00002-of-00003.safetensors", "bytes": 5354185130, "sha256": "6c99c446987a432beb1f6ef7d6fde6db02682f1ebe1a913760953140e0fa4e47"},
+    {"path": "model-00003-of-00003.safetensors", "bytes": 4450532735, "sha256": "0e267246064a1e635077dd05e22181f5eda44a1fa8a67dcf46c903f858bbe35b"},
+    {"path": "model-vision.safetensors", "bytes": 921497225, "sha256": "964bef26c740bdb6fe464b4c7c48840d4c952ea597c181c41cb131c65ea3c5d5"},
+    {"path": "model.safetensors.index.json", "bytes": 206923, "sha256": "37c5614e4236275ca06350376fd2e37af85322b8210ac4bf75fc84a2649642e1"},
+    {"path": "mtp.safetensors", "bytes": 849400403, "sha256": "4468f39621de68a19ffd0bcb2e2e2f352205def7436a625b3427e3752866c287"},
+    {"path": "mtplx_runtime.json", "bytes": 5838, "sha256": "6f6cdeba9b9a85ddf4a3ab1ba02d609c987c854adf70f3022d7a135a628f6a99"},
+    {"path": "preprocessor_config.json", "bytes": 390, "sha256": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"},
+    {"path": "processor_config.json", "bytes": 367, "sha256": "dcc7ce0121d6d1c514804e68e5673e04c239ad2547339ea6330289d272a748f8"},
+    {"path": "tokenizer.json", "bytes": 19989325, "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"},
+    {"path": "tokenizer_config.json", "bytes": 1161, "sha256": "95c557768e6b88a7128befc7bfd3c7de50e5d51af9b8b33a9f4dee0e04f99679"},
+    {"path": "video_preprocessor_config.json", "bytes": 385, "sha256": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"}
+  ]
+}
