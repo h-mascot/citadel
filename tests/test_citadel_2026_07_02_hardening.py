@@ -216,6 +216,63 @@ def test_f4_end_request_clears_throttle_gate():
     os.unlink(db)
 
 
+# --- Active request lease TTL -------------------------------------------------
+
+def test_active_request_ttl_expires_stale_leases_before_admission():
+    """try_begin_request must expire stale active_model_requests rows before
+    applying the concurrency gate. Otherwise a leaked row can hold a model in
+    `busy` forever until a manual reconcile or service restart.
+    """
+    from lmo.catalog import ModelRecord
+    from lmo.state import DEFAULT_ACTIVE_REQUEST_TTL_SECONDS, StateStore
+
+    db = tempfile.mktemp(suffix=".sqlite")
+    store = StateStore(db)
+    store.save_catalog([
+        ModelRecord(
+            id="test/m",
+            provider="test",
+            endpoint="http://x",
+            route_model="m",
+            configured=True,
+            routeable=True,
+            healthy=True,
+            loaded=True,
+            state="idle",
+            benchmark_eligible=False,
+            expose_to_openclaw=False,
+            checked_at=time.time(),
+        )
+    ])
+
+    first = store.try_begin_request("test/m", 1, request={"trace_id": "stale-one", "caller": "test"})
+    assert first.get("ok") is True, first
+    stale_started_at = time.time() - DEFAULT_ACTIVE_REQUEST_TTL_SECONDS - 10.0
+    stale_payload = {
+        "request_id": "stale-one",
+        "trace_id": "stale-one",
+        "model_id": "test/m",
+        "caller": "test",
+        "started_at": stale_started_at,
+    }
+    store.conn.execute(
+        "update active_model_requests set ts=?, payload=? where request_id=?",
+        (stale_started_at, json.dumps(stale_payload, sort_keys=True), "stale-one"),
+    )
+    store.conn.commit()
+
+    second = store.try_begin_request("test/m", 1, request={"trace_id": "fresh-two", "caller": "test"})
+    active_ids = [row.get("request_id") for row in store.active_requests()]
+    assert second.get("ok") is True, second
+    assert active_ids == ["fresh-two"], active_ids
+    model_payload = store.get_model("test/m")
+    assert model_payload is not None, "model payload missing after fresh admission"
+    assert model_payload.get("active_requests") == 1
+    print("  TTL stale active lease expired before concurrency admission — PASS")
+
+    os.unlink(db)
+
+
 # --- Runner ------------------------------------------------------------------
 
 if __name__ == "__main__":
@@ -226,6 +283,7 @@ if __name__ == "__main__":
         test_f3_clamp_instead_of_warning,
         test_f4_record_429_exp_backoff,
         test_f4_end_request_clears_throttle_gate,
+        test_active_request_ttl_expires_stale_leases_before_admission,
     ]
     print(f"Running {len(tests)} regression tests for the 2026-07-02 Citadel hardening fixes:\n")
     n_pass = 0

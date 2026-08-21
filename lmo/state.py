@@ -485,7 +485,7 @@ class StateStore:
             payload = self._existing_payload(model_id)
             if not payload:
                 return {"ok": False, "reason": "model_not_found"}
-            self.reconcile_active_requests(model_id, max_age_seconds=0)
+            self.reconcile_active_requests(model_id)
             payload = self._existing_payload(model_id)
             if not payload:
                 return {"ok": False, "reason": "model_not_found"}
