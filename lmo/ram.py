@@ -29,10 +29,16 @@ def macos_memory_status() -> dict[str, Any]:
             num = re.sub(r"[^0-9]", "", raw)
             if num:
                 pages[key.strip()] = int(num)
-        free_pages = pages.get("Pages free", 0) + pages.get("Pages speculative", 0)
+        immediately_free_pages = pages.get("Pages free", 0) + pages.get("Pages speculative", 0)
+        inactive_pages = pages.get("Pages inactive", 0)
+        purgeable_pages = pages.get("Pages purgeable", 0)
+        reclaimable_pages = immediately_free_pages + inactive_pages + purgeable_pages
         compressed_pages = pages.get("Pages occupied by compressor", 0)
         result["page_size"] = page_size
-        result["free_gb"] = round(free_pages * page_size / 1024**3, 3)
+        result["free_gb"] = round(reclaimable_pages * page_size / 1024**3, 3)
+        result["immediate_free_gb"] = round(immediately_free_pages * page_size / 1024**3, 3)
+        result["inactive_gb"] = round(inactive_pages * page_size / 1024**3, 3)
+        result["purgeable_gb"] = round(purgeable_pages * page_size / 1024**3, 3)
         result["compressor_gb"] = round(compressed_pages * page_size / 1024**3, 3)
     except Exception as exc:  # noqa: BLE001 - diagnostic surface
         result["ok"] = False
