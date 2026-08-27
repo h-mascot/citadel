@@ -291,7 +291,7 @@ run_chat_smoke() {
   local request response
   request="$($PYTHON_BIN -c '
 import json, sys
-print(json.dumps({"model": sys.argv[1], "messages": [{"role": "user", "content": "Reply with exactly: CITADEL_DEPLOY_OK"}], "max_tokens": 20}))
+print(json.dumps({"model": sys.argv[1], "messages": [{"role": "user", "content": "Reply with exactly: CITADEL_DEPLOY_OK"}], "max_tokens": 64, "thinking": {"type": "disabled"}}))
 ' "$SMOKE_MODEL")"
   response="$(curl -fsS --max-time 90 -X POST "$BASE_URL/v1/chat/completions" -H 'Content-Type: application/json' --data "$request")" || die "chat smoke request failed for model $SMOKE_MODEL"
   printf '%s' "$response" | "$PYTHON_BIN" -c '

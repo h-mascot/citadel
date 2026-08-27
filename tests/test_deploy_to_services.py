@@ -20,6 +20,9 @@ class DeployToServicesCliTests(unittest.TestCase):
         for command in ("promote", "rollback", "status"):
             self.assertIn(command, result.stdout)
 
+    def test_chat_smoke_disables_reasoning_for_visible_output(self):
+        self.assertIn('"thinking": {"type": "disabled"}', SCRIPT.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
