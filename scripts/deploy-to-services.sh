@@ -249,6 +249,10 @@ switch_app_to() {
   local link_tmp="$SERVICE_ROOT/.app.next.$$"
   [[ ! -e "$link_tmp" && ! -L "$link_tmp" ]] || die "temporary app link exists: $link_tmp"
   ln -s "$target" "$link_tmp"
+  if [[ -L "$APP_DIR" ]]; then
+    APP_CHANGED=1
+    unlink "$APP_DIR"
+  fi
   mv -f "$link_tmp" "$APP_DIR"
   APP_CHANGED=1
 }
