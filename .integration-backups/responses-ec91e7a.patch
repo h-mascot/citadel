@@ -1,0 +1,709 @@
+diff --git a/lmo/server.py b/lmo/server.py
+index 7e19823..abf186b 100644
+--- a/lmo/server.py
++++ b/lmo/server.py
+@@ -1435,6 +1435,9 @@ class LMOHandler(BaseHTTPRequestHandler):
+             if path == "/v1/messages":
+                 self._proxy_completion("messages", inbound="anthropic")
+                 return
++            if path == "/v1/responses":
++                self._proxy_responses()
++                return
+             _json_response(self, 404, {"error": "not_found", "path": path})
+         except BodyReadError as exc:
+             # Fable 5 hardening (2026-06-17): record a trace + emit Citadel
+@@ -2120,6 +2123,317 @@ class LMOHandler(BaseHTTPRequestHandler):
+             self._save_trace(trace)
+ 
+ 
++    def _proxy_responses(self) -> None:
++        """Inbound /v1/responses passthrough (OpenAI Responses API).
++
++        Codex CLI 0.145+ requires wire_api="responses" for custom providers,
++        sending POST {base_url}/responses. This route accepts Responses-format
++        requests, verifies the resolved model's endpoint kind is
++        openai-responses or azure-openai-responses, then forwards the body
++        verbatim (model rewritten to route_model) to {endpoint}/responses and
++        relays the upstream response — including SSE streams — untouched.
++
++        Mirrors the proven /v1/messages Anthropic passthrough (commit 84f6355).
++        """
++        body = self._read_body()
++        requested = str(body.get("model") or "")
++        trace = self._trace_context("/v1/responses", body)
++        trace["inbound_dialect"] = "responses"
++        started = time.time()
++        record, alias = self._resolve_model(requested)
++        trace["alias_target"] = alias.target if alias else None
++        if not record or not record.get("routeable"):
++            trace.update({"status": 404, "ok": False, "error_type": "model_not_routeable", "latency_ms": int((time.time() - started) * 1000)})
++            self._save_trace(trace)
++            _json_response(self, 404, {"error": {"type": "model_not_routeable", "model": requested, "stage": "route"}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
++            return
++        # Kind gate: only openai-responses / azure-openai-responses upstreams
++        # speak the Responses dialect. Other kinds were rejected.
++        responses_endpoint = self._endpoint_for(record)
++        responses_kind = (responses_endpoint.kind if responses_endpoint else "openai").lower()
++        if responses_kind not in {"openai-responses", "azure-openai-responses"}:
++            trace.update({"status": 400, "ok": False, "error_type": "unsupported_inbound_translation", "latency_ms": int((time.time() - started) * 1000)})
++            self._save_trace(trace)
++            _json_response(
++                self,
++                400,
++                {
++                    "error": {
++                        "type": "invalid_request_error",
++                        "message": (
++                            f"model '{requested}' is served by a '{responses_kind}' upstream; "
++                            "/v1/responses only routes to openai-responses or azure-openai-responses upstreams. "
++                            "Use /v1/chat/completions for this model."
++                        ),
++                    }
++                },
++                headers={"X-Citadel-Trace-Id": trace["trace_id"]},
++            )
++            return
++        trace.update({"model_resolved": record["id"], "upstream_model": record.get("route_model")})
++        policy = self._policy_for(record)
++        body, token_warnings = _apply_policy_token_defaults(body, record, policy)
++        if token_warnings:
++            trace["token_budget_warnings"] = token_warnings
++            trace["max_tokens_effective"] = body.get("max_tokens")
++            try:
++                self.server.store.record_event(
++                    "token_budget_warning",
++                    {
++                        "trace_id": trace["trace_id"],
++                        "model": requested,
++                        "warnings": token_warnings,
++                        "max_tokens_effective": body.get("max_tokens"),
++                    },
++                )
++            except Exception:
++                pass
++        effective_max_concurrent = _effective_max_concurrent(
++            policy.max_concurrent_requests,
++            alias,
++            self.server.config.concurrency_floor,
++        )
++        trace["max_concurrent_requests"] = effective_max_concurrent
++        fairness = _fairness_for_model(self.server.config, requested, record, alias)
++        trace["traffic_class"] = _traffic_class_from_trace(trace)
++        trace["caller_group"] = _caller_group_from_trace(trace)
++        queue_timeout_seconds = max(
++            0.0,
++            _class_queue_seconds(fairness, str(trace["traffic_class"]), "queue_timeout_seconds", 0.0),
++        )
++        queue_poll_seconds = max(
++            0.05,
++            _class_queue_seconds(fairness, str(trace["traffic_class"]), "queue_poll_seconds", 0.25),
++        )
++        if not (record.get("healthy") and record.get("loaded") and record.get("state") in {"ready", "idle", "busy"}):
++            gate = evaluate_ram_gate(macos_memory_status(), self.server.config.ram_gate)
++            if not gate.get("ok"):
++                trace.update({"status": 503, "ok": False, "error_type": "ram_gate_blocked", "latency_ms": int((time.time() - started) * 1000)})
++                self._save_trace(trace)
++                _json_response(self, 503, {"error": {"type": "ram_gate_blocked", "model": requested, "stage": "ram_gate", "detail": gate, "retryable": True}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
++                return
++            with self.server.load_lock:
++                fresh_record = self._find_record(record["id"]) or record
++                result = ensure_ready(fresh_record, policy)
++                self.server.store.record_event("proxy_ensure_ready", {"model_id": record["id"], "result": result})
++                if not result.get("ok"):
++                    self.server.store.update_model_payload(record["id"], healthy=False, loaded=False, state="failed", error=json.dumps(result, sort_keys=True)[:1000], last_error_at=time.time())
++                    trace.update({"status": 503, "ok": False, "error_type": "local_model_unavailable", "latency_ms": int((time.time() - started) * 1000)})
++                    self._save_trace(trace)
++                    _json_response(self, 503, {"error": {"type": "local_model_unavailable", "model": requested, "stage": result.get("stage"), "detail": result, "retryable": True}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
++                    return
++                self.server.store.update_model_payload(record["id"], healthy=True, loaded=True, state="ready", error=None, last_load_result=result)
++                record = self._find_record(record["id"]) or record
++        throttle_gate = self.server.store.evaluate_throttle_gate(
++            record["id"],
++            self.server.config.storm_429_threshold,
++            self.server.config.storm_cooldown_seconds,
++            window_seconds=self.server.config.storm_429_window_seconds,
++        )
++        if throttle_gate.get("throttled"):
++            retry_after_ms = int(float(throttle_gate.get("retry_after_seconds") or 0.0) * 1000)
++            trace.update({"status": 503, "ok": False, "error_type": "model_throttled", "latency_ms": int((time.time() - started) * 1000)})
++            self._save_trace(trace)
++            _write_classified_error(
++                self,
++                {
++                    "status": 503,
++                    "error_type": "model_throttled",
++                    "retryable": True,
++                    "retry_after_ms": retry_after_ms,
++                    "hint": "recent 429 storm detected; backing off this model briefly to let the upstream drain",
++                    "upstream_status": 429,
++                },
++                model=requested,
++                trace_id=trace["trace_id"],
++                stage="throttle_gate",
++                extra={
++                    "recent_429_count": int(throttle_gate.get("recent_429_count") or 0),
++                    "max_concurrent_requests": effective_max_concurrent,
++                    "available_concurrency": max(0, effective_max_concurrent - int(record.get("active_requests", 0) or 0)),
++                },
++            )
++            return
++        queue_started = time.time()
++        queue_attempts = 0
++        queue_deadline = queue_started + queue_timeout_seconds
++        begin_result: dict[str, Any] = {}
++        while True:
++            queue_attempts += 1
++            begin_result = self.server.store.try_begin_request(
++                record["id"],
++                effective_max_concurrent,
++                request=trace,
++                fairness=fairness,
++            )
++            if begin_result.get("ok"):
++                break
++            if queue_timeout_seconds <= 0 or time.time() >= queue_deadline:
++                break
++            time.sleep(min(queue_poll_seconds, max(0.0, queue_deadline - time.time())))
++        queue_wait_ms = int((time.time() - queue_started) * 1000)
++        if queue_attempts > 1 or queue_wait_ms > 0:
++            trace["queue_attempts"] = queue_attempts
++            trace["queue_wait_ms"] = queue_wait_ms
++        if not begin_result.get("ok"):
++            fairness_reason = begin_result.get("reason") or ""
++            is_fairness_reject = (
++                fairness_reason in {"reserved_capacity", "caller_busy"}
++                or (fairness_reason.endswith("_busy") and fairness_reason != "model_busy")
++            )
++            storm: dict[str, Any] = {}
++            if not is_fairness_reject:
++                storm = self.server.store.record_429(
++                    record["id"],
++                    window_seconds=self.server.config.storm_429_window_seconds,
++                    threshold=self.server.config.storm_429_threshold,
++                    cooldown_seconds=self.server.config.storm_cooldown_seconds,
++                )
++            storm_triggered = bool(storm) and int(storm.get("recent_429_count") or 0) >= int(self.server.config.storm_429_threshold)
++            retry_after_ms = max(1000, int(float(storm.get("retry_after_seconds") or 0.0) * 1000))
++            error_status = 503 if storm_triggered else 429
++            if storm_triggered:
++                error_type = "model_throttled"
++            elif is_fairness_reject:
++                error_type = fairness_reason
++            else:
++                error_type = "model_busy"
++            if is_fairness_reject:
++                hint = (
++                    f"fairness policy rejected this request ({fairness_reason}); "
++                    f"reduce per-{trace.get('traffic_class') or 'interactive'} burst or wait for a slot"
++                )
++            elif storm_triggered:
++                hint = "recent 429 storm detected; backing off this model briefly to let the upstream drain"
++            else:
++                hint = "Citadel concurrency gate is full for this model; back off briefly"
++            recent_429_count = int(storm.get("recent_429_count") or 0)
++            trace.update({"status": error_status, "ok": False, "error_type": error_type, "latency_ms": int((time.time() - started) * 1000)})
++            self._save_trace(trace)
++            _write_classified_error(
++                self,
++                {
++                    "status": error_status,
++                    "error_type": error_type,
++                    "retryable": True,
++                    "retry_after_ms": retry_after_ms,
++                    "hint": hint,
++                    "upstream_status": 429,
++                },
++                model=requested,
++                trace_id=trace["trace_id"],
++                stage="concurrency_gate",
++                extra={
++                    "active_requests": int(begin_result.get("active_requests", 0) or 0),
++                    "active_callers": begin_result.get("active_callers") or {},
++                    "max_concurrent_requests": effective_max_concurrent,
++                    "available_concurrency": 0,
++                    "recent_429_count": recent_429_count,
++                    "fairness_reason": fairness_reason,
++                    "traffic_class": trace.get("traffic_class"),
++                    "caller_group": trace.get("caller_group"),
++                    "queue_attempts": queue_attempts,
++                    "queue_wait_ms": queue_wait_ms,
++                    "reserved_gap": begin_result.get("reserved_gap"),
++                    "active_caller_group": begin_result.get("active_caller_group"),
++                    "active_class": begin_result.get("active_class"),
++                },
++            )
++            return
++        ok = False
++        error: str | None = None
++        endpoint: EndpointConfig | None = None
++        try:
++            endpoint = self._endpoint_for(record)
++            kind = (endpoint.kind if endpoint else "openai").lower()
++            headers = {"Content-Type": "application/json"}
++            if endpoint and kind != "google-generative-ai":
++                headers.update(self.server.auth_cache.auth_headers(endpoint))
++            # Passthrough: client and upstream both speak the OpenAI
++            # Responses dialect. Forward the body verbatim (model rewritten
++            # to the upstream route id) so input items, tools, tool_choice,
++            # reasoning, include, metadata, and usage survive untouched.
++            upstream_body = dict(body)
++            upstream_body["model"] = record["route_model"]
++            if endpoint and endpoint.params:
++                upstream_body = {**endpoint.params, **upstream_body}
++            url = record["endpoint"].rstrip("/") + "/responses"
++            req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
++            response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
++            if token_warnings:
++                response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
++            try:
++                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
++                    if body.get("stream") is True:
++                        trace.update({"status": r.status, "stream": True})
++                        _relay_stream_response(self, r, headers=response_headers)
++                        ok = 200 <= r.status < 300
++                    else:
++                        response = r.read()
++                        ok = 200 <= r.status < 300
++                        trace.update({"status": r.status, **self._trace_response_hash(response)})
++                        try:
++                            trace["usage"] = _usage_from_response(json.loads(response.decode("utf-8", "ignore") or "{}"))
++                        except Exception:
++                            trace["usage"] = {}
++                        self.send_response(r.status)
++                        self.send_header("Content-Type", r.headers.get("Content-Type", "application/json"))
++                        for key, value in response_headers.items():
++                            self.send_header(key, value)
++                        self.send_header("Content-Length", str(len(response)))
++                        self.end_headers()
++                        self.wfile.write(response)
++            except urllib.error.HTTPError as exc:
++                # Passthrough fidelity: forward the upstream error envelope
++                # and status verbatim instead of reshaping it.
++                response = exc.read()
++                if endpoint and exc.code in {401, 403}:
++                    self.server.auth_cache.invalidate(endpoint)
++                if int(exc.code) == 429:
++                    self.server.store.record_429(
++                        record["id"],
++                        window_seconds=self.server.config.storm_429_window_seconds,
++                        threshold=self.server.config.storm_429_threshold,
++                        cooldown_seconds=self.server.config.storm_cooldown_seconds,
++                    )
++                error = f"upstream_error:{exc.code}"
++                trace.update({"status": int(exc.code), "error_type": "upstream_error", **self._trace_response_hash(response)})
++                self.send_response(exc.code)
++                self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json") if exc.headers else "application/json")
++                for key, value in response_headers.items():
++                    self.send_header(key, value)
++                retry_after = exc.headers.get("retry-after") if exc.headers else None
++                if retry_after:
++                    self.send_header("retry-after", retry_after)
++                self.send_header("Content-Length", str(len(response)))
++                self.end_headers()
++                self.wfile.write(response)
++        except Exception as exc:
++            classification = _classify_upstream_error(exc)
++            ok = False
++            error = f"{classification['error_type']}:{type(exc).__name__}: {exc}"[:1000]
++            trace.update({"status": int(classification["status"]), "error_type": classification["error_type"]})
++            _write_classified_error(
++                self,
++                classification,
++                model=requested,
++                trace_id=trace["trace_id"],
++                extra={
++                    "max_concurrent_requests": effective_max_concurrent,
++                    "available_concurrency": max(0, effective_max_concurrent - int((self.server.store.get_model(record["id"]) or {}).get("active_requests", 0) or 0)),
++                },
++            )
++        finally:
++            self.server.store.end_request(record["id"], ok=ok, error=error, request_id=trace["trace_id"])
++            trace.update({
++                "status": trace.get("status") or (200 if ok else 502),
++                "ok": ok,
++                "error_type": error.split(":", 1)[0] if error else None,
++                "latency_ms": int((time.time() - started) * 1000),
++            })
++            self._save_trace(trace)
++
++
+ class LMOHTTPServer(ThreadingHTTPServer):
+     def __init__(self, addr: tuple[str, int], config: LMOConfig, store: StateStore, *, verbose: bool = False, proxy_timeout: float = 300, auth_cache: AuthCache | None = None):
+         super().__init__(addr, LMOHandler)
+diff --git a/tests/test_inbound_responses.py b/tests/test_inbound_responses.py
+new file mode 100644
+index 0000000..f22133f
+--- /dev/null
++++ b/tests/test_inbound_responses.py
+@@ -0,0 +1,371 @@
++"""Inbound /v1/responses (OpenAI Responses API) — passthrough tests.
++
++Citadel accepts OpenAI Responses-native requests on /v1/responses and relays
++them verbatim to openai-responses / azure-openai-responses upstreams (model
++rewritten to the route id). Other upstream kinds are rejected with a clear
++400 so clients fail fast instead of getting a silently lossy translation.
++Mirrors the proven /v1/messages Anthropic passthrough (commit 84f6355).
++"""
++from __future__ import annotations
++
++import json
++import os
++import tempfile
++import threading
++import unittest
++import urllib.error
++import urllib.request
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from pathlib import Path
++
++from lmo.config import load_config
++from lmo.server import create_server
++from lmo.state import StateStore
++
++RESPONSES_SSE = (
++    b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_s","model":"gpt-test"}}\n\n'
++    b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
++    b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_s","status":"completed"}}\n\n'
++)
++
++
++class FakeResponsesHandler(BaseHTTPRequestHandler):
++    last_headers: dict[str, str] = {}
++    last_body: dict = {}
++    forced_error_status: int | None = None
++    forced_error_body: dict | None = None
++    forced_error_headers: dict[str, str] = {}
++
++    def log_message(self, *args):
++        pass
++
++    def do_GET(self):
++        if self.path == "/v1/models":
++            self._send(200, {"object": "list", "data": []})
++        else:
++            self.send_response(404)
++            self.end_headers()
++
++    def do_POST(self):
++        n = int(self.headers.get("Content-Length", "0") or "0")
++        body = json.loads(self.rfile.read(n).decode()) if n else {}
++        type(self).last_headers = {k.lower(): v for k, v in self.headers.items()}
++        type(self).last_body = body
++        if self.path != "/responses":
++            self.send_response(404)
++            self.end_headers()
++            return
++        if type(self).forced_error_status is not None:
++            self._send(
++                int(type(self).forced_error_status),
++                type(self).forced_error_body or {"error": {"message": "forced upstream error"}},
++                headers=type(self).forced_error_headers,
++            )
++            return
++        if body.get("stream") is True:
++            self.send_response(200)
++            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
++            self.send_header("Content-Length", str(len(RESPONSES_SSE)))
++            self.end_headers()
++            self.wfile.write(RESPONSES_SSE)
++            return
++        # Non-streaming: echo model + build a Responses-format payload.
++        if body.get("tools") and body.get("input"):
++            self._send(
++                200,
++                {
++                    "id": "resp_tool",
++                    "object": "response",
++                    "model": body.get("model", ""),
++                    "status": "completed",
++                    "output": [
++                        {
++                            "type": "function_call",
++                            "id": "fc_test",
++                            "call_id": "call_test",
++                            "name": body["tools"][0].get("name", "record_smoke"),
++                            "arguments": '{"ok":true}',
++                        }
++                    ],
++                    "usage": {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12},
++                },
++            )
++            return
++        self._send(
++            200,
++            {
++                "id": "resp_test",
++                "object": "response",
++                "model": body.get("model", ""),
++                "status": "completed",
++                "output": [
++                    {
++                        "type": "message",
++                        "id": "msg_test",
++                        "role": "assistant",
++                        "content": [{"type": "output_text", "text": "ok:" + body.get("model", "")}],
++                    }
++                ],
++                "usage": {"input_tokens": 5, "output_tokens": 7, "total_tokens": 12},
++            },
++        )
++
++    def _send(self, status: int, obj: dict, headers: dict[str, str] | None = None):
++        data = json.dumps(obj).encode()
++        self.send_response(status)
++        self.send_header("Content-Type", "application/json")
++        if headers:
++            for key, value in headers.items():
++                self.send_header(key, value)
++        self.send_header("Content-Length", str(len(data)))
++        self.end_headers()
++        self.wfile.write(data)
++
++
++class InboundResponsesCase(unittest.TestCase):
++    def setUp(self):
++        FakeResponsesHandler.last_headers = {}
++        FakeResponsesHandler.last_body = {}
++        FakeResponsesHandler.forced_error_status = None
++        FakeResponsesHandler.forced_error_body = None
++        FakeResponsesHandler.forced_error_headers = {}
++        self.fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeResponsesHandler)
++        self.fake_thread = threading.Thread(target=self.fake.serve_forever, daemon=True)
++        self.fake_thread.start()
++        # The upstream is bare (no /v1), so Citadel appends /responses.
++        self.base = f"http://127.0.0.1:{self.fake.server_port}"
++        self.tmp = tempfile.TemporaryDirectory()
++
++    def tearDown(self):
++        self.fake.shutdown()
++        self.fake.server_close()
++        self.tmp.cleanup()
++        os.environ.pop("CITADEL_TEST_PROXY_TOKEN", None)
++
++    def _server(self, extra_config: dict | None = None, endpoint_kind: str = "openai-responses"):
++        cfg_path = Path(self.tmp.name) / "config.json"
++        config = {
++            "state_path": str(Path(self.tmp.name) / "state.sqlite"),
++            "ram_gate": {"min_free_gb": 0},
++            "endpoints": [
++                {
++                    "name": "sol",
++                    "base_url": self.base,
++                    "kind": endpoint_kind,
++                    "enabled": True,
++                    "static_only": True,
++                    "static_models": ["gpt-test"],
++                    "auth_header": True,
++                    "compat": {"supportsTemperature": True},
++                }
++            ],
++            "policies": {"default": {"expose_to_openclaw": True}},
++        }
++        if extra_config:
++            config.update(extra_config)
++        cfg_path.write_text(json.dumps(config))
++        cfg = load_config(cfg_path)
++        store = StateStore(cfg.state_path)
++        srv = create_server("127.0.0.1", 0, cfg, store)
++        thread = threading.Thread(target=srv.serve_forever, daemon=True)
++        thread.start()
++        return srv, store
++
++    def _post(self, root: str, path: str, payload: dict, headers: dict[str, str] | None = None):
++        req = urllib.request.Request(
++            root + path,
++            data=json.dumps(payload).encode(),
++            headers={"Content-Type": "application/json", **(headers or {})},
++            method="POST",
++        )
++        return urllib.request.urlopen(req)
++
++    # ------------------------------------------------------------------
++    # 1. Auth
++    # ------------------------------------------------------------------
++    def test_responses_requires_auth(self):
++        os.environ["CITADEL_TEST_PROXY_TOKEN"] = "sekrit"
++        srv, store = self._server({"proxy_api_key_env": "CITADEL_TEST_PROXY_TOKEN"})
++        try:
++            root = f"http://127.0.0.1:{srv.server_port}"
++            payload = {"model": "sol/gpt-test", "input": [{"role": "user", "content": "hi"}]}
++            with self.assertRaises(urllib.error.HTTPError) as ctx:
++                self._post(root, "/v1/responses", payload)
++            self.assertEqual(ctx.exception.code, 401)
++            out = json.loads(ctx.exception.read().decode())
++            self.assertEqual(out["error"]["type"], "unauthorized")
++        finally:
++            srv.shutdown()
++            srv.server_close()
++            store.close()
++
++    # ------------------------------------------------------------------
++    # 2. Non-Responses-kind models are rejected
++    # ------------------------------------------------------------------
++    def test_responses_rejects_non_responses_upstream(self):
++        srv, store = self._server(endpoint_kind="openai")
++        try:
++            root = f"http://127.0.0.1:{srv.server_port}"
++            payload = {"model": "sol/gpt-test", "input": [{"role": "user", "content": "hi"}]}
++            with self.assertRaises(urllib.error.HTTPError) as ctx:
++                self._post(root, "/v1/responses", payload)
++            self.assertEqual(ctx.exception.code, 400)
++            out = json.loads(ctx.exception.read().decode())
++            self.assertIn("error", out)
++            # Nothing reached the upstream.
++            self.assertEqual(FakeResponsesHandler.last_body, {})
++        finally:
++            srv.shutdown()
++            srv.server_close()
++            store.close()
++
++    # ------------------------------------------------------------------
++    # 3. Non-streaming passthrough preserves body + returns upstream payload
++    # ------------------------------------------------------------------
++    def test_responses_passthrough_preserves_body_and_response(self):
++        srv, store = self._server()
++        try:
++            root = f"http://127.0.0.1:{srv.server_port}"
++            payload = {
++                "model": "sol/gpt-test",
++                "input": [
++                    {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "be brief"}]},
++                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
++                ],
++                "max_output_tokens": 512,
++                "temperature": 0.5,
++                "metadata": {"session_id": "abc"},
++            }
++            with self._post(root, "/v1/responses", payload) as r:
++                out = json.loads(r.read().decode())
++                trace_id = r.headers.get("X-Citadel-Trace-Id")
++            self.assertIsNotNone(trace_id)
++            sent = FakeResponsesHandler.last_body
++            # Model rewritten to route_model.
++            self.assertEqual(sent["model"], "gpt-test")
++            # Body forwarded verbatim except model.
++            self.assertEqual(sent["input"], payload["input"])
++            self.assertEqual(sent["max_output_tokens"], 512)
++            self.assertEqual(sent["temperature"], 0.5)
++            self.assertEqual(sent["metadata"], payload["metadata"])
++            # Upstream payload relayed.
++            self.assertEqual(out["object"], "response")
++            self.assertEqual(out["status"], "completed")
++            self.assertEqual(out["output"][0]["content"][0]["text"], "ok:gpt-test")
++            self.assertEqual(out["usage"]["total_tokens"], 12)
++        finally:
++            srv.shutdown()
++            srv.server_close()
++            store.close()
++
++    # ------------------------------------------------------------------
++    # 4. Streaming SSE relay (verbatim)
++    # ------------------------------------------------------------------
++    def test_responses_streaming_relays_sse_verbatim(self):
++        srv, store = self._server()
++        try:
++            root = f"http://127.0.0.1:{srv.server_port}"
++            payload = {
++                "model": "sol/gpt-test",
++                "stream": True,
++                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
++            }
++            with self._post(root, "/v1/responses", payload) as r:
++                content_type = r.headers.get("Content-Type", "")
++                raw = r.read()
++            self.assertIn("text/event-stream", content_type)
++            self.assertEqual(raw, RESPONSES_SSE)
++            self.assertIs(FakeResponsesHandler.last_body.get("stream"), True)
++        finally:
++            srv.shutdown()
++            srv.server_close()
++            store.close()
++
++    # ------------------------------------------------------------------
++    # 5. Tool definitions survive passthrough round-trip
++    # ------------------------------------------------------------------
++    def test_responses_tools_survive_passthrough(self):
++        srv, store = self._server()
++        try:
++            root = f"http://127.0.0.1:{srv.server_port}"
++            payload = {
++                "model": "sol/gpt-test",
++                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "call the tool"}]}],
++                "tools": [
++                    {
++                        "type": "function",
++                        "name": "record_smoke",
++                        "description": "record a smoke result",
++                        "parameters": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
++                    }
++                ],
++                "tool_choice": "auto",
++            }
++            with self._post(root, "/v1/responses", payload) as r:
++                out = json.loads(r.read().decode())
++            sent = FakeResponsesHandler.last_body
++            # Tools forwarded verbatim.
++            self.assertEqual(sent["tools"], payload["tools"])
++            self.assertEqual(sent["tool_choice"], "auto")
++            # Upstream returned a function_call item.
++            self.assertEqual(out["output"][0]["type"], "function_call")
++            self.assertEqual(out["output"][0]["name"], "record_smoke")
++        finally:
++            srv.shutdown()
++            srv.server_close()
++            store.close()
++
++    # ------------------------------------------------------------------
++    # Bonus: unknown model 404, upstream error verbatim, alias resolution
++    # ------------------------------------------------------------------
++    def test_responses_unknown_model_404(self):
++        srv, store = self._server()
++        try:
++            root = f"http://127.0.0.1:{srv.server_port}"
++            payload = {"model": "nope/missing", "input": [{"role": "user", "content": "hi"}]}
++            with self.assertRaises(urllib.error.HTTPError) as ctx:
++                self._post(root, "/v1/responses", payload)
++            self.assertEqual(ctx.exception.code, 404)
++        finally:
++            srv.shutdown()
++            srv.server_close()
++            store.close()
++
++    def test_responses_forwards_upstream_error_verbatim(self):
++        FakeResponsesHandler.forced_error_status = 429
++        FakeResponsesHandler.forced_error_body = {
++            "error": {"type": "rate_limit_error", "message": "slow down"},
++        }
++        FakeResponsesHandler.forced_error_headers = {"retry-after": "7"}
++        srv, store = self._server()
++        try:
++            root = f"http://127.0.0.1:{srv.server_port}"
++            payload = {"model": "sol/gpt-test", "input": [{"role": "user", "content": "hi"}]}
++            with self.assertRaises(urllib.error.HTTPError) as ctx:
++                self._post(root, "/v1/responses", payload)
++            self.assertEqual(ctx.exception.code, 429)
++            self.assertEqual(ctx.exception.headers.get("retry-after"), "7")
++            out = json.loads(ctx.exception.read().decode())
++            self.assertEqual(out["error"]["type"], "rate_limit_error")
++        finally:
++            srv.shutdown()
++            srv.server_close()
++            store.close()
++
++    def test_responses_resolves_aliases(self):
++        srv, store = self._server({"model_aliases": {"citadel/test": {"target": "sol/gpt-test"}}})
++        try:
++            root = f"http://127.0.0.1:{srv.server_port}"
++            payload = {"model": "citadel/test", "input": [{"role": "user", "content": "hi"}]}
++            with self._post(root, "/v1/responses", payload) as r:
++                out = json.loads(r.read().decode())
++            self.assertEqual(FakeResponsesHandler.last_body["model"], "gpt-test")
++            self.assertEqual(out["output"][0]["content"][0]["text"], "ok:gpt-test")
++        finally:
++            srv.shutdown()
++            srv.server_close()
++            store.close()
++
++
++if __name__ == "__main__":
++    unittest.main()

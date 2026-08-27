@@ -485,7 +485,11 @@ class StateStore:
             payload = self._existing_payload(model_id)
             if not payload:
                 return {"ok": False, "reason": "model_not_found"}
-            self.reconcile_active_requests(model_id)
+            # Admission must not expire long-running live leases just because
+            # they crossed the recovery TTL. Reconcile counters from the
+            # lease table, but leave age-based cleanup to explicit recovery
+            # sweeps so hot-gate concurrency remains fail-closed.
+            self.reconcile_active_requests(model_id, max_age_seconds=0)
             payload = self._existing_payload(model_id)
             if not payload:
                 return {"ok": False, "reason": "model_not_found"}

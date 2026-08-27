@@ -25,6 +25,7 @@ class EndpointConfig:
     auth_header_prefix: str = "Bearer "
     headers: dict[str, str] = field(default_factory=dict)
     params: dict[str, Any] = field(default_factory=dict)
+    forced_params: dict[str, Any] = field(default_factory=dict)
     compat: dict[str, Any] = field(default_factory=dict)
 
 
@@ -89,6 +90,7 @@ class Policy:
     unload_command: list[str] = field(default_factory=list)
     unload_scope: str = "model"
     warmup_prompt: str = "Return OK"
+    warmup_params: dict[str, Any] = field(default_factory=dict)
     ollama_keep_alive: str = "20m"
     load_timeout_seconds: int = 120
     health_timeout_seconds: int = 30
@@ -221,7 +223,7 @@ def load_config(path: str | Path | None) -> LMOConfig:
         max_body_bytes=int(data.get("max_body_bytes", 1_000_000)),
         admin_api_key_env=data.get("admin_api_key_env"),
         proxy_api_key_env=data.get("proxy_api_key_env"),
-        model_aliases=_parse_aliases(data.get("model_aliases") or data.get("aliases")),
+        model_aliases={**_parse_aliases(data.get("aliases")), **_parse_aliases(data.get("model_aliases"))},
         trace_enabled=bool(data.get("trace_enabled", True)),
         trace_payload_hashes=bool(data.get("trace_payload_hashes", True)),
         trace_retention_limit=int(data.get("trace_retention_limit", 10_000)),

@@ -52,6 +52,19 @@ def _auth_token(env_name: str | None) -> tuple[bool, str | None]:
     return True, os.environ.get(env_name) or None
 
 
+def _effective_ram_gate(global_gate: dict[str, float], policy: Policy) -> dict[str, float]:
+    gate = dict(global_gate)
+    for gate_key, policy_key in (
+        ("min_free_gb", "min_free_ram_gb"),
+        ("max_swap_used_gb", "max_swap_used_gb"),
+        ("max_compressor_gb", "max_compressor_gb"),
+    ):
+        override = float(getattr(policy, policy_key, 0.0) or 0.0)
+        if override > 0:
+            gate[gate_key] = override
+    return gate
+
+
 def _auth_error(handler: BaseHTTPRequestHandler, scope: str) -> None:
     _json_response(handler, 401, {"error": {"type": "unauthorized", "scope": scope}})
 
@@ -1271,6 +1284,8 @@ class LMOHandler(BaseHTTPRequestHandler):
         if endpoint and endpoint.params:
             upstream_body = {**endpoint.params, **upstream_body}
         upstream_body["model"] = record["route_model"]
+        if endpoint and endpoint.forced_params:
+            upstream_body.update(endpoint.forced_params)
         compat = _compat(endpoint)
         if not compat.supports_temperature:
             upstream_body.pop("temperature", None)
@@ -1527,7 +1542,10 @@ class LMOHandler(BaseHTTPRequestHandler):
             return
         policy = self._policy_for(record)
         if action == "load":
-            gate = evaluate_ram_gate(macos_memory_status(), self.server.config.ram_gate)
+            gate = evaluate_ram_gate(
+                macos_memory_status(),
+                _effective_ram_gate(self.server.config.ram_gate, policy),
+            )
             if not gate.get("ok"):
                 _json_response(self, 503, {"model_id": record["id"], "action": action, "result": {"ok": False, "stage": "ram_gate", "gate": gate}})
                 return
@@ -1543,7 +1561,15 @@ class LMOHandler(BaseHTTPRequestHandler):
                 for scoped_record in scoped_records:
                     self.server.store.update_model_payload(scoped_record["id"], healthy=False, loaded=False, state="cold", error=None, last_unload_reason="manual", last_unload_result=result, unload_failure_count=0, unload_retry_at=0.0)
         elif action == "warm":
-            result = warm_model(record["endpoint"], record["route_model"], policy.warmup_prompt, timeout=policy.warmup_timeout_seconds, provider=record.get("provider"), keep_alive=policy.ollama_keep_alive)
+            result = warm_model(
+                record["endpoint"],
+                record["route_model"],
+                policy.warmup_prompt,
+                timeout=policy.warmup_timeout_seconds,
+                provider=record.get("provider"),
+                keep_alive=policy.ollama_keep_alive,
+                extra_params=policy.warmup_params,
+            )
         elif action == "probe":
             result = health_check(record["endpoint"], record["route_model"], provider=record.get("provider"), timeout=policy.health_timeout_seconds)
             self.server.store.update_model_payload(record["id"], healthy=bool(result.get("ok")), loaded=bool(result.get("ok")), state="ready" if result.get("ok") else "cold", last_probe=result)
@@ -1633,7 +1659,10 @@ class LMOHandler(BaseHTTPRequestHandler):
         )
         managed_cold_load = bool(policy.load_command) or is_ollama_record(record)
         if managed_cold_load and not (record.get("healthy") and record.get("loaded") and record.get("state") in {"ready", "idle", "busy"}):
-            gate = evaluate_ram_gate(macos_memory_status(), self.server.config.ram_gate)
+            gate = evaluate_ram_gate(
+                macos_memory_status(),
+                _effective_ram_gate(self.server.config.ram_gate, policy),
+            )
             if not gate.get("ok"):
                 trace.update({"status": 503, "ok": False, "error_type": "ram_gate_blocked", "latency_ms": int((time.time() - started) * 1000)})
                 self._save_trace(trace)
@@ -1975,6 +2004,15 @@ class LMOHandler(BaseHTTPRequestHandler):
                     generation_config["temperature"] = body.get("temperature")
                 thinking_config = _gemini_thinking_config_from_chat_body(body)
                 if thinking_config:
+                    # Starve-proof: never let a thinking budget eat the entire
+                    # output cap (empty-content responses). If the caller-capped
+                    # maxOutputTokens leaves no room for content after thinking,
+                    # disable budgeted thinking for this request.
+                    capped_max = generation_config.get("maxOutputTokens")
+                    if isinstance(capped_max, int) and capped_max > 0:
+                        budget = thinking_config.get("thinkingBudget", 0)
+                        if isinstance(budget, int) and capped_max <= budget + 32:
+                            thinking_config = {"thinkingBudget": 0, "includeThoughts": False}
                     generation_config["thinkingConfig"] = thinking_config
                 if generation_config:
                     upstream_body["generationConfig"] = generation_config
@@ -2254,7 +2292,10 @@ class LMOHandler(BaseHTTPRequestHandler):
         )
         managed_cold_load = bool(policy.load_command) or is_ollama_record(record)
         if not (record.get("healthy") and record.get("loaded") and record.get("state") in {"ready", "idle", "busy"}):
-            gate = evaluate_ram_gate(macos_memory_status(), self.server.config.ram_gate)
+            gate = evaluate_ram_gate(
+                macos_memory_status(),
+                _effective_ram_gate(self.server.config.ram_gate, policy),
+            )
             if not gate.get("ok"):
                 trace.update({"status": 503, "ok": False, "error_type": "ram_gate_blocked", "latency_ms": int((time.time() - started) * 1000)})
                 self._save_trace(trace)

@@ -22,6 +22,7 @@ from unittest import mock
 
 ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "scripts" / "mtplx-qwen38-leased-server.py"
+DFLASH_SCRIPT = ROOT / "scripts" / "dflash2-qwen38-leased-server.py"
 MANIFEST = ROOT / "config" / "mtplx-qwen38-fast-manifest.json"
 PLIST = ROOT / "packaging" / "launchd" / "ai.enterprise.mtplx-qwen38-fast.plist"
 CONTROL_PATH = ROOT / "scripts" / "launchd-model-service-control.py"
@@ -37,6 +38,7 @@ def _load_script(path: Path, name: str):
 
 CONTROL = _load_script(CONTROL_PATH, "launchd_model_service_control_mtplx_test")
 LAUNCHER = _load_script(SCRIPT, "mtplx_qwen38_leased_server_test")
+DFLASH_LAUNCHER = _load_script(DFLASH_SCRIPT, "dflash2_qwen38_leased_server_test")
 
 
 class _StatusHandler(BaseHTTPRequestHandler):
@@ -87,14 +89,20 @@ class MtplxRouteContractCase(unittest.TestCase):
         self.assertEqual(endpoint["allowed_models"], ["qwen3.8-27b-mtp-fast"])
         self.assertFalse(endpoint["static_only"])
         self.assertFalse(endpoint["requires_auth"])
-        alias = config["model_aliases"]["qwen38/mtp-fast"]
-        self.assertEqual(alias["target"], "mtplx-qwen38/qwen3.8-27b-mtp-fast")
-        self.assertTrue(alias["fail_closed"])
-        self.assertTrue(alias["expose"])
-        self.assertEqual(alias["max_concurrent_requests"], 1)
-        self.assertIn("fastest credible usable MacBook route found", alias["description"])
-        self.assertIn("speed-optimized quant", alias["description"])
-        self.assertIn("on-demand", alias["description"])
+        default_alias = config["model_aliases"]["qwen38/mtp-fast"]
+        self.assertEqual(default_alias["target"], "dflash2-qwen38/Qwen3.8-27B-4bit")
+        self.assertTrue(default_alias["fail_closed"])
+        self.assertTrue(default_alias["expose"])
+        self.assertEqual(default_alias["max_concurrent_requests"], 1)
+        self.assertIn("DFlash 2", default_alias["description"])
+
+        rollback_alias = config["model_aliases"]["qwen38/mtp-rollback"]
+        self.assertEqual(rollback_alias["target"], "mtplx-qwen38/qwen3.8-27b-mtp-fast")
+        self.assertTrue(rollback_alias["fail_closed"])
+        self.assertTrue(rollback_alias["expose"])
+        self.assertEqual(rollback_alias["max_concurrent_requests"], 1)
+        self.assertIn("Rollback lane", rollback_alias["description"])
+        self.assertIn("MTPLX", rollback_alias["description"])
         policy = config["policies"]["mtplx-qwen38/qwen3.8-27b-mtp-fast"]
         self.assertEqual(policy["context_window"], 262144)
         self.assertEqual(policy["default_max_tokens"], 1024)
@@ -139,6 +147,34 @@ class MtplxRouteContractCase(unittest.TestCase):
             LAUNCHER.MTPLX_2_8_3_MAX_SHUTDOWN_SECONDS,
         )
         self.assertGreater(plist["ExitTimeOut"], LAUNCHER.SHUTDOWN_TIMEOUT_SECONDS)
+
+
+class DflashLauncherIntegrityCase(unittest.TestCase):
+    def test_hash_regular_file_uses_no_follow_descriptor(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.safetensors"
+            content = b"verified bytes\n"
+            path.write_bytes(content)
+            captured: dict[str, int] = {}
+            real_open = os.open
+
+            def fake_open(target, flags, *args, **kwargs):
+                captured["flags"] = flags
+                return real_open(target, flags, *args, **kwargs)
+
+            with mock.patch.object(DFLASH_LAUNCHER.os, "open", side_effect=fake_open):
+                DFLASH_LAUNCHER._hash_regular_file(path, len(content), hashlib.sha256(content).hexdigest())
+        self.assertTrue(captured["flags"] & getattr(os, "O_NOFOLLOW", 0))
+
+    def test_hash_regular_file_rejects_symlink_before_hashing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "target.safetensors"
+            target.write_bytes(b"trusted bytes\n")
+            link = root / "model.safetensors"
+            link.symlink_to(target)
+            with self.assertRaisesRegex(DFLASH_LAUNCHER.PrelaunchError, "regular file"):
+                DFLASH_LAUNCHER._hash_regular_file(link, target.stat().st_size, hashlib.sha256(target.read_bytes()).hexdigest())
 
 
 class MtplxLauncherCase(unittest.TestCase):

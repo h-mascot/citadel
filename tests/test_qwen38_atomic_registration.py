@@ -10,6 +10,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest import mock
 
 import lmo.residency as residency
@@ -286,6 +287,85 @@ class AtomicLaunchControlCase(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason"], "exclusive_endpoint_still_listening")
         self.assertEqual(commands, [])
+
+
+class WarmModelContractCase(unittest.TestCase):
+    def test_openai_warmup_omits_temperature_for_compatibility(self) -> None:
+        captured: dict[str, object] = {}
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self) -> bytes:
+                return b'{"ok": true}'
+
+        def fake_request(url: str, *, data: bytes, headers: dict, method: str):
+            captured["url"] = url
+            captured["payload"] = json.loads(data.decode())
+            captured["headers"] = headers
+            captured["method"] = method
+            return object()
+
+        with (
+            mock.patch.object(residency.urllib.request, "Request", side_effect=fake_request),
+            mock.patch.object(residency.urllib.request, "urlopen", return_value=Response()),
+        ):
+            result = residency.warm_model("http://127.0.0.1:18096/v1", "model-path", prompt="warm")
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(captured["url"], "http://127.0.0.1:18096/v1/chat/completions")
+        self.assertEqual(captured["method"], "POST")
+        payload = cast(dict[str, object], captured["payload"])
+        self.assertEqual(payload["model"], "model-path")
+        self.assertEqual(payload["messages"], [{"role": "user", "content": "warm"}])
+        self.assertEqual(payload["max_tokens"], 16)
+        self.assertNotIn("temperature", payload)
+        self.assertFalse(payload["stream"])
+
+    def test_openai_warmup_applies_explicit_greedy_params(self) -> None:
+        captured: dict[str, object] = {}
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self) -> bytes:
+                return b'{"ok": true}'
+
+        def fake_request(url: str, *, data: bytes, headers: dict, method: str):
+            captured["url"] = url
+            captured["payload"] = json.loads(data.decode())
+            captured["headers"] = headers
+            captured["method"] = method
+            return object()
+
+        with (
+            mock.patch.object(residency.urllib.request, "Request", side_effect=fake_request),
+            mock.patch.object(residency.urllib.request, "urlopen", return_value=Response()),
+        ):
+            result = residency.warm_model(
+                "http://127.0.0.1:18096/v1",
+                "model-path",
+                prompt="warm",
+                extra_params={"temperature": 0},
+            )
+
+        self.assertTrue(result["ok"])
+        payload = cast(dict[str, object], captured["payload"])
+        self.assertEqual(payload["temperature"], 0)
+        self.assertEqual(payload["model"], "model-path")
+        self.assertFalse(payload["stream"])
 
 
 class AtomicRegistrationContractCase(unittest.TestCase):

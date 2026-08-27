@@ -218,10 +218,9 @@ def test_f4_end_request_clears_throttle_gate():
 
 # --- Active request lease TTL -------------------------------------------------
 
-def test_active_request_ttl_expires_stale_leases_before_admission():
-    """try_begin_request must expire stale active_model_requests rows before
-    applying the concurrency gate. Otherwise a leaked row can hold a model in
-    `busy` forever until a manual reconcile or service restart.
+def test_active_request_ttl_expiry_requires_explicit_recovery_sweep():
+    """Admission must fail closed on old active rows; explicit recovery sweeps
+    expire leaked rows when the operator/runtime chooses to reconcile them.
     """
     from lmo.catalog import ModelRecord
     from lmo.state import DEFAULT_ACTIVE_REQUEST_TTL_SECONDS, StateStore
@@ -263,12 +262,21 @@ def test_active_request_ttl_expires_stale_leases_before_admission():
 
     second = store.try_begin_request("test/m", 1, request={"trace_id": "fresh-two", "caller": "test"})
     active_ids = [row.get("request_id") for row in store.active_requests()]
+    assert second.get("ok") is False, second
+    assert second.get("reason") == "model_busy", second
+    assert active_ids == ["stale-one"], active_ids
+
+    cleanup = store.reconcile_active_requests(max_age_seconds=DEFAULT_ACTIVE_REQUEST_TTL_SECONDS)
+    assert cleanup["deleted_expired"] == 1, cleanup
+
+    second = store.try_begin_request("test/m", 1, request={"trace_id": "fresh-two", "caller": "test"})
+    active_ids = [row.get("request_id") for row in store.active_requests()]
     assert second.get("ok") is True, second
     assert active_ids == ["fresh-two"], active_ids
     model_payload = store.get_model("test/m")
     assert model_payload is not None, "model payload missing after fresh admission"
     assert model_payload.get("active_requests") == 1
-    print("  TTL stale active lease expired before concurrency admission — PASS")
+    print("  TTL stale active lease requires explicit recovery sweep before fresh admission — PASS")
 
     os.unlink(db)
 
@@ -283,7 +291,7 @@ if __name__ == "__main__":
         test_f3_clamp_instead_of_warning,
         test_f4_record_429_exp_backoff,
         test_f4_end_request_clears_throttle_gate,
-        test_active_request_ttl_expires_stale_leases_before_admission,
+        test_active_request_ttl_expiry_requires_explicit_recovery_sweep,
     ]
     print(f"Running {len(tests)} regression tests for the 2026-07-02 Citadel hardening fixes:\n")
     n_pass = 0

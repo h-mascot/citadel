@@ -183,7 +183,18 @@ def wait_until_healthy(endpoint: str, route_model: str, timeout: int, *, provide
     return {"ok": False, "reason": "health_timeout", "timeout_seconds": timeout, "last_health": last}
 
 
-def warm_model(endpoint: str, route_model: str, prompt: str = "Return OK", timeout: int = 120, *, provider: str | None = None, keep_alive: str = "20m") -> dict[str, Any]:
+def warm_model(
+    endpoint: str,
+    route_model: str,
+    prompt: str = "Return OK",
+    timeout: int = 120,
+    *,
+    provider: str | None = None,
+    keep_alive: str = "20m",
+    extra_params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not str(prompt or "").strip():
+        return {"ok": True, "skipped": True, "reason": "warmup_prompt_empty"}
     if provider == "ollama" or endpoint.rstrip("/").endswith(":11434/v1"):
         return ollama_generate(endpoint, route_model, prompt=prompt, keep_alive=keep_alive, timeout=timeout)
     payload = {
@@ -192,6 +203,8 @@ def warm_model(endpoint: str, route_model: str, prompt: str = "Return OK", timeo
         "max_tokens": 16,
         "stream": False,
     }
+    if extra_params:
+        payload.update(extra_params)
     try:
         req = urllib.request.Request(
             endpoint.rstrip("/") + "/chat/completions",
@@ -221,7 +234,15 @@ def ensure_ready(record: dict[str, Any], policy: Policy) -> dict[str, Any]:
     steps["health"] = wait_until_healthy(record["endpoint"], record["route_model"], policy.health_timeout_seconds, provider=record.get("provider"))
     if not steps["health"].get("ok"):
         return {"ok": False, "stage": "health", "steps": steps}
-    steps["warmup"] = warm_model(record["endpoint"], record["route_model"], policy.warmup_prompt, timeout=policy.warmup_timeout_seconds, provider=record.get("provider"), keep_alive=policy.ollama_keep_alive)
+    steps["warmup"] = warm_model(
+        record["endpoint"],
+        record["route_model"],
+        policy.warmup_prompt,
+        timeout=policy.warmup_timeout_seconds,
+        provider=record.get("provider"),
+        keep_alive=policy.ollama_keep_alive,
+        extra_params=policy.warmup_params,
+    )
     if not steps["warmup"].get("ok"):
         return {"ok": False, "stage": "warmup", "steps": steps}
     return {"ok": True, "stage": "ready", "steps": steps}

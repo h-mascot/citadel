@@ -164,7 +164,15 @@ def cmd_model(args: argparse.Namespace) -> int:
         result = health_check(record["endpoint"], record["route_model"], provider=record.get("provider"), timeout=policy.health_timeout_seconds)
         store.update_model_payload(record["id"], healthy=bool(result.get("ok")), loaded=bool(result.get("ok")), state="ready" if result.get("ok") else "cold", last_probe=result)
     else:
-        result = warm_model(record["endpoint"], record["route_model"], policy.warmup_prompt, timeout=policy.warmup_timeout_seconds, provider=record.get("provider"), keep_alive=policy.ollama_keep_alive)
+        result = warm_model(
+            record["endpoint"],
+            record["route_model"],
+            policy.warmup_prompt,
+            timeout=policy.warmup_timeout_seconds,
+            provider=record.get("provider"),
+            keep_alive=policy.ollama_keep_alive,
+            extra_params=policy.warmup_params,
+        )
     store.record_event(f"cli_model_{args.model_cmd}", {"model_id": record["id"], "result": result})
     print(json.dumps({"ok": bool(result.get("ok")), "model_id": record["id"], "result": result}, indent=2, sort_keys=True))
     store.close()

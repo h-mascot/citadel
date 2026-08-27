@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import plistlib
+import signal
 import subprocess
 import sys
 import time
@@ -172,6 +173,33 @@ def wait_port_closed(port: int, timeout: float) -> dict[str, Any]:
     return {"ok": not listeners, "port": port, "listeners": listeners}
 
 
+def terminate_port_listeners(port: int, timeout: float) -> dict[str, Any]:
+    listeners = port_listener_pids(port)
+    result: dict[str, Any] = {"port": port, "initial_listeners": listeners, "sigterm": [], "sigkill": []}
+    for pid in listeners:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            result["sigterm"].append({"pid": pid, "ok": True})
+        except ProcessLookupError:
+            result["sigterm"].append({"pid": pid, "ok": True, "already_gone": True})
+        except OSError as exc:
+            result["sigterm"].append({"pid": pid, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+    gate = wait_port_closed(port, min(timeout, 5.0))
+    if not gate.get("ok"):
+        for pid in gate.get("listeners", []):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                result["sigkill"].append({"pid": pid, "ok": True})
+            except ProcessLookupError:
+                result["sigkill"].append({"pid": pid, "ok": True, "already_gone": True})
+            except OSError as exc:
+                result["sigkill"].append({"pid": pid, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        gate = wait_port_closed(port, timeout)
+    result["final_gate"] = gate
+    result["ok"] = bool(gate.get("ok"))
+    return result
+
+
 def action_load(args: argparse.Namespace) -> dict[str, Any]:
     before = launchctl_print(args.label)
     initial_health = endpoint_healthy(args.endpoint, args.model)
@@ -291,6 +319,19 @@ def action_unload(args: argparse.Namespace) -> dict[str, Any]:
     listeners = port_listener_pids(port) if port is not None else []
     after = launchctl_print(args.label)
     endpoint_stopped = bool(health.get("ok")) and not listeners
+    orphan_kill: dict[str, Any] | None = None
+    if (
+        not endpoint_stopped
+        and args.allow_orphan_port_kill
+        and port is not None
+        and listeners
+        and health.get("reason") == "endpoint_still_healthy"
+    ):
+        orphan_kill = terminate_port_listeners(port, args.command_timeout)
+        health = wait_unhealthy(args.endpoint, args.model, args.timeout)
+        listeners = port_listener_pids(port)
+        after = launchctl_print(args.label)
+        endpoint_stopped = bool(health.get("ok")) and not listeners
     command_ok = proc.returncode == 0 or endpoint_stopped
     return {
         "ok": command_ok and endpoint_stopped,
@@ -299,6 +340,7 @@ def action_unload(args: argparse.Namespace) -> dict[str, Any]:
         "before": before,
         "command": {"returncode": proc.returncode, "stdout_tail": proc.stdout[-2000:], "stderr_tail": proc.stderr[-2000:]},
         "health": health,
+        "orphan_kill": orphan_kill,
         "port": port,
         "listeners_after": listeners,
         "after": after,
@@ -313,6 +355,7 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--port", type=int)
     parser.add_argument("--exclusive-label", action="append", default=[])
+    parser.add_argument("--allow-orphan-port-kill", action="store_true")
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--command-timeout", type=float, default=30.0)
     args = parser.parse_args()

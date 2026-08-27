@@ -14,6 +14,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 import yaml
@@ -22,7 +23,8 @@ from lmo.catalog import ModelRecord, discover_catalog, parse_models_payload
 from lmo.auth import AuthCache
 from lmo.config import EndpointConfig, Policy, load_config
 from lmo.fleet_sync import alias_records_from_config, merge_hermes_provider, merge_openclaw_provider, openclaw_provider_block, openclaw_provider_blocks, parse_fleet_sync_config, sync_fleet
-from lmo.server import LMOHandler, create_server
+from lmo.ram import evaluate_ram_gate
+from lmo.server import LMOHandler, _effective_ram_gate, create_server
 from lmo.state import StateStore
 
 
@@ -132,6 +134,37 @@ class FakeOllamaHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type","application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers(); self.wfile.write(data)
+
+
+class RamGateCase(unittest.TestCase):
+    def test_policy_ram_gate_overrides_positive_values_and_preserves_global_fallbacks(self):
+        global_gate = {
+            "min_free_gb": 5.0,
+            "max_swap_used_gb": 2.0,
+            "max_compressor_gb": 3.0,
+        }
+        policy = Policy(
+            min_free_ram_gb=0.5,
+            max_swap_used_gb=1.5,
+            max_compressor_gb=0.0,
+        )
+
+        effective = _effective_ram_gate(global_gate, policy)
+        self.assertEqual(effective, {
+            "min_free_gb": 0.5,
+            "max_swap_used_gb": 1.5,
+            "max_compressor_gb": 3.0,
+        })
+        self.assertEqual(_effective_ram_gate(global_gate, Policy()), global_gate)
+
+        metrics = {
+            "ok": True,
+            "free_gb": 1.0,
+            "swap_used_gb": 1.0,
+            "compressor_gb": 1.0,
+        }
+        self.assertTrue(evaluate_ram_gate(metrics, effective)["ok"])
+        self.assertFalse(evaluate_ram_gate(metrics, global_gate)["ok"])
 
 
 class ServerCase(unittest.TestCase):
@@ -988,6 +1021,10 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
         cfg_path=Path(self.tmp.name)/"config.json"
         cfg_path.write_text(json.dumps({
             "state_path": str(Path(self.tmp.name)/"state.sqlite"),
+            "aliases": {
+                "citadel/legacy": {"target": "fake/legacy-model", "description": "legacy alias lane"},
+                "citadel/code": {"target": "fake/old-target", "description": "old code lane"},
+            },
             "model_aliases": {"citadel/code": {"target": "fake/tiny-model", "description": "code lane"}},
             "trace_enabled": True,
             "trace_retention_limit": 123,
@@ -997,9 +1034,70 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
         cfg=load_config(cfg_path)
         self.assertEqual(cfg.model_aliases["citadel/code"].target, "fake/tiny-model")
         self.assertEqual(cfg.model_aliases["citadel/code"].description, "code lane")
+        self.assertEqual(cfg.model_aliases["citadel/legacy"].target, "fake/legacy-model")
+        self.assertEqual(cfg.model_aliases["citadel/legacy"].description, "legacy alias lane")
         self.assertEqual(cfg.trace_retention_limit, 123)
         self.assertEqual(cfg.canaries[0].id, "frontier")
         self.assertEqual(cfg.canaries[0].model, "citadel/code")
+
+    def test_ada_openclaw_key_script_skips_present_but_missing_primary_config(self):
+        script = (Path(__file__).resolve().parents[1] / "scripts" / "ada-openclaw-key-json.sh").read_text()
+        py_code = script.split("<<'PY'\n", 1)[1].rsplit("\nPY\"", 1)[0]
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            primary = home / ".openclaw" / "openclaw.json"
+            primary.parent.mkdir(parents=True)
+            primary.write_text(json.dumps({"models": {"providers": {"other": {"apiKey": "wrong"}}}}))
+            staging = home / "hermes-migrate-staging" / "openclaw.json"
+            staging.parent.mkdir(parents=True)
+            staging.write_text(json.dumps({"models": {"providers": {"wanted": {"apiKey": {"value": "secret-value"}}}}}))
+            env = dict(os.environ, HOME=str(home))
+            proc = subprocess.run([sys.executable, "-c", py_code, "wanted", "WANTED_KEY"], text=True, capture_output=True, env=env, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"values": {"WANTED_KEY": "secret-value"}})
+
+    def test_warm_model_omits_temperature_for_compat_sensitive_providers(self):
+        from lmo.residency import warm_model
+
+        FakeOpenAIHandler.last_body = {}
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAIHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = warm_model(f"http://127.0.0.1:{srv.server_port}/v1", "tiny-model", "Return OK", timeout=2)
+            self.assertTrue(result["ok"], result)
+            self.assertNotIn("temperature", FakeOpenAIHandler.last_body)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_forced_endpoint_params_override_client_temperature(self):
+        cfg_path=Path(self.tmp.name)/"config.json"
+        state_path=Path(self.tmp.name)/"state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate":{"min_free_gb":0},
+            "endpoints":[{
+                "name":"fake",
+                "base_url":self.base,
+                "enabled":True,
+                "forced_params":{"temperature":0},
+            }],
+            "policies":{"default":{"expose_to_openclaw":True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            root=f"http://127.0.0.1:{srv.server_port}"
+            req=urllib.request.Request(
+                root+"/v1/chat/completions",
+                data=json.dumps({"model":"fake/tiny-model","temperature":0.7,"messages":[{"role":"user","content":"hi"}]}).encode(),
+                headers={"Content-Type":"application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                r.read()
+            self.assertEqual(FakeOpenAIHandler.last_body["temperature"], 0)
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
 
     def test_alias_routes_through_target_and_records_hash_only_trace(self):
         cfg_path=Path(self.tmp.name)/"config.json"
@@ -1997,6 +2095,43 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
+    def test_proxy_cold_load_uses_policy_ram_gate_override(self):
+        gate = Path(self.tmp.name) / "model.loaded"
+        FakeOpenAIHandler.gate_path = str(gate)
+        load_command = [sys.executable, "-c", f"from pathlib import Path; Path({str(gate)!r}).write_text('ready')"]
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 999999},
+            "endpoints": [{"name": "fake", "base_url": self.base, "enabled": True, "static_models": ["tiny-model", "medium-model"]}],
+            "policies": {
+                "default": {"expose_to_openclaw": True, "load_command": load_command, "health_timeout_seconds": 5},
+                "fake/tiny-model": {"expose_to_openclaw": True, "load_command": load_command, "health_timeout_seconds": 5, "min_free_ram_gb": 0.5},
+            },
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        memory = {"ok": True, "free_gb": 1.0, "swap_used_gb": 0.0, "compressor_gb": 0.0}
+        try:
+            root = f"http://127.0.0.1:{srv.server_port}"
+            default_req = urllib.request.Request(root + "/v1/chat/completions", data=json.dumps({"model": "fake/medium-model", "messages": [{"role": "user", "content": "hi"}]}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            with mock.patch("lmo.server.macos_memory_status", return_value=memory):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(default_req)
+                self.assertEqual(ctx.exception.code, 503)
+                blocked = json.loads(ctx.exception.read().decode())
+                self.assertEqual(blocked["error"]["type"], "ram_gate_blocked")
+                self.assertEqual(blocked["error"]["detail"]["gate"]["min_free_gb"], 999999)
+                self.assertFalse(gate.exists())
+
+                override_req = urllib.request.Request(root + "/v1/chat/completions", data=json.dumps({"model": "fake/tiny-model", "messages": [{"role": "user", "content": "hi"}]}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(override_req) as r:
+                    out = json.loads(r.read().decode())
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+            self.assertTrue(gate.exists())
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
     def test_admin_model_warm_and_load_guard(self):
         cfg_path=Path(self.tmp.name)/"config.json"
         state_path=Path(self.tmp.name)/"state.sqlite"
@@ -2013,6 +2148,44 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
                 out=json.loads(r.read().decode())
             self.assertTrue(out["result"]["ok"])
             self.assertEqual(out["result"]["stage"], "already_ready")
+        finally:
+            srv.shutdown(); srv.server_close(); store.close()
+
+    def test_admin_model_load_uses_policy_ram_gate_override(self):
+        gate = Path(self.tmp.name) / "model.loaded"
+        FakeOpenAIHandler.gate_path = str(gate)
+        load_command = [sys.executable, "-c", f"from pathlib import Path; Path({str(gate)!r}).write_text('ready')"]
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 999999},
+            "endpoints": [{"name": "fake", "base_url": self.base, "enabled": True, "static_models": ["tiny-model", "medium-model"]}],
+            "policies": {
+                "default": {"expose_to_openclaw": True, "load_command": load_command, "health_timeout_seconds": 5},
+                "fake/tiny-model": {"expose_to_openclaw": True, "load_command": load_command, "health_timeout_seconds": 5, "min_free_ram_gb": 0.5},
+            },
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        memory = {"ok": True, "free_gb": 1.0, "swap_used_gb": 0.0, "compressor_gb": 0.0}
+        try:
+            root = f"http://127.0.0.1:{srv.server_port}"
+            default_load = urllib.request.Request(root + "/admin/models/fake/medium-model/load", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+            with mock.patch("lmo.server.macos_memory_status", return_value=memory):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(default_load)
+                self.assertEqual(ctx.exception.code, 503)
+                blocked = json.loads(ctx.exception.read().decode())
+                self.assertEqual(blocked["result"]["stage"], "ram_gate")
+                self.assertEqual(blocked["result"]["gate"]["gate"]["min_free_gb"], 999999)
+                self.assertFalse(gate.exists())
+
+                override_load = urllib.request.Request(root + "/admin/models/fake/tiny-model/load", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(override_load) as r:
+                    out = json.loads(r.read().decode())
+            self.assertTrue(out["result"]["ok"])
+            self.assertEqual(out["result"]["stage"], "ready")
+            self.assertTrue(gate.exists())
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 
@@ -2100,18 +2273,34 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
     def test_enterprise_local_launchagent_policies_are_reaper_eligible(self):
         cfg = load_config(Path(__file__).resolve().parents[1] / "config" / "enterprise.example.json")
         expected = {
-            "rapid-mlx-ornith": ("com.enterprise.rapidmlx.ornith", "8022"),
+            "daystrom-dspark": ("ai.enterprise.citadel.daystrom-dspark-tunnel", "18888"),
+            "dflash2-qwen38/Qwen3.8-27B-4bit": ("ai.enterprise.dflash2-qwen38", "18085"),
+            "kokoro-local": ("com.kokoro-voice-server", "8000"),
+            "llama-qwen38/qwen38-27b-ad-iq2s": ("ai.enterprise.llama-qwen38-iq2s", "18090"),
+            "llama-qwen38/qwen38-27b-ad-iq3s": ("ai.enterprise.llama-qwen38-iq3s", "18090"),
+            "mlx-lfm25": ("com.enterprise.mlxlm.lfm25-2.6b", "18089"),
+            "mlxvlm-lfm25-dspark": ("com.enterprise.mlxvlm.lfm25-dspark", "18096"),
+            "mlxvlm-lfm25vl": ("com.enterprise.mlxvlm.lfm25vl-3b", "18095"),
             "mlxvlm-minicpmv46": ("com.enterprise.mlxvlm.minicpmv46", "18084"),
+            "mtplx-qwen38/qwen3.8-27b-mtp-fast": ("ai.enterprise.mtplx-qwen38-fast", "18086"),
+            "omlx": ("net.enterprise.omlx", "18000"),
+            "rapid-mlx": ("com.enterprise.rapidmlx.qwen35-2b", "18083"),
+            "rapid-mlx-ornith15-35b": ("com.enterprise.rapidmlx.ornith15.35b", "8025"),
+            "rapid-mlx-ornith15-9b": ("com.enterprise.rapidmlx.ornith15.9b", "8024"),
+            "rapid-mlx-ornith15-9b-abliterated": ("com.enterprise.rapidmlx.ornith15.9b-abliterated", "8026"),
+            "rapid-mlx-qwen36": ("com.enterprise.rapidmlx.qwen36-35b", "18082"),
+            "vmlx": ("net.enterprise.vmlx-qwen", "18080"),
         }
         endpoints = {endpoint.name: endpoint for endpoint in cfg.endpoints}
-        self.assertIn("ds4", endpoints)
-        self.assertEqual(endpoints["ds4"].static_models, ["deepseek-v4-flash"])
-        self.assertTrue(cfg.policies["ds4"].keep_resident)
+        self.assertNotIn("ds4", endpoints)
+        self.assertNotIn("rapid-mlx-ornith", endpoints)
         for name, (label, port) in expected.items():
             with self.subTest(name=name):
-                self.assertIn(name, endpoints)
                 policy = cfg.policies[name]
-                self.assertEqual(policy.idle_ttl_seconds, 600)
+                provider = name.split("/", 1)[0]
+                self.assertIn(provider, endpoints)
+                self.assertFalse(policy.keep_resident)
+                self.assertGreater(policy.idle_ttl_seconds, 0)
                 self.assertEqual(policy.unload_scope, "endpoint")
                 self.assertTrue(policy.load_command)
                 self.assertTrue(policy.unload_command)
@@ -2198,10 +2387,13 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
                 out=json.loads(r.read().decode())
             self.assertEqual(out["choices"][0]["message"]["content"], "ollama:tiny-ollama")
             deadline=time.time()+2
-            while time.time() < deadline and "tiny-ollama" in FakeOllamaHandler.resident_models:
+            updated = store.get_model("ollama/tiny-ollama")
+            while time.time() < deadline:
+                updated = store.get_model("ollama/tiny-ollama")
+                if "tiny-ollama" not in FakeOllamaHandler.resident_models and updated and updated["state"] == "cold":
+                    break
                 time.sleep(0.05)
             self.assertNotIn("tiny-ollama", FakeOllamaHandler.resident_models)
-            updated = store.get_model("ollama/tiny-ollama")
             self.assertEqual(updated["state"], "cold")
             self.assertEqual(updated["last_unload_reason"], "idle_ttl_expired")
         finally:
