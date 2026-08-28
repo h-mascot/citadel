@@ -288,6 +288,26 @@
       "static_only": true
     },
     {
+      "allowed_models": [
+        "qwen/qwen3.8-27b"
+      ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/groq-key-json.sh",
+      "api_key_json_key": "GROQ_API_KEY",
+      "auth_header": true,
+      "base_url": "https://api.groq.com/openai/v1",
+      "enabled": true,
+      "headers": {
+        "Accept": "application/json",
+        "User-Agent": "Hermes-Citadel/1.0 (Groq OpenAI-compatible)"
+      },
+      "kind": "openai",
+      "name": "groq",
+      "static_models": [
+        "qwen/qwen3.8-27b"
+      ],
+      "static_only": false
+    },
+    {
       "api_key_command": "/Users/enterprise/Code/citadel/scripts/ada-openclaw-key-json.sh xai XAI_API_KEY",
       "api_key_json_key": "XAI_API_KEY",
       "auth_header": true,
@@ -1015,6 +1035,13 @@
     "glm52": "zai/glm-5.2",
     "glm53": "zai/glm-5.3",
     "glm53flash": "zai/glm-5.3-flash",
+    "groq/qwen38-27b": {
+      "description": "Groq-hosted Qwen/Qwen3.8-27B cloud route; 131042 context, 16384 max completion tokens, tools/json/reasoning per Groq /models metadata. Key currently sourced from legacy Ada stash, not Vaultwarden.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 10,
+      "target": "groq/qwen/qwen3.8-27b"
+    },
     "k2.7code": "kimi-code/kimi-k2.7-code",
     "kimi2.7code": "kimi-code/kimi-k2.7-code",
     "kimi27code": "kimi-code/kimi-k2.7-code",
@@ -1522,6 +1549,29 @@
       "keep_resident": true,
       "max_concurrent_requests": 10,
       "max_output_tokens": 65536,
+      "warmup_timeout_seconds": 120
+    },
+    "groq": {
+      "benchmark_eligible": false,
+      "context_window": 131042,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 16384,
+      "warmup_timeout_seconds": 120
+    },
+    "groq/qwen/qwen3.8-27b": {
+      "benchmark_eligible": false,
+      "context_window": 131042,
+      "default_max_tokens": 1024,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 10,
+      "max_output_tokens": 16384,
       "warmup_timeout_seconds": 120
     },
     "kimi-code": {
