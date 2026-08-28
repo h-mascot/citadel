@@ -1289,6 +1289,8 @@ class LMOHandler(BaseHTTPRequestHandler):
         compat = _compat(endpoint)
         if not compat.supports_temperature:
             upstream_body.pop("temperature", None)
+        for param in compat.drop_params:
+            upstream_body.pop(param, None)
         if not compat.supports_developer_role:
             for message in upstream_body.get("messages") or []:
                 if isinstance(message, dict) and message.get("role") == "developer":

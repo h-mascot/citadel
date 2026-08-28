@@ -50,6 +50,7 @@ class Compat:
     supports_developer_role: bool = True
     requires_string_content: bool = False
     strict_message_keys: bool = False
+    drop_params: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "Compat":
@@ -60,6 +61,17 @@ class Compat:
                 if key in raw:
                     return bool(raw[key])
             return default
+
+        def _string_tuple(*keys: str) -> tuple[str, ...]:
+            for key in keys:
+                if key not in raw:
+                    continue
+                value = raw[key]
+                if isinstance(value, str):
+                    return (value,) if value else ()
+                if isinstance(value, list):
+                    return tuple(str(item) for item in value if str(item))
+            return ()
 
         return cls(
             supports_temperature=_get(
@@ -74,6 +86,7 @@ class Compat:
             strict_message_keys=_get(
                 "strictMessageKeys", "strict_message_keys", default=False
             ),
+            drop_params=_string_tuple("dropParams", "drop_params", "unsupportedParams", "unsupported_params"),
         )
 
 

@@ -295,6 +295,11 @@
       "api_key_json_key": "GROQ_API_KEY",
       "auth_header": true,
       "base_url": "https://api.groq.com/openai/v1",
+      "compat": {
+        "dropParams": [
+          "thinking"
+        ]
+      },
       "enabled": true,
       "headers": {
         "Accept": "application/json",
