@@ -5,6 +5,13 @@
       "expose": true,
       "max_concurrent_requests": 10,
       "target": "anthropic/claude-opus-5"
+    },
+    "daystrom/glm53-exl3": {
+      "description": "Benchmark-only GLM-5.3-Flash EXL3-TR3 4bpw + incoai DFlash2 on Daystrom 2x DGX Spark; pinned Mia-AiLab rev 024db9f7e9871e8efdf21538ba55af7442be3cd5 and incoai rev 7d74cdd881ed7e32c31175984a67823127b66cfe; hidden from broad catalog.",
+      "expose": false,
+      "fail_closed": true,
+      "max_concurrent_requests": 1,
+      "target": "daystrom-dspark/GLM-5.3-Flash-EXL3"
     }
   },
   "canaries": [
@@ -555,7 +562,8 @@
         "deepseek-v4-flash-0731",
         "glm-5.3-flash-nvfp4",
         "glm-5.3-flash-dflash2",
-        "Qwen3.8-Flash-Next-NVFP4"
+        "Qwen3.8-Flash-Next-NVFP4",
+        "GLM-5.3-Flash-EXL3"
       ],
       "auth_header": false,
       "base_url": "http://127.0.0.1:18888/v1",
@@ -568,7 +576,8 @@
         "deepseek-v4-flash-0731",
         "glm-5.3-flash-nvfp4",
         "glm-5.3-flash-dflash2",
-        "Qwen3.8-Flash-Next-NVFP4"
+        "Qwen3.8-Flash-Next-NVFP4",
+        "GLM-5.3-Flash-EXL3"
       ],
       "static_only": false
     },
@@ -2563,6 +2572,53 @@
       "max_concurrent_requests": 10,
       "max_output_tokens": 131072,
       "warmup_timeout_seconds": 120
+    },
+    "daystrom-dspark/GLM-5.3-Flash-EXL3": {
+      "benchmark_eligible": true,
+      "context_window": 1000000,
+      "default_max_tokens": 16000,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 60,
+      "idle_ttl_seconds": 7200,
+      "keep_resident": true,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "ai.enterprise.citadel.daystrom-dspark-tunnel",
+        "--endpoint",
+        "http://127.0.0.1:18888/v1",
+        "--model",
+        "GLM-5.3-Flash-EXL3",
+        "--port",
+        "18888",
+        "--timeout",
+        "3600"
+      ],
+      "load_timeout_seconds": 3900,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 16000,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 0,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "ai.enterprise.citadel.daystrom-dspark-tunnel",
+        "--endpoint",
+        "http://127.0.0.1:18888/v1",
+        "--model",
+        "GLM-5.3-Flash-EXL3",
+        "--port",
+        "18888",
+        "--timeout",
+        "45",
+        "--allow-orphan-port-kill"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Reply exactly: GLM53_EXL3_DAYSTROM_OK",
+      "warmup_timeout_seconds": 3600
     }
   },
   "ram_gate": {
