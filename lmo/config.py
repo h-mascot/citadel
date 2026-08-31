@@ -178,6 +178,55 @@ class LMOConfig:
     fairness: dict[str, Any] = field(default_factory=dict)
 
 
+
+_SSH_OPTIONS_WITH_ARGUMENTS = frozenset({
+    "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J",
+    "-L", "-l", "-m", "-O", "-P", "-p", "-Q", "-R", "-S", "-W", "-w",
+})
+
+
+def _ssh_command_hostname(command: list[str]) -> str | None:
+    # Return an SSH command's hostname while skipping option arguments.
+    if not command or Path(str(command[0])).name != "ssh":
+        return None
+
+    index = 1
+    while index < len(command):
+        token = str(command[index])
+        if token == "--":
+            index += 1
+            break
+        if token == "-o":
+            if index + 1 >= len(command):
+                raise ValueError("SSH command option '-o' is missing its argument")
+            index += 2
+            continue
+        if token.startswith("-o") and len(token) > 2:
+            index += 1
+            continue
+        if token in _SSH_OPTIONS_WITH_ARGUMENTS:
+            if index + 1 >= len(command):
+                raise ValueError(f"SSH command option {token!r} is missing its argument")
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        break
+
+    if index >= len(command):
+        raise ValueError("SSH command has no hostname")
+    return str(command[index])
+
+
+def _validate_lifecycle_command(policy_name: str, command_name: str, command: list[str]) -> None:
+    hostname = _ssh_command_hostname(command)
+    if hostname and "=" in hostname:
+        raise ValueError(
+            f"{policy_name}.{command_name} parses {hostname!r} as the SSH hostname; "
+            "option assignments must be preceded by '-o'"
+        )
+
 def _expand_path(value: str | None, default: str) -> Path:
     return Path(value or default).expanduser()
 
@@ -223,6 +272,9 @@ def load_config(path: str | Path | None) -> LMOConfig:
         endpoints.append(EndpointConfig(**clean))
     raw_policies = data.get("policies", {}) or {}
     policies = {name: Policy(**policy) for name, policy in raw_policies.items()}
+    for policy_name, policy in policies.items():
+        _validate_lifecycle_command(policy_name, "load_command", policy.load_command)
+        _validate_lifecycle_command(policy_name, "unload_command", policy.unload_command)
     if "default" not in policies:
         policies["default"] = Policy()
     return LMOConfig(

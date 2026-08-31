@@ -587,7 +587,7 @@
       ],
       "auth_header": false,
       "base_url": "http://127.0.0.1:18888/v1",
-      "enabled": false,
+      "enabled": true,
       "kind": "openai",
       "max_concurrent_requests": 6,
       "name": "daystrom-dspark-ablit",
@@ -772,6 +772,20 @@
       "requires_auth": false,
       "static_models": [
         "ornith-1.5-9b-abliterated-mlx-4bit"
+      ]
+    },
+    {
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:8027/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "rapid-mlx-qwen38-uncensored",
+      "requires_auth": false,
+      "static_models": [
+        "qwen38-27b-uncensored-mlx-4bit"
+      ],
+      "allowed_models": [
+        "qwen38-27b-uncensored-mlx-4bit"
       ]
     }
   ],
@@ -995,8 +1009,8 @@
       "target": "daystrom-dspark/deepseek-v4-flash-0731"
     },
     "daystrom/deepseek-ablit": {
-      "description": "Cold, byte-verified DeepSeek V4 Flash 0731 abliterated 32/32 rev 6c47916; explicit fail-closed route; manual activation only while official DSpark remains canonical",
-      "expose": false,
+      "description": "ACTIVE 2026-08-31: DeepSeek V4 Flash 0731 abliterated (100% refusal-direction ablation, MTP-preserved, rev 6c47916) dual DGX-Spark lane. Swapped in for Henry per direct request; official DSpark restore: daystrom restore-official script + alias flip back. GLM-5.3-Flash EXL3 lane stopped for this swap.",
+      "expose": true,
       "fail_closed": true,
       "max_concurrent_requests": 6,
       "target": "daystrom-dspark-ablit/deepseek-v4-flash-0731-ablit-100"
@@ -1105,6 +1119,13 @@
       "fail_closed": true,
       "max_concurrent_requests": 1,
       "target": "mtplx-qwen38/qwen3.8-27b-mtp-fast"
+    },
+    "qwen38/uncensored": {
+      "description": "Citadel-managed Qwen3.8-27B Uncensored MLX 4-bit on-demand lane (Enterprise, port 8027); wired 2026-08-30 for Henry's uncensored-model use; not a default route.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 1,
+      "target": "rapid-mlx-qwen38-uncensored/qwen38-27b-uncensored-mlx-4bit"
     }
   },
   "model_roots": [
@@ -1297,6 +1318,7 @@
         "/usr/bin/ssh",
         "-o",
         "BatchMode=yes",
+        "-o",
         "ConnectTimeout=10",
         "daystrom-u1",
         "/home/henrymascot/daystrom/variants/deepseek-v4-flash-0731-ablit-100/start"
@@ -1310,6 +1332,7 @@
         "/usr/bin/ssh",
         "-o",
         "BatchMode=yes",
+        "-o",
         "ConnectTimeout=10",
         "daystrom-u1",
         "/home/henrymascot/daystrom/variants/deepseek-v4-flash-0731-ablit-100/restore-official"
@@ -2619,6 +2642,58 @@
       "unload_timeout_seconds": 120,
       "warmup_prompt": "Reply exactly: GLM53_EXL3_DAYSTROM_OK",
       "warmup_timeout_seconds": 3600
+    },
+    "rapid-mlx-qwen38-uncensored": {
+      "benchmark_eligible": false,
+      "context_window": 262144,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 600,
+      "keep_resident": false,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.rapidmlx.qwen38-uncensored",
+        "--endpoint",
+        "http://127.0.0.1:8027/v1",
+        "--model",
+        "qwen38-27b-uncensored-mlx-4bit",
+        "--port",
+        "8027",
+        "--timeout",
+        "600",
+        "--exclusive-label",
+        "com.enterprise.rapidmlx.ornith15.9b",
+        "--exclusive-label",
+        "com.enterprise.rapidmlx.ornith15.9b-abliterated",
+        "--exclusive-label",
+        "com.enterprise.rapidmlx.ornith15.35b"
+      ],
+      "load_timeout_seconds": 600,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 16000,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 24,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.rapidmlx.qwen38-uncensored",
+        "--endpoint",
+        "http://127.0.0.1:8027/v1",
+        "--model",
+        "qwen38-27b-uncensored-mlx-4bit",
+        "--port",
+        "8027",
+        "--timeout",
+        "45",
+        "--allow-orphan-port-kill"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "warmup_timeout_seconds": 600
     }
   },
   "ram_gate": {
