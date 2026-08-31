@@ -2519,7 +2519,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(response)
         except Exception as exc:
-            classification = _classify_upstream_error(exc)
+            classification = _classify_upstream_exception(exc, default_timeout=self.server.proxy_timeout)
             ok = False
             error = f"{classification['error_type']}:{type(exc).__name__}: {exc}"[:1000]
             trace.update({"status": int(classification["status"]), "error_type": classification["error_type"]})
