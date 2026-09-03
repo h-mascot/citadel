@@ -637,7 +637,8 @@ def _anthropic_reasoning_fields_from_chat_body(body: dict[str, Any]) -> dict[str
 # Gemini ``generationConfig.thinkingConfig`` translation.
 #
 # The Gemini Vertex / Gemini API family accepts a ``thinkingConfig`` sub-object
-# inside ``generationConfig``. The dial is ``thinkingBudget`` (integer tokens).
+# inside ``generationConfig``. Most routes use ``thinkingBudget`` (integer
+# tokens). Gemini 3.7/3.8 Flash use the native ``thinkingLevel`` enum instead.
 # Sending ``0`` disables budgeted thinking (matches user-supplied "minimal");
 # sending ``-1`` would request auto/dynamic but we never ask for that here —
 # the caller picks an explicit level.
@@ -653,6 +654,8 @@ _GEMINI_THINKING_BUDGET_BY_EFFORT: dict[str, int] = {
     "xhigh": 16384,
     "max": 32768,
 }
+_GEMINI_THINKING_LEVEL_MODELS = {"gemini-3.7-flash", "gemini-3.8-flash"}
+_GEMINI_THINKING_LEVEL_BY_EFFORT = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
 
 
 def _gemini_summary_from_chat_body(body: dict[str, Any]) -> str | None:
@@ -677,7 +680,7 @@ def _gemini_summary_from_chat_body(body: dict[str, Any]) -> str | None:
     return None
 
 
-def _gemini_thinking_config_from_chat_body(body: dict[str, Any]) -> dict[str, Any]:
+def _gemini_thinking_config_from_chat_body(body: dict[str, Any], route_model: str | None = None) -> dict[str, Any]:
     """Translate a Chat-Completions reasoning dial into Gemini ``thinkingConfig``.
 
     Returns an empty dict when no reasoning is requested — caller should merge
@@ -690,10 +693,15 @@ def _gemini_thinking_config_from_chat_body(body: dict[str, Any]) -> dict[str, An
     effort = _reasoning_effort_from_chat_body(body)
     if not effort:
         return {}
+    include_thoughts = _gemini_summary_from_chat_body(body) in {"detailed", "auto"}
+    if route_model in _GEMINI_THINKING_LEVEL_MODELS:
+        level = _GEMINI_THINKING_LEVEL_BY_EFFORT.get(effort)
+        if level is None:
+            return {}
+        return {"thinkingLevel": level, "includeThoughts": include_thoughts}
     budget = _GEMINI_THINKING_BUDGET_BY_EFFORT.get(effort)
     if budget is None:
         return {}
-    include_thoughts = _gemini_summary_from_chat_body(body) in {"detailed", "auto"}
     return {"thinkingBudget": budget, "includeThoughts": include_thoughts}
 
 
@@ -2004,7 +2012,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     generation_config["maxOutputTokens"] = body.get("max_tokens")
                 if body.get("temperature") is not None:
                     generation_config["temperature"] = body.get("temperature")
-                thinking_config = _gemini_thinking_config_from_chat_body(body)
+                thinking_config = _gemini_thinking_config_from_chat_body(body, route_model=record["route_model"])
                 if thinking_config:
                     # Starve-proof: never let a thinking budget eat the entire
                     # output cap (empty-content responses). If the caller-capped
@@ -2012,7 +2020,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     # disable budgeted thinking for this request.
                     capped_max = generation_config.get("maxOutputTokens")
                     if isinstance(capped_max, int) and capped_max > 0:
-                        budget = thinking_config.get("thinkingBudget", 0)
+                        budget = thinking_config.get("thinkingBudget")
                         if isinstance(budget, int) and capped_max <= budget + 32:
                             thinking_config = {"thinkingBudget": 0, "includeThoughts": False}
                     generation_config["thinkingConfig"] = thinking_config
