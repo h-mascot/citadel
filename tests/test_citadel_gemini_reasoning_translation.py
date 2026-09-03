@@ -3,8 +3,10 @@
 Citadel accepts ``reasoning: { effort, summary }`` from the caller (and several
 legacy top-level shapes) but until recently silently dropped the dial when
 routing to a ``google-generative-ai`` upstream — Gemini uses a different
-``generationConfig.thinkingConfig`` envelope and needs an explicit
-``thinkingBudget`` integer. These tests pin the mapping so it cannot regress.
+``generationConfig.thinkingConfig`` envelope. Most Gemini routes use an
+explicit ``thinkingBudget`` integer; exact Gemini 3.7/3.8 Flash routes use
+native ``thinkingLevel`` values. These tests pin the mapping so it cannot
+regress.
 
 The tests are pure function calls against the helper — no network, no config,
 no fixtures. They mirror the style of ``test_citadel_tool_translation_self.py``
@@ -78,6 +80,46 @@ def test_max_to_32768():
 
 
 # ---------------------------------------------------------------------------
+# Exact Gemini 3.7/3.8 Flash route models use native thinkingLevel
+# ---------------------------------------------------------------------------
+
+def test_gemini_37_38_flash_use_native_thinking_levels():
+    for route_model in ("gemini-3.7-flash", "gemini-3.8-flash"):
+        for effort, level in {"low": "LOW", "medium": "MEDIUM", "high": "HIGH"}.items():
+            out = _gemini_thinking_config_from_chat_body(
+                {"reasoning": {"effort": effort}},
+                route_model=route_model,
+            )
+            assert out == {"thinkingLevel": level, "includeThoughts": False}, (route_model, effort, out)
+
+
+def test_gemini_37_38_flash_native_levels_preserve_include_thoughts():
+    out = _gemini_thinking_config_from_chat_body(
+        {"reasoning": {"effort": "high", "summary": "auto"}},
+        route_model="gemini-3.8-flash",
+    )
+    assert out == {"thinkingLevel": "HIGH", "includeThoughts": True}
+
+
+def test_gemini_37_38_flash_omit_unsupported_thinking_levels():
+    for route_model in ("gemini-3.7-flash", "gemini-3.8-flash"):
+        for effort in ("minimal", "xhigh", "max"):
+            out = _gemini_thinking_config_from_chat_body(
+                {"reasoning": {"effort": effort}},
+                route_model=route_model,
+            )
+            assert out == {}, (route_model, effort, out)
+
+
+def test_only_exact_gemini_37_38_flash_models_use_native_levels():
+    out = _gemini_thinking_config_from_chat_body(
+        {"reasoning": {"effort": "high"}},
+        route_model="gemini-3.8-flash-lite",
+    )
+    assert out == {"thinkingBudget": 8192, "includeThoughts": False}, out
+
+
+# ---------------------------------------------------------------------------
 # Input shapes — make sure we use the same extractor the rest of Citadel uses
 # ---------------------------------------------------------------------------
 
@@ -127,6 +169,10 @@ if __name__ == "__main__":
     test_high_to_8192()
     test_xhigh_to_16384()
     test_max_to_32768()
+    test_gemini_37_38_flash_use_native_thinking_levels()
+    test_gemini_37_38_flash_native_levels_preserve_include_thoughts()
+    test_gemini_37_38_flash_omit_unsupported_thinking_levels()
+    test_only_exact_gemini_37_38_flash_models_use_native_levels()
     test_no_reasoning_field_yields_no_thinking_config()
     test_top_level_thinking_field_also_works()
     test_summary_detailed_sets_include_thoughts_true()
