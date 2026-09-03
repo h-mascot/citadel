@@ -2707,8 +2707,8 @@
     },
     "modelbest/MiniCPM5-2B-0822": {
       "context_window": 32768,
-      "max_output_tokens": 4096,
-      "default_max_tokens": 4096,
+      "max_output_tokens": 8192,
+      "default_max_tokens": 8192,
       "warmup_prompt": "Return OK",
       "health_timeout_seconds": 30,
       "warmup_timeout_seconds": 120,
