@@ -788,6 +788,22 @@
       "allowed_models": [
         "qwen38-27b-uncensored-mlx-4bit"
       ]
+    },
+    {
+      "api_key_command": "cat /Users/enterprise/.hermes/secrets/openbmb-modelbest.key",
+      "auth_header": true,
+      "base_url": "https://api.modelbest.cn/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "modelbest",
+      "requires_auth": true,
+      "static_models": [
+        "MiniCPM5-2B-0822"
+      ],
+      "static_only": true,
+      "headers": {
+        "User-Agent": "Hermes-Citadel/1.0 (OpenBMB ModelBest)"
+      }
     }
   ],
   "fairness": {
@@ -2688,6 +2704,24 @@
       "unload_timeout_seconds": 120,
       "warmup_prompt": "Return exactly WARMUP_OK",
       "warmup_timeout_seconds": 600
+    },
+    "modelbest/MiniCPM5-2B-0822": {
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "default_max_tokens": 4096,
+      "warmup_prompt": "Return OK",
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120,
+      "load_timeout_seconds": 120,
+      "unload_timeout_seconds": 120,
+      "max_concurrent_requests": 1,
+      "min_reasoning_max_tokens": {
+        "xai_thought_level": 4096
+      },
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "load_command": [],
+      "unload_command": []
     }
   },
   "ram_gate": {
@@ -2702,5 +2736,26 @@
   "trace_enabled": true,
   "trace_payload_hashes": true,
   "trace_retention_limit": 10000,
-  "upstream_timeout_seconds": 1200
+  "upstream_timeout_seconds": 1200,
+  "_onboard_meta": [
+    {
+      "model_id": "MiniCPM5-2B-0822",
+      "endpoint": "modelbest",
+      "endpoint_base_url": "https://api.modelbest.cn/v1",
+      "endpoint_kind": "openai",
+      "synthesised_by": "citadel model onboard",
+      "phase_summary": {
+        "A_reachability": "ok",
+        "B_reasoning": "ok",
+        "C_window": "skipped",
+        "D_modalities": "partial",
+        "E_pricing": "skipped"
+      },
+      "recommended_reasoning_dials": [
+        "openai_chat_reasoning_effort",
+        "xai_thought_level"
+      ],
+      "vendor_pricing_url": null
+    }
+  ]
 }
