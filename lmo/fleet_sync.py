@@ -243,6 +243,16 @@ def _is_citadel_allowed_model_key(key: str) -> bool:
     return key.startswith("citadel/") or key.startswith("citadel-")
 
 
+def _openclaw_policy_model_ref(provider_name: str, model_id: Any) -> str | None:
+    """Return a policy-safe provider/model ref, excluding path-backed IDs."""
+    if not isinstance(model_id, str) or not model_id:
+        return None
+    model_ref = f"{provider_name}/{model_id}"
+    if model_id.startswith(("/", "\\")) or "//" in model_ref:
+        return None
+    return model_ref
+
+
 def hermes_provider_block(
     records: list[dict[str, Any]],
     proxy_base_url: str,
@@ -386,7 +396,9 @@ def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, An
                     for model in block.get("models", []) or []:
                         if not isinstance(model, dict) or not model.get("id"):
                             continue
-                        model_ref = f"{provider_name}/{model['id']}"
+                        model_ref = _openclaw_policy_model_ref(provider_name, model["id"])
+                        if model_ref is None:
+                            continue
                         if model_ref not in existing:
                             policy_allow.append(model_ref)
                             existing.add(model_ref)

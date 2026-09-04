@@ -112,6 +112,27 @@ def test_merge_openclaw_provider_prunes_stale_managed_policy_refs():
     ]
 
 
+def test_model_policy_excludes_path_backed_refs_but_keeps_catalog_entries():
+    path_model = "enterprise-mlx//Users/enterprise/models/local-model"
+    config = {
+        "models": {"providers": {}},
+        "agents": {"defaults": {"modelPolicy": {"allow": ["existing/model"]}}},
+    }
+
+    updated = merge_openclaw_provider(
+        config,
+        {
+            "citadel": {"models": [{"id": path_model}]},
+            "citadel-all": {"models": [{"id": "citadel/luna"}]},
+        },
+    )
+
+    policy_allow = updated["agents"]["defaults"]["modelPolicy"]["allow"]
+    assert policy_allow == ["existing/model", "citadel-all/citadel/luna"]
+    assert f"citadel/{path_model}" in updated["agents"]["defaults"]["models"]
+    assert updated["models"]["providers"]["citadel"]["models"] == [{"id": path_model}]
+
+
 def test_write_target_file_and_backup_are_owner_only(tmp_path):
     config_path = tmp_path / "openclaw.json"
     config_path.write_text("old")
