@@ -12,6 +12,91 @@
       "fail_closed": true,
       "max_concurrent_requests": 1,
       "target": "daystrom-dspark/GLM-5.3-Flash-EXL3"
+    },
+    "citadel/luna": {
+      "description": "GPT-5.6 Luna through the isolated Citadel Codex account pool.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 2,
+      "target": "openai-codex/gpt-5.6-luna"
+    },
+    "citadel/sol": {
+      "description": "GPT-5.6 Sol through the isolated Citadel Codex account pool.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 2,
+      "target": "openai-codex/gpt-5.6-sol"
+    }
+  },
+  "codex_authorization_groups": [
+    "henry-codex"
+  ],
+  "proxy_api_key_env": "CITADEL_PROXY_API_KEY",
+  "http_failover_active_enabled": true,
+  "providers": {
+    "openai-codex": {
+      "kind": "codex_app_server",
+      "enabled": true,
+      "profiles": {
+        "personal": {
+          "enabled": true,
+          "containment_verified": true,
+          "authorization_group": "henry-codex",
+          "auth_home": "/Users/enterprise/.codex-keyring/accounts/personal",
+          "priority": 100,
+          "max_concurrent_turns": 1,
+          "transport": {
+            "kind": "stdio",
+            "argv": [
+              "/Users/enterprise/.local/bin/codex",
+              "app-server"
+            ],
+            "cwd": "/Users/enterprise/.citadel/codex-runtime/personal"
+          }
+        },
+        "herald": {
+          "enabled": true,
+          "containment_verified": true,
+          "authorization_group": "henry-codex",
+          "auth_home": "/Users/enterprise/.codex-keyring/accounts/herald",
+          "priority": 200,
+          "max_concurrent_turns": 1,
+          "transport": {
+            "kind": "stdio",
+            "argv": [
+              "/Users/enterprise/.local/bin/codex",
+              "app-server"
+            ],
+            "cwd": "/Users/enterprise/.citadel/codex-runtime/herald"
+          }
+        }
+      },
+      "account_pools": {
+        "henry-codex": {
+          "enabled": true,
+          "authorization_group": "henry-codex",
+          "profiles": [
+            "personal",
+            "herald"
+          ],
+          "affinity_ttl_seconds": 86400,
+          "rebind_on_preoutput_quota": true
+        }
+      }
+    }
+  },
+  "models": {
+    "openai-codex/gpt-5.6-luna": {
+      "provider": "openai-codex",
+      "upstream_model": "gpt-5.6-luna",
+      "account_pool": "henry-codex",
+      "failure_domain": "openai-codex-service"
+    },
+    "openai-codex/gpt-5.6-sol": {
+      "provider": "openai-codex",
+      "upstream_model": "gpt-5.6-sol",
+      "account_pool": "henry-codex",
+      "failure_domain": "openai-codex-service"
     }
   },
   "canaries": [
@@ -819,6 +904,7 @@
   },
   "fleet_sync": {
     "backup_dir": "/Users/enterprise/.citadel/backups/fleet-sync",
+    "proxy_api_key_env": "CITADEL_PROXY_API_KEY",
     "fallback_replacements": {
       "kimi-code/kimi-for-coding": "kimi-code/kimi-k2.7-code",
       "moonshot/kimi-k2.7-code": "kimi-code/kimi-k2.7-code",

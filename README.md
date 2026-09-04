@@ -118,6 +118,13 @@ python3 -m unittest discover -s tests -v
 bash scripts/gate.sh
 ```
 
+## Intelligent failover and Codex app-server
+
+Configuration examples, provider and billing boundaries, and safe rollout
+guidance are in [docs/intelligent-failover.md](docs/intelligent-failover.md).
+Keep Codex profiles and account pools disabled until their executable, argv,
+and external auth-home boundaries have been reviewed.
+
 ## Safety defaults
 
 - Admin and proxy bind to `127.0.0.1` unless explicitly overridden.

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,6 +18,8 @@ import urllib.request
 
 
 DEFAULT_FALLBACK_REPLACEMENTS: dict[str, str] = {}
+_PROXY_API_KEY_ENV_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+_DRY_RUN_PROXY_API_KEY_PREFIX = "${"
 
 try:  # Hermes config is YAML. Keep Citadel core stdlib-only for non-Hermes paths.
     import yaml  # type: ignore
@@ -48,6 +51,7 @@ class FleetSyncConfig:
     backup_dir: Path = Path("~/.citadel/backups/fleet-sync").expanduser()
     fallback_replacements: dict[str, str] = field(default_factory=dict)
     targets: list[FleetTarget] = field(default_factory=list)
+    proxy_api_key_env: str | None = None
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -60,6 +64,13 @@ def sha256_text(text: str) -> str:
 
 def redacted_path(path: str) -> str:
     return path.replace(str(Path.home()), "~")
+
+
+def _redacted_error(exc: Exception, secret: str | None = None) -> str:
+    message = f"{type(exc).__name__}: {exc}"
+    if secret:
+        message = message.replace(secret, "[REDACTED]")
+    return message
 
 
 def openclaw_model_block(record: dict[str, Any]) -> dict[str, Any]:
@@ -90,6 +101,8 @@ def _supports_reasoning(record: dict[str, Any]) -> bool:
     provider = str(record.get("provider") or "")
     route = str(record.get("route_model") or record.get("id") or "")
     model_id = str(record.get("id") or "")
+    if provider == "openai-codex" and route.startswith("gpt-5"):
+        return True
     if provider == "azure-openai-responses" or "azure-openai-responses" in {provider, model_id}:
         return route.startswith("gpt-5")
     if provider == "anthropic" and route in {"claude-opus-4-8", "claude-opus-4-6", "claude-sonnet-4-6"}:
@@ -142,10 +155,15 @@ def alias_records_from_config(records: list[dict[str, Any]], cfg: LMOConfig) -> 
     return out
 
 
-def openclaw_provider_block(records: list[dict[str, Any]], proxy_base_url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+def openclaw_provider_block(
+    records: list[dict[str, Any]],
+    proxy_base_url: str,
+    headers: dict[str, str] | None = None,
+    proxy_api_key: str | None = None,
+) -> dict[str, Any]:
     block = {
         "api": "openai-completions",
-        "apiKey": "citadel-local",
+        "apiKey": proxy_api_key if proxy_api_key is not None else "citadel-local",
         "baseUrl": proxy_base_url,
         "models": [openclaw_model_block(r) for r in records],
         "timeoutSeconds": 1800,
@@ -180,7 +198,12 @@ def _dedupe_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str, headers: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
+def openclaw_provider_blocks(
+    records: list[dict[str, Any]],
+    proxy_base_url: str,
+    headers: dict[str, str] | None = None,
+    proxy_api_key: str | None = None,
+) -> dict[str, dict[str, Any]]:
     """Render Citadel as two OpenClaw provider buckets: Frontier and All.
 
     OpenClaw groups the model picker by provider. Keep the Citadel surface
@@ -200,7 +223,16 @@ def openclaw_provider_blocks(records: list[dict[str, Any]], proxy_base_url: str,
         "citadel-frontier": frontier,
         "citadel-all": records,
     }
-    return {name: openclaw_provider_block(bucket_records, proxy_base_url, headers=headers) for name, bucket_records in buckets.items() if bucket_records}
+    return {
+        name: openclaw_provider_block(
+            bucket_records,
+            proxy_base_url,
+            headers=headers,
+            proxy_api_key=proxy_api_key,
+        )
+        for name, bucket_records in buckets.items()
+        if bucket_records
+    }
 
 
 def _is_citadel_provider_key(key: str) -> bool:
@@ -211,9 +243,14 @@ def _is_citadel_allowed_model_key(key: str) -> bool:
     return key.startswith("citadel/") or key.startswith("citadel-")
 
 
-def hermes_provider_block(records: list[dict[str, Any]], proxy_base_url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+def hermes_provider_block(
+    records: list[dict[str, Any]],
+    proxy_base_url: str,
+    headers: dict[str, str] | None = None,
+    proxy_api_key: str | None = None,
+) -> dict[str, Any]:
     block = {
-        "api_key": "citadel-local",
+        "api_key": proxy_api_key if proxy_api_key is not None else "citadel-local",
         "base_url": proxy_base_url,
         "models": [r["id"] for r in records],
     }
@@ -370,12 +407,37 @@ def parse_fleet_sync_config(raw: dict[str, Any] | None) -> FleetSyncConfig:
             targets.append(target)
     return FleetSyncConfig(
         proxy_base_url=raw.get("proxy_base_url", "http://127.0.0.1:18100/v1"),
+        proxy_api_key_env=_parse_proxy_api_key_env(raw.get("proxy_api_key_env")),
         health_url=raw.get("health_url", "http://127.0.0.1:18100/admin/status"),
         latest_receipt_path=Path(raw.get("latest_receipt_path", "~/.citadel/fleet-sync/latest.json")).expanduser(),
         backup_dir=Path(raw.get("backup_dir", "~/.citadel/backups/fleet-sync")).expanduser(),
         fallback_replacements=dict(raw.get("fallback_replacements", {}) or {}),
         targets=targets,
     )
+
+
+def _parse_proxy_api_key_env(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or _PROXY_API_KEY_ENV_PATTERN.fullmatch(value) is None:
+        raise ValueError("fleet_sync.proxy_api_key_env must be a valid environment variable name")
+    return value
+
+
+def _proxy_api_key_for_rendering(fleet: FleetSyncConfig, *, dry_run: bool) -> str | None:
+    """Resolve the configured proxy key without exposing it to receipts."""
+    env_name = fleet.proxy_api_key_env
+    if env_name is None:
+        return None
+    token = os.environ.get(env_name)
+    if isinstance(token, str) and token and not any(char in token for char in "\x00\r\n"):
+        return token
+    if dry_run:
+        # Dry-run does not write a client config; this non-secret marker lets
+        # the prospective diff reflect that auth is configured without using
+        # the public legacy placeholder or leaking a token.
+        return f"{_DRY_RUN_PROXY_API_KEY_PREFIX}{env_name}}}"
+    raise RuntimeError("fleet_sync.proxy_api_key_env_missing")
 
 
 def gateway_health(url: str, timeout: float = 10.0) -> dict[str, Any]:
@@ -471,7 +533,14 @@ def attribution_headers_for_target(target: FleetTarget) -> dict[str, str]:
     }
 
 
-def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: FleetSyncConfig, *, dry_run: bool) -> dict[str, Any]:
+def sync_one_target(
+    target: FleetTarget,
+    records: list[dict[str, Any]],
+    fleet: FleetSyncConfig,
+    *,
+    dry_run: bool,
+    proxy_api_key: str | None = None,
+) -> dict[str, Any]:
     result: dict[str, Any] = {
         "id": target.id,
         "kind": target.kind,
@@ -482,8 +551,15 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
     }
     try:
         headers = attribution_headers_for_target(target)
+        if proxy_api_key is None and fleet.proxy_api_key_env is not None:
+            proxy_api_key = _proxy_api_key_for_rendering(fleet, dry_run=dry_run)
         if target.kind == "openclaw":
-            provider_blocks = openclaw_provider_blocks(records, fleet.proxy_base_url, headers=headers)
+            provider_blocks = openclaw_provider_blocks(
+                records,
+                fleet.proxy_base_url,
+                headers=headers,
+                proxy_api_key=proxy_api_key,
+            )
             bucket_counts = {name: len(block.get("models", []) or []) for name, block in provider_blocks.items()}
             paths = [target.config_path]
             if target.models_path and target.models_path not in paths:
@@ -519,7 +595,12 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
                     })
                 result["files"].append(file_receipt)
         elif target.kind == "hermes":
-            provider = hermes_provider_block(records, fleet.proxy_base_url, headers=headers)
+            provider = hermes_provider_block(
+                records,
+                fleet.proxy_base_url,
+                headers=headers,
+                proxy_api_key=proxy_api_key,
+            )
             original_text = read_target_file(target, target.config_path)
             if yaml is None:
                 raise RuntimeError("PyYAML is required to sync Hermes config")
@@ -560,9 +641,102 @@ def sync_one_target(target: FleetTarget, records: list[dict[str, Any]], fleet: F
             raise ValueError(f"unsupported_target_kind:{target.kind}")
         result["ok"] = all(f.get("verified", True if dry_run else False) for f in result["files"])
     except Exception as exc:  # noqa: BLE001 - receipt must survive partial fleet failures
-        result["error"] = f"{type(exc).__name__}: {exc}"
+        result["error"] = _redacted_error(exc, proxy_api_key)
         result["ok"] = False
     return result
+
+
+def codex_route_records_from_config(cfg: LMOConfig) -> list[dict[str, Any]]:
+    """Build catalog records for configured Codex routes without probing them.
+
+    Fleet propagation must be able to expand exposed aliases such as
+    ``citadel/luna`` even though Codex app-server profiles are intentionally
+    not started during sync. Canonical account-pool routes remain hidden from
+    downstream clients; only their exposed aliases are eligible for export.
+    """
+    provider = getattr(cfg, "openai_codex", None)
+    if provider is None or not bool(getattr(provider, "enabled", False)):
+        return []
+    routes = getattr(provider, "models", {}) or {}
+    profiles = getattr(provider, "profiles", {}) or {}
+    account_pools = getattr(provider, "account_pools", {}) or {}
+    records: list[dict[str, Any]] = []
+    for route_id, route in routes.items():
+        provider_name = getattr(route, "provider", None)
+        account_pool_id = getattr(route, "account_pool", None)
+        if isinstance(route, dict):
+            provider_name = route.get("provider")
+            account_pool_id = route.get("account_pool")
+        if provider_name != "openai-codex":
+            continue
+        pool = account_pools.get(account_pool_id) if hasattr(account_pools, "get") else None
+        if pool is None or not bool(getattr(pool, "enabled", False)):
+            if isinstance(pool, dict):
+                pool_enabled = bool(pool.get("enabled", False))
+            else:
+                pool_enabled = False
+            if pool is None or not pool_enabled:
+                continue
+        pool_authorization_group = getattr(pool, "authorization_group", None)
+        pool_profile_ids = getattr(pool, "profiles", ())
+        if isinstance(pool, dict):
+            pool_authorization_group = pool.get("authorization_group")
+            pool_profile_ids = pool.get("profiles", ())
+        if not isinstance(pool_profile_ids, (list, tuple)):
+            continue
+        has_eligible_profile = False
+        for profile_id in pool_profile_ids:
+            profile = profiles.get(profile_id) if hasattr(profiles, "get") else None
+            if profile is None:
+                continue
+            profile_enabled = bool(getattr(profile, "enabled", False))
+            profile_contained = bool(getattr(profile, "containment_verified", False))
+            profile_authorization_group = getattr(profile, "authorization_group", None)
+            if isinstance(profile, dict):
+                profile_enabled = bool(profile.get("enabled", False))
+                profile_contained = bool(profile.get("containment_verified", False))
+                profile_authorization_group = profile.get("authorization_group")
+            if (
+                profile_enabled
+                and profile_contained
+                and isinstance(pool_authorization_group, str)
+                and bool(pool_authorization_group)
+                and isinstance(profile_authorization_group, str)
+                and profile_authorization_group == pool_authorization_group
+            ):
+                has_eligible_profile = True
+                break
+        if not has_eligible_profile:
+            continue
+        canonical_id = getattr(route, "id", route_id)
+        upstream_model = getattr(route, "upstream_model", None)
+        failure_domain = getattr(route, "failure_domain", None)
+        if isinstance(route, dict):
+            canonical_id = route.get("id", route_id)
+            upstream_model = route.get("upstream_model")
+            failure_domain = route.get("failure_domain")
+        if not isinstance(canonical_id, str) or not canonical_id:
+            continue
+        records.append({
+            "id": canonical_id,
+            "provider": "openai-codex",
+            "endpoint": "codex-app-server",
+            "route_model": str(upstream_model or ""),
+            "configured": True,
+            "routeable": True,
+            "healthy": True,
+            "loaded": False,
+            "state": "configured",
+            "benchmark_eligible": False,
+            "expose_to_openclaw": False,
+            "error": None,
+            "context_window": None,
+            "max_output_tokens": None,
+            "context_source": None,
+            "max_output_source": None,
+            "failure_domain": str(failure_domain or "openai-codex-service"),
+        })
+    return records
 
 
 def read_latest_fleet_receipt(path: Path) -> dict[str, Any] | None:
@@ -578,12 +752,25 @@ def sync_fleet(cfg: LMOConfig, fleet: FleetSyncConfig, *, dry_run: bool, receipt
     """Run the fleet sync. The same AuthCache is used for catalog discovery and
     gateway-health probe so a CLI process can show cache hits in its receipt."""
     cache = auth_cache or AuthCache()
-    routeable_records = [
+    proxy_api_key_error: str | None = None
+    try:
+        # Resolve before any target write. The value is held only in memory and
+        # is never placed in the receipt or an operator-facing error string.
+        proxy_api_key = _proxy_api_key_for_rendering(fleet, dry_run=dry_run)
+    except RuntimeError as exc:
+        proxy_api_key = None
+        proxy_api_key_error = str(exc)
+    discovered_records = [
         r.to_dict()
         for r in discover_catalog(cfg.endpoints, cfg.policies, cfg.model_roots, cache)
         if r.routeable
     ]
-    exposed_records = [r for r in routeable_records if r["expose_to_openclaw"]]
+    routeable_records = _dedupe_records(codex_route_records_from_config(cfg) + discovered_records)
+    exposed_records = [
+        r
+        for r in routeable_records
+        if r["expose_to_openclaw"] and r.get("provider") != "openai-codex"
+    ]
     records = _dedupe_records(exposed_records + alias_records_from_config(routeable_records, cfg))
     health = gateway_health(fleet.health_url)
     receipt: dict[str, Any] = {
@@ -597,14 +784,33 @@ def sync_fleet(cfg: LMOConfig, fleet: FleetSyncConfig, *, dry_run: bool, receipt
         "auth_cache_stats": cache.stats(),
         "targets": [],
     }
-    if not records:
+    if proxy_api_key_error is not None:
+        receipt["ok"] = False
+        receipt["error"] = proxy_api_key_error
+    elif not records:
         receipt["ok"] = False
         receipt["error"] = "no_routeable_exposed_models"
     elif health.get("ok") is not True:
         receipt["ok"] = False
         receipt["error"] = "citadel_health_check_failed"
     else:
-        receipt["targets"] = [sync_one_target(target, records, fleet, dry_run=dry_run) for target in fleet.targets]
+        if fleet.proxy_api_key_env is None:
+            # Preserve the legacy call shape for unconfigured fleet auth.
+            receipt["targets"] = [
+                sync_one_target(target, records, fleet, dry_run=dry_run)
+                for target in fleet.targets
+            ]
+        else:
+            receipt["targets"] = [
+                sync_one_target(
+                    target,
+                    records,
+                    fleet,
+                    dry_run=dry_run,
+                    proxy_api_key=proxy_api_key,
+                )
+                for target in fleet.targets
+            ]
         receipt["ok"] = bool(receipt["targets"]) and all(t.get("ok") for t in receipt["targets"])
     out = receipt_out or fleet.latest_receipt_path
     out.parent.mkdir(parents=True, exist_ok=True)

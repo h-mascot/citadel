@@ -124,6 +124,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        srv.server_close()
         store.close()
     return 0
 

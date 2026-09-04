@@ -944,6 +944,126 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
         thread=threading.Thread(target=srv.serve_forever, daemon=True); thread.start()
         return srv, store
 
+    def test_admin_catalog_refresh_preserves_live_codex_records_without_duplicates(self):
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "endpoints": [{"name": "fake", "base_url": self.base, "enabled": True}],
+            "policies": {"default": {"expose_to_openclaw": True}},
+        }))
+        runtime_record = ModelRecord(
+            id="openai-codex/gpt-5.6-luna",
+            provider="openai-codex",
+            endpoint="",
+            route_model="gpt-5.6-luna",
+            configured=True,
+            routeable=True,
+            healthy=True,
+            loaded=True,
+            state="ready",
+            benchmark_eligible=False,
+            expose_to_openclaw=False,
+            failure_domain="openai-codex-service",
+        ).to_dict()
+        runtime = SimpleNamespace(
+            route_adapters={},
+            route_authorization_groups={},
+            catalog_records=(runtime_record,),
+            close=lambda: None,
+        )
+        config = load_config(cfg_path)
+        store = StateStore(state_path)
+        srv = create_server("127.0.0.1", 0, config, store, codex_runtime=runtime, codex_adapters={})
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{srv.server_port}/admin/catalog/refresh",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request) as response:
+                body = json.loads(response.read().decode())
+            catalog = store.load_catalog()
+            ids = [record["id"] for record in catalog]
+            self.assertEqual(ids.count("openai-codex/gpt-5.6-luna"), 1)
+            self.assertIn("fake/tiny-model", ids)
+            self.assertEqual(body["count"], len(catalog))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            store.close()
+
+    def test_models_hide_canonical_codex_pool_routes_but_keep_exposed_aliases(self):
+        cfg_path = Path(self.tmp.name) / "config.json"
+        state_path = Path(self.tmp.name) / "state.sqlite"
+        cfg_path.write_text(json.dumps({
+            "state_path": str(state_path),
+            "ram_gate": {"min_free_gb": 0},
+            "model_aliases": {
+                "citadel/luna": {"target": "openai-codex/gpt-5.6-luna"},
+                "citadel/sol": {"target": "openai-codex/gpt-5.6-sol"},
+            },
+            "endpoints": [],
+            "policies": {"default": {"expose_to_openclaw": True}},
+        }))
+        srv, store = self._server_from_config(cfg_path)
+        try:
+            store.save_catalog([
+                ModelRecord(
+                    id="openai-codex/gpt-5.6-luna",
+                    provider="openai-codex",
+                    endpoint="",
+                    route_model="gpt-5.6-luna",
+                    configured=True,
+                    routeable=True,
+                    healthy=True,
+                    loaded=True,
+                    state="ready",
+                    benchmark_eligible=False,
+                    expose_to_openclaw=False,
+                ),
+                ModelRecord(
+                    id="openai-codex/gpt-5.6-sol",
+                    provider="openai-codex",
+                    endpoint="",
+                    route_model="gpt-5.6-sol",
+                    configured=True,
+                    routeable=True,
+                    healthy=True,
+                    loaded=True,
+                    state="ready",
+                    benchmark_eligible=False,
+                    expose_to_openclaw=False,
+                ),
+                ModelRecord(
+                    id="fake/other-model",
+                    provider="fake",
+                    endpoint="",
+                    route_model="other-model",
+                    configured=True,
+                    routeable=True,
+                    healthy=True,
+                    loaded=True,
+                    state="ready",
+                    benchmark_eligible=False,
+                    expose_to_openclaw=True,
+                ),
+            ])
+            with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/v1/models") as response:
+                models = json.loads(response.read().decode())["data"]
+            ids = {model["id"] for model in models}
+            self.assertEqual(ids, {"fake/other-model", "citadel/luna", "citadel/sol"})
+            self.assertNotIn("openai-codex/gpt-5.6-luna", ids)
+            self.assertNotIn("openai-codex/gpt-5.6-sol", ids)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            store.close()
+
     def test_create_server_clears_active_leases_on_startup(self):
         cfg_path=Path(self.tmp.name)/"config.json"
         state_path=Path(self.tmp.name)/"state.sqlite"

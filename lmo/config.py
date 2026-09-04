@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 import json
+import os
+import re
+from types import MappingProxyType
 from typing import Any
+
+
+_FAILURE_DOMAIN_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 
 
 @dataclass(frozen=True)
@@ -27,6 +34,19 @@ class EndpointConfig:
     params: dict[str, Any] = field(default_factory=dict)
     forced_params: dict[str, Any] = field(default_factory=dict)
     compat: dict[str, Any] = field(default_factory=dict)
+    failure_domain: str | None = None
+    # Explicit request-shape contract used by active HTTP failover. A
+    # candidate is never inferred to be lossless from its endpoint kind.
+    capability_profile: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.failure_domain is not None and (
+            not isinstance(self.failure_domain, str)
+            or _FAILURE_DOMAIN_PATTERN.fullmatch(self.failure_domain) is None
+        ):
+            raise ValueError(
+                "failure_domain must match [a-z0-9][a-z0-9._-]{0,63}"
+            )
 
 
 @dataclass(frozen=True)
@@ -121,6 +141,99 @@ class Policy:
 
 
 @dataclass(frozen=True)
+class CodexTransport:
+    kind: str
+    argv: tuple[str, ...] = ()
+    cwd: Path | None = None
+    socket_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class CodexProfile:
+    id: str
+    authorization_group: str
+    auth_home: Path
+    transport: CodexTransport
+    enabled: bool = False
+    priority: int = 100
+    max_concurrent_turns: int = 1
+    # Explicit operator attestation that this profile's official launcher
+    # binding and isolation have been verified.  It is deliberately false by
+    # default so enabling a profile alone can never permit a turn.
+    containment_verified: bool = False
+
+
+@dataclass(frozen=True)
+class CodexAccountPool:
+    id: str
+    authorization_group: str
+    profiles: tuple[str, ...]
+    enabled: bool = False
+    affinity_ttl_seconds: int = 86_400
+    rebind_on_preoutput_quota: bool = True
+
+
+@dataclass(frozen=True)
+class CodexModelRoute:
+    id: str
+    provider: str
+    upstream_model: str
+    account_pool: str
+    failure_domain: str
+
+
+@dataclass(frozen=True)
+class CodexProviderConfig:
+    kind: str
+    profiles: Mapping[str, CodexProfile] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    account_pools: Mapping[str, CodexAccountPool] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    models: Mapping[str, CodexModelRoute] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    enabled: bool = False
+
+    @property
+    def pools(self) -> Mapping[str, CodexAccountPool]:
+        return self.account_pools
+
+
+# Explicit aliases keep the value-object names discoverable without introducing
+# a generic provider object model.
+CodexTransportConfig = CodexTransport
+CodexProfileConfig = CodexProfile
+CodexAccountPoolConfig = CodexAccountPool
+OpenAICodexConfig = CodexProviderConfig
+
+
+@dataclass(frozen=True)
+class FailoverBackoff:
+    initial_ms: int = 100
+    max_ms: int = 500
+    multiplier: float = 2.0
+    jitter_fraction: float = 0.20
+
+
+@dataclass(frozen=True)
+class FailoverCandidate:
+    target: str
+    apis: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FailoverPolicy:
+    mode: str
+    candidates: tuple[FailoverCandidate, ...] = ()
+    max_attempts: int = 3
+    overall_deadline_ms: int = 60_000
+    backoff: FailoverBackoff = field(default_factory=FailoverBackoff)
+    ambiguous_replay: str = "never"
+
+
+@dataclass(frozen=True)
 class ModelAlias:
     id: str
     target: str
@@ -133,6 +246,7 @@ class ModelAlias:
     # at the Azure-mandated N=2 while raising `citadel/fast` to N=8 on a
     # smaller model that has more headroom.
     max_concurrent_requests: int | None = None
+    failover: FailoverPolicy | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +290,20 @@ class LMOConfig:
     storm_cooldown_seconds: float = 5.0
     upstream_timeout_seconds: float = 300.0
     fairness: dict[str, Any] = field(default_factory=dict)
+    openai_codex: CodexProviderConfig | None = None
+    # Active HTTP failover and Codex route authorization are separate
+    # operator decisions. Both remain fail-closed unless an explicit,
+    # strictly typed production configuration opts in.
+    http_failover_active_enabled: bool = False
+    codex_authorization_groups: tuple[str, ...] = ()
+
+    @property
+    def codex(self) -> CodexProviderConfig | None:
+        return self.openai_codex
+
+    @property
+    def codex_provider(self) -> CodexProviderConfig | None:
+        return self.openai_codex
 
 
 
@@ -235,13 +363,592 @@ def _optional_path(value: str | None) -> Path | None:
     return Path(value).expanduser() if value else None
 
 
+def _reject_unknown_keys(value: dict[str, Any], allowed: set[str], name: str) -> None:
+    unknown = set(value) - allowed
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise ValueError(f"{name} contains unknown key(s): {names}")
+
+
+_CODEX_PROVIDER_NAME = "openai-codex"
+_CODEX_PROVIDER_KIND = "codex_app_server"
+_CODEX_TRANSPORT_TYPES = frozenset({"stdio", "unix"})
+_CODEX_SHELL_EXECUTABLES = frozenset({"bash", "csh", "dash", "env", "fish", "ksh", "sh", "tcsh", "zsh"})
+_CODEX_CREDENTIAL_ARG_PATTERN = re.compile(
+    r"(?i)(?:^[a-z][a-z0-9+.-]*://[^/?#\s]*@|\bbearer(?:[\s:=]|$)|"
+    r"(?:^|[-_:=\s])(?:access[-_]?token|api[-_]?key|cookie|password|"
+    r"refresh[-_]?token|secret|token)(?:$|[-_:=\s]))"
+)
+_CODEX_CREDENTIAL_FLAG_PATTERN = re.compile(
+    r"(?i)^--?(?:access[-_]?token|api[-_]?key|auth|cookie|password|"
+    r"refresh[-_]?token|token)(?:=|$)"
+)
+
+
+def _codex_source_boundary() -> Path:
+    source_path = Path(__file__).resolve()
+    for candidate in (source_path.parent, *source_path.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return source_path.parent.parent
+
+
+def _codex_absolute_path(value: Any, field: str) -> Path:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field} must be an absolute path")
+    configured = Path(value)
+    if not configured.is_absolute():
+        raise ValueError(f"{field} must be an absolute path")
+    # Normalize lexical `..` segments without expanding `~` or touching the
+    # configured path on disk.
+    return Path(os.path.abspath(value))
+
+
+def _codex_is_within(path: Path, boundary: Path) -> bool:
+    try:
+        path.relative_to(boundary)
+    except ValueError:
+        return False
+    return True
+
+
+def _codex_path_outside_boundary(value: Any, field: str, boundary: Path) -> Path:
+    path = _codex_absolute_path(value, field)
+    # Check both the lexical path and the canonical path.  The former rejects
+    # ordinary paths inside the worktree; the latter closes the inverse
+    # symlink bypass (an outside-looking link that resolves into it).  Use
+    # non-strict realpath semantics so an allowed external directory may still
+    # contain a not-yet-created child (common for an auth home or runtime cwd).
+    try:
+        resolved_path = Path(os.path.realpath(os.fspath(path)))
+        resolved_boundary = Path(os.path.realpath(os.fspath(boundary)))
+    except (OSError, RuntimeError):
+        raise ValueError(f"{field} must be a valid absolute path") from None
+    if _codex_is_within(path, boundary) or _codex_is_within(resolved_path, resolved_boundary):
+        raise ValueError(f"{field} must be outside the repository/worktree")
+    # Preserve the configured spelling for compatibility (for example,
+    # macOS may expose /tmp through /private/tmp); runtime launch validation
+    # canonicalizes it again immediately before use.
+    return path
+
+
+def _codex_required_group(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty authorization group")
+    return value
+
+
+def _codex_id(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return value
+
+
+def _codex_str_list(value: Any, field: str, *, nonempty: bool) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be a list of strings")
+    if nonempty and not value:
+        raise ValueError(f"{field} must be non-empty")
+    if not all(isinstance(item, str) and item for item in value):
+        raise ValueError(f"{field} must contain non-empty strings")
+    return value
+
+
+def _codex_bool(value: Any, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field} must be a boolean")
+    return value
+
+
+def _authorization_groups(value: Any, field: str) -> tuple[str, ...]:
+    """Parse the groups granted to the authenticated Citadel proxy caller.
+
+    This is intentionally a list (rather than a comma-separated string) so a
+    typo cannot silently broaden authorization. Empty is the safe default.
+    """
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be a list of non-empty strings")
+    if not all(isinstance(item, str) and item.strip() for item in value):
+        raise ValueError(f"{field} must contain non-empty strings")
+    groups = tuple(item.strip() for item in value)
+    if len(set(groups)) != len(groups):
+        raise ValueError(f"{field} must not contain duplicates")
+    return groups
+
+
+def _codex_reject_inline_credentials(argv: list[str], field: str) -> None:
+    for index, value in enumerate(argv):
+        if _CODEX_CREDENTIAL_ARG_PATTERN.search(value) or _CODEX_CREDENTIAL_FLAG_PATTERN.fullmatch(value):
+            raise ValueError(f"{field}[{index}] must not contain inline credentials")
+
+
+def _codex_mapping(value: Any, field: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} must be a mapping")
+    for key in value:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{field} keys must be non-empty strings")
+    return value
+
+
+def _parse_codex_transport(raw: Any, profile_id: str, boundary: Path) -> CodexTransport:
+    if not isinstance(raw, dict):
+        raise ValueError(f"openai-codex profile {profile_id!r} transport must be an object")
+    _reject_unknown_keys(
+        raw,
+        {"kind", "argv", "cwd", "socket_path"},
+        f"openai-codex profile {profile_id!r} transport",
+    )
+    transport_kind = raw.get("kind")
+    if transport_kind not in _CODEX_TRANSPORT_TYPES:
+        raise ValueError("openai-codex transport kind must be 'stdio' or 'unix'")
+
+    if transport_kind == "stdio":
+        argv = _codex_str_list(raw.get("argv"), "openai-codex transport argv", nonempty=True)
+        executable = _codex_path_outside_boundary(
+            argv[0], "openai-codex transport argv[0]", boundary
+        )
+        if executable.name in _CODEX_SHELL_EXECUTABLES:
+            raise ValueError("openai-codex transport argv must not launch a shell")
+        _codex_reject_inline_credentials(argv, "openai-codex transport argv")
+        if "cwd" not in raw:
+            raise ValueError("openai-codex stdio transport cwd is required")
+        cwd = _codex_path_outside_boundary(raw["cwd"], "openai-codex transport cwd", boundary)
+        if "socket_path" in raw:
+            raise ValueError("openai-codex stdio transport cannot define socket_path")
+        return CodexTransport(
+            kind=transport_kind,
+            argv=(str(executable), *argv[1:]),
+            cwd=cwd,
+        )
+
+    if "argv" in raw or "cwd" in raw:
+        raise ValueError("openai-codex unix transport only accepts socket_path")
+    if "socket_path" not in raw:
+        raise ValueError("openai-codex unix transport socket_path is required")
+    socket_path = _codex_absolute_path(raw["socket_path"], "openai-codex transport socket_path")
+    return CodexTransport(kind=transport_kind, socket_path=socket_path)
+
+
+def _parse_codex_profile(profile_id: str, raw: Any, boundary: Path) -> CodexProfile:
+    if not isinstance(raw, dict):
+        raise ValueError("openai-codex profile must be an object")
+    profile_id = _codex_id(profile_id, "openai-codex profile id")
+    _reject_unknown_keys(
+        raw,
+        {
+            "enabled",
+            "containment_verified",
+            "authorization_group",
+            "priority",
+            "max_concurrent_turns",
+            "auth_home",
+            "transport",
+        },
+        f"openai-codex profile {profile_id!r}",
+    )
+    enabled = _codex_bool(raw.get("enabled", False), f"openai-codex profile {profile_id!r} enabled")
+    containment_verified = _codex_bool(
+        raw.get("containment_verified", False),
+        f"openai-codex profile {profile_id!r} containment_verified",
+    )
+    authorization_group = _codex_required_group(
+        raw.get("authorization_group"),
+        f"openai-codex profile {profile_id!r} authorization_group",
+    )
+    priority = _bounded_integer(
+        raw.get("priority", 100),
+        f"openai-codex profile {profile_id!r} priority",
+        0,
+        1000,
+    )
+    max_concurrent_turns = _bounded_integer(
+        raw.get("max_concurrent_turns", 1),
+        f"openai-codex profile {profile_id!r} max_concurrent_turns",
+        1,
+        16,
+    )
+    auth_home = _codex_path_outside_boundary(
+        raw.get("auth_home"),
+        f"openai-codex profile {profile_id!r} auth_home",
+        boundary,
+    )
+    transport = _parse_codex_transport(raw.get("transport"), profile_id, boundary)
+    return CodexProfile(
+        id=profile_id,
+        authorization_group=authorization_group,
+        auth_home=auth_home,
+        transport=transport,
+        enabled=enabled,
+        containment_verified=containment_verified,
+        priority=priority,
+        max_concurrent_turns=max_concurrent_turns,
+    )
+
+
+def _parse_codex_pool(pool_id: str, raw: Any) -> CodexAccountPool:
+    if not isinstance(raw, dict):
+        raise ValueError("openai-codex account pool must be an object")
+    pool_id = _codex_id(pool_id, "openai-codex account pool id")
+    _reject_unknown_keys(
+        raw,
+        {
+            "enabled",
+            "authorization_group",
+            "profiles",
+            "affinity_ttl_seconds",
+            "rebind_on_preoutput_quota",
+        },
+        f"openai-codex account pool {pool_id!r}",
+    )
+    enabled = _codex_bool(raw.get("enabled", False), f"openai-codex account pool {pool_id!r} enabled")
+    authorization_group = _codex_required_group(
+        raw.get("authorization_group"),
+        f"openai-codex account pool {pool_id!r} authorization_group",
+    )
+    profiles = _codex_str_list(
+        raw.get("profiles"),
+        f"openai-codex account pool {pool_id!r} profiles",
+        nonempty=True,
+    )
+    if len(set(profiles)) != len(profiles):
+        raise ValueError(f"openai-codex account pool {pool_id!r} profiles must not contain duplicates")
+    affinity_ttl_seconds = _bounded_integer(
+        raw.get("affinity_ttl_seconds", 86_400),
+        f"openai-codex account pool {pool_id!r} affinity_ttl_seconds",
+        300,
+        604_800,
+    )
+    rebind_on_preoutput_quota = _codex_bool(
+        raw.get("rebind_on_preoutput_quota", True),
+        f"openai-codex account pool {pool_id!r} rebind_on_preoutput_quota",
+    )
+    return CodexAccountPool(
+        id=pool_id,
+        authorization_group=authorization_group,
+        profiles=tuple(profiles),
+        enabled=enabled,
+        affinity_ttl_seconds=affinity_ttl_seconds,
+        rebind_on_preoutput_quota=rebind_on_preoutput_quota,
+    )
+
+
+def _parse_codex_model(model_id: Any, raw: Any, account_pools: Mapping[str, CodexAccountPool]) -> CodexModelRoute:
+    model_id = _codex_id(model_id, "openai-codex model id")
+    if not model_id.startswith("openai-codex/") or model_id.count("/") != 1:
+        raise ValueError("openai-codex model id must be canonical openai-codex/<model>")
+    if not isinstance(raw, dict):
+        raise ValueError(f"openai-codex model {model_id!r} must be an object")
+    _reject_unknown_keys(raw, {"provider", "upstream_model", "account_pool", "failure_domain"}, f"openai-codex model {model_id!r}")
+    provider = _codex_id(raw.get("provider"), f"openai-codex model {model_id!r} provider")
+    if provider != _CODEX_PROVIDER_NAME:
+        raise ValueError(f"openai-codex model {model_id!r} provider must be 'openai-codex'")
+    upstream_model = _codex_id(raw.get("upstream_model"), f"openai-codex model {model_id!r} upstream_model")
+    if model_id.split("/", 1)[1] != upstream_model:
+        raise ValueError(f"openai-codex model {model_id!r} must match upstream_model")
+    account_pool = _codex_id(raw.get("account_pool"), f"openai-codex model {model_id!r} account_pool")
+    if account_pool not in account_pools:
+        raise ValueError(f"openai-codex model {model_id!r} references unknown account_pool")
+    failure_domain = _codex_id(raw.get("failure_domain"), f"openai-codex model {model_id!r} failure_domain")
+    if _FAILURE_DOMAIN_PATTERN.fullmatch(failure_domain) is None:
+        raise ValueError(f"openai-codex model {model_id!r} failure_domain is invalid")
+    return CodexModelRoute(model_id, provider, upstream_model, account_pool, failure_domain)
+
+
+def _parse_codex_provider(raw_providers: Any, raw_models: Any = None) -> CodexProviderConfig | None:
+    if raw_providers is None:
+        return None
+    if not isinstance(raw_providers, dict):
+        raise ValueError("providers must be an object")
+    if _CODEX_PROVIDER_NAME not in raw_providers:
+        return None
+    raw = raw_providers[_CODEX_PROVIDER_NAME]
+    if not isinstance(raw, dict):
+        raise ValueError("providers.openai-codex must be an object")
+    _reject_unknown_keys(
+        raw,
+        {"kind", "enabled", "profiles", "account_pools"},
+        "providers.openai-codex",
+    )
+    if raw.get("kind") != _CODEX_PROVIDER_KIND:
+        raise ValueError("providers.openai-codex.kind must be 'codex_app_server'")
+    enabled = _codex_bool(raw.get("enabled", False), "providers.openai-codex.enabled")
+    raw_profiles = _codex_mapping(
+        raw.get("profiles", {}),
+        "providers.openai-codex.profiles",
+    )
+    raw_pools = _codex_mapping(
+        raw.get("account_pools", {}),
+        "providers.openai-codex.account_pools",
+    )
+
+    boundary = _codex_source_boundary()
+    profiles = {
+        profile_id: _parse_codex_profile(profile_id, profile, boundary)
+        for profile_id, profile in raw_profiles.items()
+    }
+    auth_homes = [profile.auth_home for profile in profiles.values()]
+    if len(set(auth_homes)) != len(auth_homes):
+        raise ValueError("providers.openai-codex profiles must have unique auth_home paths")
+
+    account_pools = {
+        pool_id: _parse_codex_pool(pool_id, pool)
+        for pool_id, pool in raw_pools.items()
+    }
+    for pool in account_pools.values():
+        for profile_id in pool.profiles:
+            profile = profiles.get(profile_id)
+            if profile is None:
+                raise ValueError(
+                    f"providers.openai-codex account pool {pool.id!r} references unknown profile {profile_id!r}"
+                )
+            if profile.authorization_group != pool.authorization_group:
+                raise ValueError(
+                    f"providers.openai-codex account pool {pool.id!r} authorization_group does not match profile {profile_id!r}"
+                )
+
+    if raw_models is None:
+        raw_models = {}
+    if not isinstance(raw_models, dict):
+        raise ValueError("models must be an object")
+    codex_models = {
+        model_id: _parse_codex_model(model_id, model, account_pools)
+        for model_id, model in raw_models.items()
+        if (isinstance(model_id, str) and model_id.startswith("openai-codex/"))
+        or (isinstance(model, dict) and model.get("provider") == _CODEX_PROVIDER_NAME)
+    }
+    return CodexProviderConfig(
+        kind=_CODEX_PROVIDER_KIND,
+        profiles=MappingProxyType(profiles),
+        account_pools=MappingProxyType(account_pools),
+        models=MappingProxyType(codex_models),
+        enabled=enabled,
+    )
+
+
+_FAILOVER_CANDIDATE_APIS = frozenset({"chat_completions", "responses"})
+_FAILOVER_API_SUPPORT = {
+    "openai-responses": frozenset(_FAILOVER_CANDIDATE_APIS),
+    "azure-openai-responses": frozenset(_FAILOVER_CANDIDATE_APIS),
+    "openai": frozenset({"chat_completions"}),
+    "ollama": frozenset({"chat_completions"}),
+    "google-generative-ai": frozenset({"chat_completions"}),
+    "anthropic-messages": frozenset({"chat_completions"}),
+}
+
+
+def _bounded_integer(value: Any, field: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise ValueError(f"{field} must be an integer between {minimum} and {maximum}")
+    return value
+
+
+def _bounded_number(value: Any, field: str, minimum: float, maximum: float) -> float | int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not minimum <= value <= maximum:
+        raise ValueError(f"{field} must be a number between {minimum} and {maximum}")
+    return value
+
+
+def _parse_failover_candidate(raw: Any) -> FailoverCandidate:
+    if not isinstance(raw, dict):
+        raise ValueError("failover candidate must be an object")
+    _reject_unknown_keys(raw, {"target", "apis"}, "failover candidate")
+    target = raw.get("target")
+    if not isinstance(target, str) or not target:
+        raise ValueError("failover candidate target must be a non-empty string")
+    apis = raw.get("apis", ())
+    if isinstance(apis, (str, bytes)) or not isinstance(apis, (list, tuple)):
+        raise ValueError("failover candidate apis must be a list")
+    if not all(isinstance(api, str) for api in apis):
+        raise ValueError("failover candidate apis must contain strings")
+    if not apis:
+        raise ValueError("failover candidate apis must be non-empty")
+    if len(set(apis)) != len(apis):
+        raise ValueError("failover candidate apis must not contain duplicates")
+    unknown = set(apis) - _FAILOVER_CANDIDATE_APIS
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise ValueError(f"failover candidate apis contains unknown name(s): {names}")
+    return FailoverCandidate(target=target, apis=tuple(apis))
+
+
+def _parse_failover(raw: Any) -> FailoverPolicy:
+    if not isinstance(raw, dict):
+        raise ValueError("failover policy must be an object")
+    _reject_unknown_keys(
+        raw,
+        {"mode", "candidates", "max_attempts", "overall_deadline_ms", "backoff", "ambiguous_replay"},
+        "failover policy",
+    )
+    mode = raw.get("mode")
+    if mode not in {"observe", "active"}:
+        raise ValueError("failover.mode must be 'observe' or 'active'")
+    raw_candidates = raw.get("candidates", ())
+    if not isinstance(raw_candidates, (list, tuple)):
+        raise ValueError("failover candidates must be a list")
+    candidates = tuple(_parse_failover_candidate(candidate) for candidate in raw_candidates)
+
+    max_attempts = _bounded_integer(
+        raw.get("max_attempts", 3), "failover.max_attempts", 1, 3
+    )
+    overall_deadline_ms = _bounded_integer(
+        raw.get("overall_deadline_ms", 60_000),
+        "failover.overall_deadline_ms",
+        1_000,
+        120_000,
+    )
+
+    raw_backoff = raw.get("backoff", {})
+    if not isinstance(raw_backoff, dict):
+        raise ValueError("failover backoff must be an object")
+    _reject_unknown_keys(
+        raw_backoff,
+        {"initial_ms", "max_ms", "multiplier", "jitter_fraction"},
+        "failover backoff",
+    )
+    initial_ms = _bounded_integer(
+        raw_backoff.get("initial_ms", 100),
+        "failover.backoff.initial_ms",
+        50,
+        1_000,
+    )
+    max_ms = _bounded_integer(
+        raw_backoff.get("max_ms", 500),
+        "failover.backoff.max_ms",
+        50,
+        2_000,
+    )
+    if max_ms < initial_ms:
+        raise ValueError("failover.backoff.max_ms must be greater than or equal to initial_ms")
+    multiplier = _bounded_number(
+        raw_backoff.get("multiplier", 2.0),
+        "failover.backoff.multiplier",
+        1.0,
+        3.0,
+    )
+    jitter_fraction = _bounded_number(
+        raw_backoff.get("jitter_fraction", 0.20),
+        "failover.backoff.jitter_fraction",
+        0.0,
+        0.5,
+    )
+    backoff = FailoverBackoff(
+        initial_ms=initial_ms,
+        max_ms=max_ms,
+        multiplier=multiplier,
+        jitter_fraction=jitter_fraction,
+    )
+    ambiguous_replay = raw.get("ambiguous_replay", "never")
+    if ambiguous_replay not in ("never", "require_idempotency_key"):
+        raise ValueError(
+            "failover.ambiguous_replay must be 'never' or 'require_idempotency_key'"
+        )
+    return FailoverPolicy(
+        mode=mode,
+        candidates=candidates,
+        max_attempts=max_attempts,
+        overall_deadline_ms=overall_deadline_ms,
+        backoff=backoff,
+        ambiguous_replay=ambiguous_replay,
+    )
+
+
+def _validate_failover_candidates(alias: ModelAlias, failover: FailoverPolicy) -> None:
+    seen: set[str] = set()
+    for candidate in failover.candidates:
+        if candidate.target in seen:
+            raise ValueError(
+                f"{alias.id}.failover.candidates contains duplicate target {candidate.target!r}"
+            )
+        if candidate.target == alias.target:
+            raise ValueError(
+                f"{alias.id}.failover.candidates cannot include primary target {alias.target!r}"
+            )
+        seen.add(candidate.target)
+
+
+def _failover_target_index(endpoints: list[EndpointConfig]) -> dict[str, EndpointConfig]:
+    targets: dict[str, EndpointConfig] = {}
+    for endpoint in endpoints:
+        allowed_models = set(endpoint.allowed_models)
+        model_ids = set(endpoint.allowed_models)
+        model_ids.update(
+            model_id
+            for model_id in endpoint.static_models
+            if not allowed_models or model_id in allowed_models
+        )
+        for model_id in model_ids:
+            targets[f"{endpoint.name}/{model_id}"] = endpoint
+    return targets
+
+
+def _resolve_failover_target(
+    alias_id: str,
+    role: str,
+    target: str,
+    aliases: dict[str, ModelAlias],
+    targets: dict[str, EndpointConfig],
+) -> EndpointConfig:
+    if target in aliases:
+        raise ValueError(
+            f"{alias_id}.failover.{role} candidate target {target!r} names "
+            f"alias {target!r}; failover targets must be canonical direct model targets"
+        )
+    endpoint = targets.get(target)
+    if endpoint is None:
+        raise ValueError(
+            f"{alias_id}.failover.{role} candidate target {target!r} is not a "
+            "configured canonical target"
+        )
+    if endpoint.failure_domain is None:
+        raise ValueError(
+            f"{alias_id}.failover.{role} target {target!r} references endpoint "
+            f"{endpoint.name!r} without failure_domain"
+        )
+    return endpoint
+
+
+def _validate_failover_targets(
+    aliases: dict[str, ModelAlias], endpoints: list[EndpointConfig]
+) -> None:
+    targets = _failover_target_index(endpoints)
+    for alias in aliases.values():
+        if alias.failover is None:
+            continue
+        _resolve_failover_target(
+            alias.id, "primary", alias.target, aliases, targets
+        )
+        for candidate in alias.failover.candidates:
+            endpoint = _resolve_failover_target(
+                alias.id, "candidates", candidate.target, aliases, targets
+            )
+            supported_apis = _FAILOVER_API_SUPPORT.get(endpoint.kind, frozenset())
+            unsupported_apis = [
+                api for api in candidate.apis if api not in supported_apis
+            ]
+            if unsupported_apis:
+                names = ", ".join(unsupported_apis)
+                raise ValueError(
+                    f"{alias.id}.failover.candidates candidate target "
+                    f"{candidate.target!r} declares unsupported API(s) {names!r} "
+                    f"for endpoint kind {endpoint.kind!r}"
+                )
+
+
 def _parse_aliases(raw: Any) -> dict[str, ModelAlias]:
     aliases: dict[str, ModelAlias] = {}
     for alias_id, value in (raw or {}).items():
         if isinstance(value, str):
             aliases[alias_id] = ModelAlias(id=alias_id, target=value)
         elif isinstance(value, dict):
-            aliases[alias_id] = ModelAlias(id=alias_id, **{k: v for k, v in value.items() if k != "id"})
+            alias_values = {k: v for k, v in value.items() if k not in {"id", "failover"}}
+            failover = _parse_failover(value["failover"]) if value.get("failover") is not None else None
+            alias = ModelAlias(id=alias_id, failover=failover, **alias_values)
+            if failover is not None:
+                _validate_failover_candidates(alias, failover)
+            if alias.fail_closed and failover is not None and failover.candidates:
+                raise ValueError("fail_closed aliases cannot have non-empty failover candidates")
+            aliases[alias_id] = alias
     return aliases
 
 
@@ -277,6 +984,20 @@ def load_config(path: str | Path | None) -> LMOConfig:
         _validate_lifecycle_command(policy_name, "unload_command", policy.unload_command)
     if "default" not in policies:
         policies["default"] = Policy()
+    model_aliases = {
+        **_parse_aliases(data.get("aliases")),
+        **_parse_aliases(data.get("model_aliases")),
+    }
+    _validate_failover_targets(model_aliases, endpoints)
+    openai_codex = _parse_codex_provider(data.get("providers"), data.get("models"))
+    http_failover_active_enabled = _codex_bool(
+        data.get("http_failover_active_enabled", False),
+        "http_failover_active_enabled",
+    )
+    codex_authorization_groups = _authorization_groups(
+        data.get("codex_authorization_groups", []),
+        "codex_authorization_groups",
+    )
     return LMOConfig(
         state_path=_expand_path(data.get("state_path"), "~/.citadel/state.sqlite"),
         receipt_dir=_expand_path(data.get("receipt_dir"), "~/.citadel/receipts"),
@@ -288,7 +1009,7 @@ def load_config(path: str | Path | None) -> LMOConfig:
         max_body_bytes=int(data.get("max_body_bytes", 1_000_000)),
         admin_api_key_env=data.get("admin_api_key_env"),
         proxy_api_key_env=data.get("proxy_api_key_env"),
-        model_aliases={**_parse_aliases(data.get("aliases")), **_parse_aliases(data.get("model_aliases"))},
+        model_aliases=model_aliases,
         trace_enabled=bool(data.get("trace_enabled", True)),
         trace_payload_hashes=bool(data.get("trace_payload_hashes", True)),
         trace_retention_limit=int(data.get("trace_retention_limit", 10_000)),
@@ -302,4 +1023,7 @@ def load_config(path: str | Path | None) -> LMOConfig:
         storm_cooldown_seconds=float(data.get("storm_cooldown_seconds", 5.0)),
         upstream_timeout_seconds=float(data.get("upstream_timeout_seconds", data.get("proxy_timeout", 300.0))),
         fairness=data.get("fairness", {}) or {},
+        openai_codex=openai_codex,
+        http_failover_active_enabled=http_failover_active_enabled,
+        codex_authorization_groups=codex_authorization_groups,
     )

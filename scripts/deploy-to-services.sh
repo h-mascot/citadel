@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Promote a clean Citadel source commit into the pinned Enterprise runtime.
+set +x
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,7 +11,8 @@ RELEASES_DIR="$SERVICE_ROOT/releases"
 DEPLOYED_SHA_FILE="$SERVICE_ROOT/DEPLOYED_SHA"
 PREVIOUS_APP_FILE="$SERVICE_ROOT/PREVIOUS_APP"
 PREVIOUS_SHA_FILE="$SERVICE_ROOT/PREVIOUS_SHA"
-PLIST="$HOME/Library/LaunchAgents/ai.enterprise.citadel.plist"
+PLIST="${CITADEL_SERVICE_PLIST:-$HOME/Library/LaunchAgents/ai.enterprise.citadel.plist}"
+FLEET_PLIST="${CITADEL_FLEET_SYNC_PLIST:-$HOME/Library/LaunchAgents/ai.enterprise.citadel.fleet-sync.plist}"
 LABEL="ai.enterprise.citadel"
 PYTHON_BIN="${CITADEL_PYTHON:-/opt/homebrew/bin/python3}"
 HOST="${CITADEL_HOST:-100.104.229.62}"
@@ -25,6 +27,10 @@ STAGE_DIR=""
 OLD_KIND="none"
 OLD_TARGET=""
 APP_CHANGED=0
+PROXY_AUTH_ENABLED=0
+
+# shellcheck source=proxy-secret.sh
+source "$SCRIPT_DIR/proxy-secret.sh"
 
 usage() {
   cat <<'USAGE'
@@ -32,6 +38,7 @@ Usage: scripts/deploy-to-services.sh <command> [options]
 
 Commands:
   check       Validate the clean source checkout without changing Services.
+  check-launch-agents  Validate installed service and fleet-sync runtime paths.
   promote     Test, archive, install, restart, and smoke the selected commit.
   rollback    Switch back to PREVIOUS_APP, or to a supplied release SHA.
   status      Show source/deployment identity and live listener health.
@@ -161,6 +168,85 @@ validate_source() {
   validate_tree "$SOURCE_ROOT"
 }
 
+validate_installed_launch_agents() {
+  local launcher="$APP_DIR/scripts/run-with-proxy-secret.sh"
+  local config="$APP_DIR/config/enterprise.example.json"
+  "$PYTHON_BIN" - "$PLIST" "$FLEET_PLIST" "$APP_DIR" "$launcher" "$config" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+service_plist, fleet_plist, app_dir, launcher, config = sys.argv[1:]
+expected = {
+    service_plist: "ai.enterprise.citadel",
+    fleet_plist: "ai.enterprise.citadel.fleet-sync",
+}
+for raw_path, label in expected.items():
+    path = Path(raw_path)
+    if not path.is_file():
+        raise SystemExit(f"installed LaunchAgent is missing: {path}")
+    with path.open("rb") as handle:
+        data = plistlib.load(handle)
+    args = data.get("ProgramArguments") or []
+    if data.get("Label") != label:
+        raise SystemExit(f"installed LaunchAgent has wrong label: {path}")
+    if not args or args[0] != launcher or config not in args:
+        raise SystemExit(f"installed LaunchAgent does not target immutable app paths: {path}")
+    if data.get("WorkingDirectory") != app_dir:
+        raise SystemExit(f"installed LaunchAgent has wrong working directory: {path}")
+    if "CITADEL_PROXY_API_KEY" in (data.get("EnvironmentVariables") or {}):
+        raise SystemExit(f"installed LaunchAgent must not embed proxy credentials: {path}")
+PY
+  info "installed service and fleet-sync LaunchAgent paths OK"
+}
+
+configure_proxy_auth() {
+  local config="$APP_DIR/config/enterprise.example.json"
+  local env_name
+  PROXY_AUTH_ENABLED=0
+  [[ -f "$config" ]] || return 0
+  env_name="$($PYTHON_BIN - "$config" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+
+def env_name(value):
+    return value.strip() if isinstance(value, str) else ""
+
+fleet_sync = data.get("fleet_sync")
+if fleet_sync is None:
+    fleet_sync = {}
+if not isinstance(fleet_sync, dict):
+    raise SystemExit("fleet_sync must be an object")
+server_env = env_name(data.get("proxy_api_key_env"))
+fleet_env = env_name(fleet_sync.get("proxy_api_key_env"))
+if server_env != fleet_env:
+    raise SystemExit(
+        "server and fleet proxy_api_key_env must both equal CITADEL_PROXY_API_KEY"
+    )
+if server_env and server_env != "CITADEL_PROXY_API_KEY":
+    raise SystemExit(
+        "server and fleet proxy_api_key_env must both equal CITADEL_PROXY_API_KEY"
+    )
+print(server_env)
+PY
+)"
+  [[ -n "$env_name" ]] || return 0
+  citadel_load_proxy_secret || exit 1
+  PROXY_AUTH_ENABLED=1
+}
+
+curl_citadel() {
+  if (( PROXY_AUTH_ENABLED == 0 )); then
+    curl "$@"
+    return
+  fi
+  printf 'header = "Authorization: Bearer %s"\n' "$CITADEL_PROXY_API_KEY" |
+    env -u CITADEL_PROXY_API_KEY curl --config - "$@"
+}
+
 make_release() {
   local sha="$1"
   local release_dir="$RELEASES_DIR/$sha"
@@ -227,12 +313,27 @@ restore_previous_app() {
   set -e
 }
 
+reload_service_launch_agent() {
+  local domain="gui/$(id -u)"
+  local service="$domain/$LABEL"
+
+  if launchctl print "$service" >/dev/null 2>&1; then
+    info "booting out loaded LaunchAgent $LABEL"
+    launchctl bootout "$domain" "$PLIST" || return 1
+  fi
+  info "bootstrapping LaunchAgent $LABEL from $PLIST"
+  launchctl bootstrap "$domain" "$PLIST" || return 1
+  launchctl kickstart -k "$service" || return 1
+}
+
 rollback_on_exit() {
   local rc=$?
   if (( rc != 0 )) && (( APP_CHANGED == 1 )); then
     info "promotion failed after app switch; restoring previous target"
     restore_previous_app || true
-    launchctl kickstart -k "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+    if ! reload_service_launch_agent; then
+      info "rollback LaunchAgent reload failed; service remains stopped"
+    fi
   fi
   exit "$rc"
 }
@@ -279,7 +380,7 @@ print(count)
 wait_for_models() {
   local i body count
   for i in $(seq 1 "$WAIT_SECONDS"); do
-    if body="$(curl -fsS --max-time 5 "$BASE_URL/v1/models" 2>/dev/null)"; then
+    if body="$(curl_citadel -fsS --max-time 5 "$BASE_URL/v1/models" 2>/dev/null)"; then
       if count="$(printf '%s' "$body" | models_count 2>/dev/null)"; then
         info "live /v1/models OK: $count models"
         return 0
@@ -297,7 +398,7 @@ run_chat_smoke() {
 import json, sys
 print(json.dumps({"model": sys.argv[1], "messages": [{"role": "user", "content": "Reply with exactly: CITADEL_DEPLOY_OK"}], "max_tokens": 64, "thinking": {"type": "disabled"}}))
 ' "$SMOKE_MODEL")"
-  response="$(curl -fsS --max-time 90 -X POST "$BASE_URL/v1/chat/completions" -H 'Content-Type: application/json' --data "$request")" || die "chat smoke request failed for model $SMOKE_MODEL"
+  response="$(curl_citadel -fsS --max-time 90 -X POST "$BASE_URL/v1/chat/completions" -H 'Content-Type: application/json' --data "$request")" || die "chat smoke request failed for model $SMOKE_MODEL"
   printf '%s' "$response" | "$PYTHON_BIN" -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -309,8 +410,9 @@ print(f"chat smoke OK: {content!r}")
 }
 
 restart_and_verify() {
-  info "restarting $LABEL"
-  launchctl kickstart -k "gui/$(id -u)/$LABEL"
+  configure_proxy_auth
+  info "reloading $LABEL from its installed LaunchAgent"
+  reload_service_launch_agent || die "failed to reload LaunchAgent $LABEL"
   wait_for_models || die "live /v1/models did not become ready within ${WAIT_SECONDS}s"
   run_chat_smoke
 }
@@ -322,6 +424,7 @@ promote() {
   old_sha="$(read_deployed_sha || true)"
   make_release "$sha"
   release_dir="$RELEASES_DIR/$sha"
+  validate_installed_launch_agents
 
   if [[ "$old_sha" == "$sha" && -L "$APP_DIR" && "$(readlink "$APP_DIR")" == "$release_dir" ]]; then
     info "already deployed: $sha"
@@ -407,7 +510,8 @@ status() {
     printf 'app_target=MISSING\n'
   fi
   launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -E 'state =|working directory|pid =' | head -6 || true
-  if body="$(curl -fsS --max-time 5 "$BASE_URL/v1/models" 2>/dev/null)"; then
+  configure_proxy_auth
+  if body="$(curl_citadel -fsS --max-time 5 "$BASE_URL/v1/models" 2>/dev/null)"; then
     printf '%s' "$body" | models_count | sed 's/^/live_models=/'
   else
     printf 'live_models=UNREACHABLE\n'
@@ -428,6 +532,12 @@ main() {
       parse_common_options "$@"
       validate_source
       info "CHECK OK"
+      ;;
+    check-launch-agents)
+      shift
+      parse_common_options "$@"
+      validate_installed_launch_agents
+      info "LAUNCH AGENT CHECK OK"
       ;;
     promote)
       shift

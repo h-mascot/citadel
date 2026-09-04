@@ -203,6 +203,7 @@ def _validate_artifact(args: argparse.Namespace, state_dir: Path, lease_id: str)
                 pin_stat.st_size,
             ):
                 raise PrelaunchError("model snapshot changed while being hashed")
+            source_stream.close()
         except BaseException:
             if pin_stream is not None:
                 pin_stream.close()

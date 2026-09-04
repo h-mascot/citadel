@@ -5,20 +5,38 @@ import plistlib
 from pathlib import Path
 from types import SimpleNamespace
 
+import yaml
+
 from lmo import cli
 from lmo.catalog import ModelRecord
-from lmo.config import ModelAlias, load_config
+from lmo.config import CodexModelRoute, ModelAlias, load_config
 from lmo.fleet_sync import (
     FleetSyncConfig,
     FleetTarget,
     attribution_headers_for_target,
+    codex_route_records_from_config,
+    hermes_provider_block,
     merge_openclaw_provider,
+    openclaw_model_block,
     openclaw_provider_blocks,
+    parse_fleet_sync_config,
     render_json,
     sha256_text,
     sync_fleet,
     sync_one_target,
 )
+
+
+def test_codex_gpt5_fleet_model_exposes_reasoning_controls():
+    block = openclaw_model_block({
+        "id": "citadel/luna",
+        "provider": "openai-codex",
+        "route_model": "gpt-5.6-luna",
+    })
+
+    assert block["reasoning"] is True
+
+
 def _report(model_id: str = "fake/new-model") -> SimpleNamespace:
     return SimpleNamespace(
         endpoint_name="fake",
@@ -200,6 +218,235 @@ def test_sync_one_target_formatting_only_difference_is_semantic_noop(tmp_path):
     assert config_path.read_text() == before
 
 
+def test_configured_proxy_token_is_exported_to_both_fleet_renderers_and_not_receipt(monkeypatch, tmp_path):
+    token = "citadel-test-secret"
+    monkeypatch.setenv("CITADEL_TEST_PROXY_TOKEN", token)
+    fleet = FleetSyncConfig(
+        proxy_base_url="http://citadel.test/v1",
+        proxy_api_key_env="CITADEL_TEST_PROXY_TOKEN",
+        backup_dir=tmp_path / "backups",
+    )
+    records = [{"id": "citadel/luna", "provider": "openai-codex", "route_model": "gpt-5.6-luna"}]
+
+    openclaw_path = tmp_path / "openclaw.json"
+    openclaw_path.write_text(json.dumps({"models": {"providers": {}}}))
+    openclaw_result = sync_one_target(
+        FleetTarget(id="ada-openclaw", kind="openclaw", config_path=str(openclaw_path)),
+        records,
+        fleet,
+        dry_run=False,
+    )
+    openclaw = json.loads(openclaw_path.read_text())
+    assert openclaw_result["ok"] is True
+    assert openclaw["models"]["providers"]["citadel"]["apiKey"] == token
+    assert token not in json.dumps(openclaw_result)
+
+    hermes_path = tmp_path / "hermes.yaml"
+    hermes_path.write_text("providers: {}\n")
+    hermes_result = sync_one_target(
+        FleetTarget(id="book-hermes", kind="hermes", config_path=str(hermes_path)),
+        records,
+        fleet,
+        dry_run=False,
+    )
+    assert hermes_result["ok"] is True
+    assert yaml.safe_load(hermes_path.read_text())["providers"]["citadel"]["api_key"] == token
+    assert token not in json.dumps(hermes_result)
+
+
+def test_proxy_token_is_redacted_from_target_error_receipt(monkeypatch, tmp_path):
+    token = "citadel-error-secret"
+    monkeypatch.setenv("CITADEL_TEST_PROXY_TOKEN", token)
+    config_path = tmp_path / "openclaw.json"
+    config_path.write_text(json.dumps({"models": {"providers": {}}}))
+
+    def failing_write(*_args, **_kwargs):
+        raise RuntimeError(f"simulated write failure for {token}")
+
+    monkeypatch.setattr("lmo.fleet_sync.write_target_file", failing_write)
+    result = sync_one_target(
+        FleetTarget(id="ada-openclaw", kind="openclaw", config_path=str(config_path)),
+        [{"id": "citadel/luna", "provider": "openai-codex", "route_model": "gpt-5.6-luna"}],
+        FleetSyncConfig(
+            proxy_api_key_env="CITADEL_TEST_PROXY_TOKEN",
+            backup_dir=tmp_path / "backups",
+        ),
+        dry_run=False,
+    )
+    assert result["ok"] is False
+    assert token not in json.dumps(result)
+    assert "[REDACTED]" in result["error"]
+
+
+def test_configured_proxy_token_missing_fails_closed_without_modifying_target(monkeypatch, tmp_path):
+    monkeypatch.delenv("CITADEL_MISSING_PROXY_TOKEN", raising=False)
+    config_path = tmp_path / "openclaw.json"
+    before = json.dumps({"models": {"providers": {"existing": {"apiKey": "keep"}}}})
+    config_path.write_text(before)
+    result = sync_one_target(
+        FleetTarget(id="ada-openclaw", kind="openclaw", config_path=str(config_path)),
+        [{"id": "citadel/luna", "provider": "openai-codex", "route_model": "gpt-5.6-luna"}],
+        FleetSyncConfig(
+            proxy_api_key_env="CITADEL_MISSING_PROXY_TOKEN",
+            backup_dir=tmp_path / "backups",
+        ),
+        dry_run=False,
+    )
+    assert result["ok"] is False
+    assert result["error"] == "RuntimeError: fleet_sync.proxy_api_key_env_missing"
+    assert config_path.read_text() == before
+    assert "citadel-local" not in config_path.read_text()
+
+
+def test_sync_fleet_missing_proxy_token_writes_only_safe_failure_receipt(monkeypatch, tmp_path):
+    monkeypatch.delenv("CITADEL_MISSING_PROXY_TOKEN", raising=False)
+    cfg = SimpleNamespace(endpoints=[], policies={}, model_roots=[], model_aliases={})
+    monkeypatch.setattr("lmo.fleet_sync.discover_catalog", lambda *args: [])
+    monkeypatch.setattr("lmo.fleet_sync.gateway_health", lambda *args: {"ok": True})
+    receipt = sync_fleet(
+        cfg,
+        FleetSyncConfig(
+            proxy_api_key_env="CITADEL_MISSING_PROXY_TOKEN",
+            targets=[FleetTarget(id="ada", kind="openclaw", config_path=str(tmp_path / "ada.json"))],
+        ),
+        dry_run=False,
+        receipt_out=tmp_path / "receipt.json",
+    )
+    assert receipt["ok"] is False
+    assert receipt["error"] == "fleet_sync.proxy_api_key_env_missing"
+    assert "citadel-local" not in json.dumps(receipt)
+    assert "CITADEL_MISSING_PROXY_TOKEN" not in json.dumps(receipt)
+
+
+def test_unconfigured_proxy_preserves_legacy_placeholder():
+    records = [{"id": "citadel/luna", "provider": "openai-codex", "route_model": "gpt-5.6-luna"}]
+    assert openclaw_provider_blocks(records, "http://citadel.test/v1")["citadel"]["apiKey"] == "citadel-local"
+    assert hermes_provider_block(records, "http://citadel.test/v1")["api_key"] == "citadel-local"
+
+
+def test_fleet_sync_config_validates_proxy_api_key_env_name():
+    assert parse_fleet_sync_config({"proxy_api_key_env": "CITADEL_PROXY_API_KEY"}).proxy_api_key_env == "CITADEL_PROXY_API_KEY"
+    for invalid in ("", "contains-dash", "1STARTS_WITH_DIGIT", "x" * 129):
+        try:
+            parse_fleet_sync_config({"proxy_api_key_env": invalid})
+        except ValueError as exc:
+            assert "proxy_api_key_env" in str(exc)
+        else:
+            raise AssertionError(f"accepted invalid proxy_api_key_env: {invalid!r}")
+
+
+def test_enabled_codex_routes_expand_exposed_aliases_without_direct_canonical_export(monkeypatch, tmp_path):
+    routes = {
+        "openai-codex/gpt-5.6-luna": CodexModelRoute(
+            id="openai-codex/gpt-5.6-luna",
+            provider="openai-codex",
+            upstream_model="gpt-5.6-luna",
+            account_pool="henry-codex",
+            failure_domain="openai-codex-service",
+        ),
+        "openai-codex/gpt-5.6-sol": CodexModelRoute(
+            id="openai-codex/gpt-5.6-sol",
+            provider="openai-codex",
+            upstream_model="gpt-5.6-sol",
+            account_pool="henry-codex",
+            failure_domain="openai-codex-service",
+        ),
+    }
+    cfg = SimpleNamespace(
+        endpoints=[],
+        policies={},
+        model_roots=[],
+        openai_codex=SimpleNamespace(
+            enabled=True,
+            models=routes,
+            profiles={
+                "henry-codex-primary": SimpleNamespace(
+                    enabled=True,
+                    containment_verified=True,
+                    authorization_group="henry-codex",
+                ),
+            },
+            account_pools={
+                "henry-codex": SimpleNamespace(
+                    enabled=True,
+                    authorization_group="henry-codex",
+                    profiles=("henry-codex-primary",),
+                ),
+            },
+        ),
+        model_aliases={
+            "citadel/luna": ModelAlias("citadel/luna", "openai-codex/gpt-5.6-luna", expose=True),
+            "citadel/sol": ModelAlias("citadel/sol", "openai-codex/gpt-5.6-sol", expose=True),
+        },
+    )
+    captured = []
+    monkeypatch.setattr("lmo.fleet_sync.discover_catalog", lambda *args: [])
+    monkeypatch.setattr("lmo.fleet_sync.gateway_health", lambda *args: {"ok": True})
+    monkeypatch.setattr(
+        "lmo.fleet_sync.sync_one_target",
+        lambda target, records, fleet, *, dry_run, **kwargs: captured.append(records) or {"id": target.id, "ok": True},
+    )
+
+    receipt = sync_fleet(
+        cfg,
+        FleetSyncConfig(targets=[FleetTarget(id="ada", kind="openclaw", config_path=str(tmp_path / "ada.json"))]),
+        dry_run=True,
+        receipt_out=tmp_path / "receipt.json",
+    )
+
+    assert receipt["ok"] is True
+    assert {record["id"] for record in captured[0]} == {"citadel/luna", "citadel/sol"}
+    assert {record["alias_target"] for record in captured[0]} == set(routes)
+
+
+def _codex_route_config(*, pool_enabled=True, profile_ids=("profile-1",), profiles=None):
+    route = CodexModelRoute(
+        id="openai-codex/gpt-5.6-luna",
+        provider="openai-codex",
+        upstream_model="gpt-5.6-luna",
+        account_pool="pool-1",
+        failure_domain="openai-codex-service",
+    )
+    return SimpleNamespace(
+        openai_codex=SimpleNamespace(
+            enabled=True,
+            models={route.id: route},
+            profiles=profiles if profiles is not None else {
+                "profile-1": SimpleNamespace(
+                    enabled=True,
+                    containment_verified=True,
+                    authorization_group="group-1",
+                ),
+            },
+            account_pools={
+                "pool-1": SimpleNamespace(
+                    enabled=pool_enabled,
+                    authorization_group="group-1",
+                    profiles=profile_ids,
+                ),
+            },
+        ),
+    )
+
+
+def test_codex_routes_skip_disabled_account_pool():
+    assert codex_route_records_from_config(_codex_route_config(pool_enabled=False)) == []
+
+
+def test_codex_routes_skip_missing_profile():
+    assert codex_route_records_from_config(_codex_route_config(profile_ids=("missing",))) == []
+
+
+def test_codex_routes_skip_disabled_or_unverified_profile():
+    for profile in (
+        SimpleNamespace(enabled=False, containment_verified=True, authorization_group="group-1"),
+        SimpleNamespace(enabled=True, containment_verified=False, authorization_group="group-1"),
+        SimpleNamespace(enabled=True, containment_verified=True, authorization_group="other-group"),
+    ):
+        cfg = _codex_route_config(profiles={"profile-1": profile})
+        assert codex_route_records_from_config(cfg) == []
+
+
 def test_sync_one_target_rejects_partial_readback_even_with_citadel_markers(monkeypatch, tmp_path):
     config_path = tmp_path / "openclaw.json"
     records = [{"id": "fake/new-model", "provider": "fake", "route_model": "new-model", "context_window": 32768}]
@@ -233,6 +480,8 @@ def test_fleet_sync_launchagent_watches_config_retries_and_keeps_daily_backstop(
     plist_path = Path(__file__).parents[1] / "packaging/launchd/ai.enterprise.citadel.fleet-sync.plist"
     plist = plistlib.loads(plist_path.read_bytes())
 
-    assert plist["WatchPaths"] == ["/Users/enterprise/Code/citadel/config/enterprise.example.json"]
+    assert plist["WatchPaths"] == [
+        "/Users/enterprise/Services/Citadel/app/config/enterprise.example.json"
+    ]
     assert 300 <= plist["StartInterval"] <= 900
     assert plist["StartCalendarInterval"] == {"Hour": 4, "Minute": 20}

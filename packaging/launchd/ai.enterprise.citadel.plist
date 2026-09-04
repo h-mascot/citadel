@@ -7,11 +7,12 @@
 
   <key>ProgramArguments</key>
   <array>
+    <string>/Users/enterprise/Services/Citadel/app/scripts/run-with-proxy-secret.sh</string>
     <string>/opt/homebrew/bin/python3</string>
     <string>-m</string>
     <string>lmo</string>
     <string>--config</string>
-    <string>/Users/enterprise/Code/citadel/config/enterprise.example.json</string>
+    <string>/Users/enterprise/Services/Citadel/app/config/enterprise.example.json</string>
     <string>serve</string>
     <string>--host</string>
     <string>100.104.229.62</string>
@@ -20,7 +21,7 @@
   </array>
 
   <key>WorkingDirectory</key>
-  <string>/Users/enterprise/Code/citadel</string>
+  <string>/Users/enterprise/Services/Citadel/app</string>
 
   <key>RunAtLoad</key>
   <true/>

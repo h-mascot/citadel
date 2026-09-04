@@ -200,6 +200,9 @@ class StateStore:
             rows = self.conn.execute("select payload from traces order by ts desc limit ?", (limit,)).fetchall()
             return [json.loads(row["payload"]) for row in rows]
 
+    # Stable read-only alias used by compatibility smoke callers.
+    load_traces = recent_traces
+
     def get_trace(self, trace_id: str) -> dict[str, Any] | None:
         """Fetch a single trace by id. Returns None if not found.
 

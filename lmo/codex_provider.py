@@ -1,0 +1,1466 @@
+"""Provider-neutral Codex app-server adapter.
+
+This module speaks only through an injected protocol transport.  It does not
+own OAuth, read auth homes, construct API-key headers, or retry an accepted
+turn.  Production transport/version details remain the official app-server's
+responsibility.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+import json
+import math
+import os
+import re
+import selectors
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+
+class CodexProviderError(RuntimeError):
+    code = "codex_provider_error"
+
+    def __init__(
+        self,
+        message: str = "provider operation failed",
+        *,
+        accepted: bool = False,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message if message in {"provider operation failed", "ambiguous provider failure"} else self.code)
+        self.accepted = accepted
+        self.status_code = status_code if type(status_code) is int and 100 <= status_code <= 599 else None
+
+
+class UnsupportedCapability(CodexProviderError):
+    code = "unsupported_capability"
+
+
+class ToolExecutionError(UnsupportedCapability):
+    """A tool/function event crossed the Codex no-nested-tools boundary."""
+
+    code = "tool_output_seen"
+
+    def __init__(self) -> None:
+        super().__init__("Codex tool output is not replayable", accepted=True)
+
+
+class IrreversibleProviderFailure(ToolExecutionError):
+    code = "irreversible_action"
+
+
+class ProtocolError(CodexProviderError):
+    code = "protocol_error"
+
+
+class RateLimitedProviderFailure(CodexProviderError):
+    """A structured pre-output upstream rate/overload failure."""
+
+    code = "rate_limited"
+
+    def __init__(self, *, status_code: int | None = None) -> None:
+        super().__init__(status_code=status_code)
+
+
+class UsageLimitProviderFailure(CodexProviderError):
+    """A structured pre-output account quota failure."""
+
+    code = "usage_limit"
+
+    def __init__(self, *, status_code: int | None = None) -> None:
+        super().__init__(status_code=status_code)
+
+
+class AmbiguousProviderFailure(CodexProviderError):
+    code = "ambiguous_provider_failure"
+
+    def __init__(self, message: str = "ambiguous provider failure") -> None:
+        super().__init__(message, accepted=True)
+
+
+ToolOutputError = ToolExecutionError
+
+
+_USAGE_LIMIT_ERROR_INFO = frozenset({"usageLimitExceeded", "sessionBudgetExceeded"})
+_RATE_LIMIT_ERROR_INFO = frozenset({"serverOverloaded", "responseTooManyFailedAttempts"})
+_STRUCTURED_ERROR_INFO_KEYS = frozenset({"codexErrorInfo", "errorType"})
+
+
+def _safe_status_code(value: Any) -> int | None:
+    if type(value) is int and 100 <= value <= 599:
+        return value
+    return None
+
+
+def _classify_structured_failure(value: Any) -> CodexProviderError | None:
+    """Classify only official, bounded error fields; never inspect messages."""
+    if not isinstance(value, Mapping):
+        return None
+
+    candidates: list[Mapping[str, Any]] = [value]
+    data = value.get("data")
+    if isinstance(data, Mapping):
+        candidates.append(data)
+        nested = data.get("error")
+        if isinstance(nested, Mapping):
+            candidates.append(nested)
+    nested = value.get("error")
+    if isinstance(nested, Mapping):
+        candidates.append(nested)
+
+    for candidate in candidates:
+        status_code = _safe_status_code(candidate.get("httpStatusCode"))
+        if status_code is None:
+            status_code = _safe_status_code(candidate.get("statusCode"))
+        if status_code is None and type(candidate.get("code")) is int and candidate.get("code") == 429:
+            status_code = 429
+
+        for key in _STRUCTURED_ERROR_INFO_KEYS:
+            info = candidate.get(key)
+            if isinstance(info, str):
+                if info in _USAGE_LIMIT_ERROR_INFO:
+                    return UsageLimitProviderFailure(status_code=status_code)
+                if info in _RATE_LIMIT_ERROR_INFO:
+                    return RateLimitedProviderFailure(status_code=status_code)
+            elif isinstance(info, Mapping):
+                # Official CodexErrorInfo object variants are discriminated by
+                # one of these exact keys and may contain httpStatusCode.
+                for info_key in _USAGE_LIMIT_ERROR_INFO:
+                    if info_key in info:
+                        nested_status = _safe_status_code(info[info_key].get("httpStatusCode")) if isinstance(info[info_key], Mapping) else None
+                        return UsageLimitProviderFailure(status_code=nested_status or status_code)
+                for info_key in _RATE_LIMIT_ERROR_INFO:
+                    if info_key in info:
+                        nested_status = _safe_status_code(info[info_key].get("httpStatusCode")) if isinstance(info[info_key], Mapping) else None
+                        return RateLimitedProviderFailure(status_code=nested_status or status_code)
+
+        if status_code == 429:
+            return RateLimitedProviderFailure(status_code=status_code)
+    return None
+
+
+def _classify_turn_failure(event: Mapping[str, Any]) -> CodexProviderError | None:
+    params = _nested_params(event)
+    turn = params.get("turn")
+    if isinstance(turn, Mapping):
+        failure = _classify_structured_failure(turn.get("error"))
+        if failure is not None:
+            return failure
+    return _classify_structured_failure(params.get("error"))
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderState:
+    authenticated: bool
+    entitled_models: tuple[str, ...] = ()
+    remaining_fraction: float | None = None
+    reset_at: float | None = None
+
+
+class CodexSubprocessTransport:
+    """Small, protocol-only transport for an isolated Codex app-server.
+
+    The app-server speaks one JSON object per line on stdio. This transport
+    owns no authentication state: OAuth storage remains on the app-server
+    side. Requests are serialized because this adapter's wire is
+    request/response rather than multiplexed.
+    """
+
+    INHERITED_ENV_ALLOWLIST = frozenset({"PATH", "LANG", "LC_ALL", "LC_CTYPE"})
+    ENV_ALLOWLIST = INHERITED_ENV_ALLOWLIST | {"CODEX_HOME"}
+    MAX_PENDING_NOTIFICATIONS = 256
+    containment_verified = False
+    MAX_ARG_COUNT = 16
+    MAX_ARG_LENGTH = 512
+    MAX_ENV_KEY_LENGTH = 64
+    MAX_ENV_VALUE_LENGTH = 512
+    # PATH is a list of bounded directory names rather than an opaque value.
+    # Keep its dedicated limit large enough for a normal developer machine,
+    # while refusing to pass arbitrarily large inherited environment data to
+    # the app-server.
+    MAX_PATH_INPUT_LENGTH = 16 * 1024
+    MAX_PATH_LENGTH = 4 * 1024
+    MAX_PATH_ENTRIES = 64
+    MAX_PATH_ENTRY_LENGTH = 512
+    MAX_FRAME_BYTES = 4 * 1024 * 1024
+
+    def __init__(
+        self,
+        argv: Iterable[str],
+        *,
+        cwd: Any = None,
+        env: Mapping[str, str] | None = None,
+        enabled: bool = False,
+        allowed_executables: Iterable[str] = (),
+        allowed_argv: Iterable[Iterable[str]] | None = None,
+        argv_allowlist: Iterable[Iterable[str]] | None = None,
+        response_timeout: float = 5.0,
+        turn_timeout: float = 300.0,
+        max_frame_bytes: int = 1_048_576,
+        auth_home: Any = None,
+    ) -> None:
+        values = tuple(argv)
+        self._validate_argv_shape(values)
+        if not isinstance(enabled, bool):
+            raise ValueError("app-server enabled must be a boolean")
+        if allowed_argv is not None and argv_allowlist is not None:
+            raise ValueError("provide only one app-server argv allowlist")
+        raw_argv_allowlist = allowed_argv if allowed_argv is not None else argv_allowlist
+        self.argv = values
+        self.cwd = cwd
+        if cwd is not None and (not isinstance(cwd, (str, os.PathLike)) or not os.fspath(cwd)):
+            raise ValueError("app-server cwd must be an absolute path")
+        if cwd is not None and not os.path.isabs(os.fspath(cwd)):
+            raise ValueError("app-server cwd must be an absolute path")
+        self.enabled = enabled
+        self.response_timeout = self._bounded_timeout(response_timeout)
+        self.turn_timeout = self._bounded_turn_timeout(turn_timeout)
+        self.max_frame_bytes = self._bounded_frame_size(max_frame_bytes)
+        self.auth_home = self._validate_auth_home(auth_home) if auth_home is not None else None
+        if enabled and self.auth_home is None:
+            raise ValueError("enabled app-server transport requires auth_home")
+        additions = dict(env or {})
+        if self.auth_home is not None:
+            if "CODEX_HOME" in additions and os.path.realpath(additions["CODEX_HOME"]) != self.auth_home:
+                raise ValueError("app-server CODEX_HOME does not match auth_home")
+            additions["CODEX_HOME"] = self.auth_home
+        self.env = self._build_env(additions)
+        self._allowed_executables: frozenset[str] = frozenset()
+        self._allowed_argv: frozenset[tuple[str, ...]] = frozenset()
+        self._executable_signatures: dict[str, tuple[int, int, int]] = {}
+        if enabled:
+            self._allowed_executables = self._canonical_allowlist(allowed_executables)
+            if not self._allowed_executables:
+                raise ValueError("enabled app-server transport requires an executable allowlist")
+            if raw_argv_allowlist is None:
+                raise ValueError("enabled app-server transport requires an argv allowlist")
+            self._allowed_argv = frozenset(
+                self._canonical_argv(entry) for entry in raw_argv_allowlist
+            )
+            if not self._allowed_argv:
+                raise ValueError("enabled app-server transport requires an argv allowlist")
+            if any(entry[0] not in self._allowed_executables for entry in self._allowed_argv):
+                raise ValueError("app-server argv executable is not allowlisted")
+            for executable in self._allowed_executables:
+                self._executable_signatures[executable] = self._signature(executable)
+        self._process: subprocess.Popen[bytes] | None = None
+        self._recovery_generation = 0
+        self._read_buffer = bytearray()
+        self._next_id = 0
+        self._last_response_id = 0
+        self._lock = threading.RLock()
+        self._notifications: deque[Mapping[str, Any]] = deque(maxlen=self.MAX_PENDING_NOTIFICATIONS)
+
+    @staticmethod
+    def _validate_auth_home(value: Any) -> str:
+        if not isinstance(value, (str, os.PathLike)) or not os.path.isabs(os.fspath(value)):
+            raise ValueError("app-server auth_home must be an absolute directory")
+        path = os.path.realpath(os.fspath(value))
+        if not os.path.isdir(path):
+            raise ValueError("app-server auth_home must be an existing directory")
+        return path
+
+    @classmethod
+    def _validate_argv_shape(cls, values: tuple[str, ...]) -> None:
+        if not 1 <= len(values) <= cls.MAX_ARG_COUNT:
+            raise ValueError("app-server argv has an invalid shape")
+        for value in values:
+            if (
+                not isinstance(value, str)
+                or not value
+                or len(value) > cls.MAX_ARG_LENGTH
+                or "\x00" in value
+                or "\n" in value
+                or "\r" in value
+            ):
+                raise ValueError("app-server argv has an invalid shape")
+
+    @classmethod
+    def _bounded_timeout(cls, value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("app-server response_timeout must be numeric")
+        value = float(value)
+        if not math.isfinite(value) or not 0.05 <= value <= 60.0:
+            raise ValueError("app-server response_timeout is out of bounds")
+        return value
+
+    @classmethod
+    def _bounded_turn_timeout(cls, value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("app-server turn_timeout must be numeric")
+        value = float(value)
+        if not math.isfinite(value) or not 1.0 <= value <= 3600.0:
+            raise ValueError("app-server turn_timeout is out of bounds")
+        return value
+
+    @classmethod
+    def _bounded_frame_size(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("app-server max_frame_bytes must be an integer")
+        if not 64 <= value <= cls.MAX_FRAME_BYTES:
+            raise ValueError("app-server max_frame_bytes is out of bounds")
+        return value
+
+    @classmethod
+    def _build_env(cls, additions: Mapping[str, str] | None) -> dict[str, str]:
+        if additions is not None and not isinstance(additions, Mapping):
+            raise ValueError("app-server env must be a mapping")
+        result: dict[str, str] = {}
+        for key in cls.INHERITED_ENV_ALLOWLIST:
+            value = os.environ.get(key)
+            if value is None and key == "PATH":
+                value = os.defpath
+            if value is not None:
+                result[key] = cls._normalize_path(value) if key == "PATH" else cls._validate_env_value(key, value)
+        for key, value in (additions or {}).items():
+            if not isinstance(key, str) or key not in cls.ENV_ALLOWLIST:
+                raise ValueError("app-server env key is not allowlisted")
+            result[key] = cls._normalize_path(value) if key == "PATH" else cls._validate_env_value(key, value)
+        if "PATH" not in result:
+            result["PATH"] = cls._normalize_path(os.defpath)
+        return result
+
+    @classmethod
+    def _normalize_path(cls, value: Any) -> str:
+        """Return a bounded, absolute-entry-only PATH for the child process.
+
+        PATH is the only inherited value that is routinely longer than the
+        generic environment bound.  It is still treated as untrusted input:
+        relative entries are discarded (so the child cannot resolve tools
+        from its cwd), duplicate entries are removed, and both the entry and
+        aggregate sizes are bounded.  The system default path is retained as
+        a fallback so a malformed or overlong host PATH never prevents a
+        safe app-server launch.
+        """
+        if not isinstance(value, str) or "\x00" in value or "\n" in value or "\r" in value:
+            raise ValueError("app-server env value for 'PATH' is invalid")
+
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def add_entry(entry: str) -> None:
+            if (
+                not entry
+                or not os.path.isabs(entry)
+                or len(entry) > cls.MAX_PATH_ENTRY_LENGTH
+            ):
+                return
+            normalized = os.path.normpath(entry)
+            if normalized in seen or len(candidates) >= cls.MAX_PATH_ENTRIES:
+                return
+            candidate_length = len(normalized) if not candidates else len(normalized) + 1
+            if len(os.pathsep.join(candidates)) + candidate_length > cls.MAX_PATH_LENGTH:
+                return
+            seen.add(normalized)
+            candidates.append(normalized)
+
+        # A very large inherited string is not split or copied into the child;
+        # use the bounded system default and then apply the same normalization.
+        source = value if len(value) <= cls.MAX_PATH_INPUT_LENGTH else os.defpath
+        for entry in source.split(os.pathsep):
+            add_entry(entry)
+        for entry in os.defpath.split(os.pathsep):
+            add_entry(entry)
+        return os.pathsep.join(candidates) or os.defpath
+
+    @classmethod
+    def _validate_env_value(cls, key: str, value: Any) -> str:
+        if (
+            not isinstance(value, str)
+            or len(key) > cls.MAX_ENV_KEY_LENGTH
+            or len(value) > cls.MAX_ENV_VALUE_LENGTH
+            or "\x00" in value
+            or "\n" in value
+            or "\r" in value
+        ):
+            raise ValueError(f"app-server env value for {key!r} is invalid")
+        return value
+
+    @staticmethod
+    def _signature(path: str) -> tuple[int, int, int]:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            raise ValueError("app-server executable is unavailable") from None
+        return (int(stat.st_dev), int(stat.st_ino), int(stat.st_mode))
+
+    @classmethod
+    def _canonical_executable(cls, value: Any) -> str:
+        if not isinstance(value, str) or not os.path.isabs(value):
+            raise ValueError("app-server executable must be an absolute path")
+        try:
+            path = os.path.realpath(value)
+            if not os.path.isfile(path) or not os.access(path, os.X_OK):
+                raise ValueError("app-server executable is unavailable")
+        except (OSError, ValueError):
+            raise ValueError("app-server executable is unavailable") from None
+        return path
+
+    @classmethod
+    def _canonical_allowlist(cls, values: Iterable[str]) -> frozenset[str]:
+        try:
+            entries = tuple(values)
+        except TypeError:
+            raise ValueError("app-server executable allowlist is invalid") from None
+        return frozenset(cls._canonical_executable(value) for value in entries)
+
+    @classmethod
+    def _canonical_argv(cls, values: Iterable[str]) -> tuple[str, ...]:
+        entry = tuple(values)
+        cls._validate_argv_shape(entry)
+        return (cls._canonical_executable(entry[0]), *entry[1:])
+
+    def _validated_launch_argv(self) -> tuple[str, ...]:
+        if not self.enabled:
+            raise ProtocolError("app-server transport disabled")
+        try:
+            candidate = self._canonical_argv(self.argv)
+        except (TypeError, ValueError):
+            raise ProtocolError("app-server executable is not allowlisted") from None
+        if candidate[0] not in self._allowed_executables or candidate not in self._allowed_argv:
+            raise ProtocolError("app-server executable or argv is not allowlisted")
+        try:
+            if self._signature(candidate[0]) != self._executable_signatures[candidate[0]]:
+                raise ProtocolError("app-server executable changed")
+        except (KeyError, ValueError):
+            raise ProtocolError("app-server executable changed") from None
+        return candidate
+
+    @staticmethod
+    def _source_boundary() -> Path:
+        source_path = Path(__file__).resolve()
+        for candidate in (source_path.parent, *source_path.parents):
+            if (candidate / ".git").exists():
+                return candidate
+        return source_path.parent.parent
+
+    @classmethod
+    def _validated_launch_cwd(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        try:
+            raw = os.fspath(value)
+            if not isinstance(raw, str) or not os.path.isabs(raw) or "\x00" in raw:
+                raise ValueError
+            lexical = Path(os.path.abspath(raw))
+            resolved = Path(os.path.realpath(os.fspath(lexical)))
+            boundary = cls._source_boundary()
+            if cls._is_within(lexical, boundary) or cls._is_within(resolved, boundary):
+                raise ValueError
+            if not resolved.is_dir():
+                raise ValueError
+        except (OSError, RuntimeError, TypeError, ValueError):
+            raise ProtocolError("app-server cwd is unavailable") from None
+        # Passing the canonical directory prevents a symlink retarget between
+        # validation and Popen from changing the process working directory.
+        return os.fspath(resolved)
+
+    @staticmethod
+    def _is_within(path: Path, boundary: Path) -> bool:
+        try:
+            path.relative_to(boundary)
+        except ValueError:
+            return False
+        return True
+
+    def _ensure_process(self) -> subprocess.Popen[bytes]:
+        process = self._process
+        if process is not None and process.poll() is None:
+            return process
+        if process is not None:
+            self._close_process()
+        argv = self._validated_launch_argv()
+        cwd = self._validated_launch_cwd(self.cwd)
+        try:
+            process = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=dict(self.env),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        except Exception:
+            raise ProtocolError("app-server process unavailable") from None
+        self._process = process
+        return process
+
+    def _read_frame(self, process: subprocess.Popen[bytes], *, deadline: float | None = None) -> bytes:
+        if process.stdout is None:
+            raise ProtocolError("app-server pipes unavailable")
+        selector = selectors.DefaultSelector()
+        try:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            deadline = deadline if deadline is not None else time.monotonic() + self.response_timeout
+            while True:
+                newline = self._read_buffer.find(b"\n")
+                if newline >= 0:
+                    frame = bytes(self._read_buffer[:newline])
+                    del self._read_buffer[: newline + 1]
+                    if len(frame) > self.max_frame_bytes:
+                        raise ProtocolError("app-server response frame too large")
+                    return frame.rstrip(b"\r")
+                if len(self._read_buffer) >= self.max_frame_bytes:
+                    raise ProtocolError("app-server response frame too large")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProtocolError("app-server response timed out")
+                if not selector.select(remaining):
+                    raise ProtocolError("app-server response timed out")
+                chunk_size = min(4096, self.max_frame_bytes + 1 - len(self._read_buffer))
+                try:
+                    chunk = os.read(process.stdout.fileno(), chunk_size)
+                except Exception:
+                    raise ProtocolError("app-server response read failed") from None
+                if not chunk:
+                    raise ProtocolError("app-server response unavailable")
+                self._read_buffer.extend(chunk)
+        finally:
+            selector.close()
+
+    def request(self, method: str, params: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+        if not isinstance(method, str) or not method:
+            raise ValueError("app-server method is required")
+        with self._lock:
+            process = self._ensure_process()
+            if process.stdin is None or process.stdout is None:
+                self._close_process()
+                raise ProtocolError("app-server pipes unavailable")
+            self._next_id += 1
+            request_id = self._next_id
+            request = {"jsonrpc": "2.0", "id": request_id, "method": method}
+            if params is not None:
+                request["params"] = dict(params)
+            deadline = time.monotonic() + self.response_timeout
+            try:
+                encoded = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
+                process.stdin.write(encoded)
+                process.stdin.flush()
+                while True:
+                    frame = self._read_frame(process, deadline=deadline)
+                    response = json.loads(frame.decode("utf-8"))
+                    if not isinstance(response, Mapping):
+                        raise ProtocolError("app-server response unavailable")
+                    incoming_method = response.get("method")
+                    if isinstance(incoming_method, str) and incoming_method:
+                        if self._is_unsafe_message(response):
+                            raise ToolExecutionError()
+                        if "id" in response:
+                            self._deny_server_request(process, response.get("id"))
+                        else:
+                            self._queue_notification(response)
+                        continue
+                    break
+            except ProtocolError:
+                self._close_process()
+                raise
+            except Exception:
+                self._close_process()
+                raise ProtocolError("app-server response malformed") from None
+            response_id = response.get("id")
+            if type(response_id) is not int or response_id != request_id or response_id <= self._last_response_id:
+                self._close_process()
+                raise ProtocolError("app-server response id mismatch")
+            self._last_response_id = response_id
+            # Accept both the compact adapter shape and JSON-RPC's
+            # {"id": n, "result": {...}} envelope.
+            result = response.get("result")
+            if isinstance(result, Mapping) and "error" not in response:
+                return result
+            return response
+
+    @staticmethod
+    def _is_unsafe_message(message: Mapping[str, Any]) -> bool:
+        normalized = re.sub(r"[^a-z0-9]", "", str(message.get("method", "")).lower())
+        if any(marker in normalized for marker in (
+            "approval", "toolcall", "tooloutput", "functioncall", "commandexecution",
+            "execcommand", "filechange", "patchapply", "computercall",
+        )):
+            return True
+        params = message.get("params")
+        item = params.get("item") if isinstance(params, Mapping) else None
+        item_type = re.sub(r"[^a-z0-9]", "", str(item.get("type", "")).lower()) if isinstance(item, Mapping) else ""
+        return item_type in {
+            "commandexecution", "filechange", "mcptoolcall", "dynamictoolcall",
+            "websearch", "computertoolcall", "imagengeneration", "collabtoolcall",
+        }
+
+    def _queue_notification(self, message: Mapping[str, Any]) -> None:
+        if len(self._notifications) >= self.MAX_PENDING_NOTIFICATIONS:
+            raise ProtocolError("app-server notification queue overflow")
+        self._notifications.append(dict(message))
+
+    def _deny_server_request(self, process: subprocess.Popen[bytes], request_id: Any) -> None:
+        if process.stdin is None:
+            raise ProtocolError("app-server pipes unavailable")
+        denial = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32601, "message": "server requests are disabled"},
+        }
+        process.stdin.write((json.dumps(denial, separators=(",", ":")) + "\n").encode("utf-8"))
+        process.stdin.flush()
+
+    def drain_notifications(self) -> tuple[Mapping[str, Any], ...]:
+        with self._lock:
+            notifications = tuple(self._notifications)
+            self._notifications.clear()
+            return notifications
+
+    @staticmethod
+    def _notification_matches(message: Mapping[str, Any], thread_id: str, turn_id: str) -> bool:
+        params = message.get("params")
+        if not isinstance(params, Mapping) or params.get("threadId") != thread_id:
+            return False
+        candidate_turn = params.get("turnId")
+        turn = params.get("turn")
+        if candidate_turn is None and isinstance(turn, Mapping):
+            candidate_turn = turn.get("id")
+        return candidate_turn == turn_id
+
+    def iter_turn_events(self, thread_id: str, turn_id: str) -> Iterator[Mapping[str, Any]]:
+        """Yield official notifications for one turn until its terminal event.
+
+        One adapter serializes turns per profile; unrelated bounded notifications
+        are retained for their owner rather than being misattributed.
+        """
+        deadline = time.monotonic() + self.turn_timeout
+        with self._lock:
+            process = self._ensure_process()
+            retained: list[Mapping[str, Any]] = []
+            while self._notifications:
+                message = self._notifications.popleft()
+                if self._notification_matches(message, thread_id, turn_id):
+                    yield message
+                    if str(message.get("method", "")) == "turn/completed":
+                        for pending in retained:
+                            self._queue_notification(pending)
+                        return
+                else:
+                    retained.append(message)
+            for pending in retained:
+                self._queue_notification(pending)
+            while True:
+                try:
+                    message = json.loads(self._read_frame(process, deadline=deadline).decode("utf-8"))
+                except ProtocolError:
+                    self._close_process()
+                    raise
+                except Exception:
+                    self._close_process()
+                    raise ProtocolError("app-server notification malformed") from None
+                if not isinstance(message, Mapping):
+                    self._close_process()
+                    raise ProtocolError("app-server notification malformed")
+                method = message.get("method")
+                if not isinstance(method, str) or not method:
+                    self._close_process()
+                    raise ProtocolError("unexpected app-server response")
+                if self._is_unsafe_message(message):
+                    raise ToolExecutionError()
+                if "id" in message:
+                    self._deny_server_request(process, message.get("id"))
+                    continue
+                if not self._notification_matches(message, thread_id, turn_id):
+                    self._queue_notification(message)
+                    continue
+                yield message
+                if method == "turn/completed":
+                    return
+
+    def notify(self, method: str, params: Mapping[str, Any] | None = None) -> None:
+        if not isinstance(method, str) or not method:
+            raise ValueError("app-server notification method is required")
+        with self._lock:
+            process = self._ensure_process()
+            if process.stdin is None:
+                self._close_process()
+                raise ProtocolError("app-server pipes unavailable")
+            message = {"jsonrpc": "2.0", "method": method}
+            if params is not None:
+                message["params"] = dict(params)
+            try:
+                process.stdin.write((json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8"))
+                process.stdin.flush()
+            except Exception:
+                self._close_process()
+                raise ProtocolError("app-server notification write failed") from None
+
+    def _close_process(self) -> None:
+        process = self._process
+        self._process = None
+        self._read_buffer.clear()
+        self._notifications.clear()
+        if process is None:
+            return
+        self._recovery_generation += 1
+        try:
+            if process.poll() is None:
+                process.terminate()
+        except Exception:
+            pass
+        try:
+            process.wait(timeout=1.0)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+            try:
+                process.wait(timeout=1.0)
+            except Exception:
+                pass
+        for stream in (process.stdin, process.stdout, process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            had_process = self._process is not None
+            self._close_process()
+            if not had_process:
+                # An explicit close is also a recovery boundary when the
+                # failed child has already been reaped.
+                self._recovery_generation += 1
+
+    @property
+    def recovery_generation(self) -> int:
+        """Monotonic process/close marker observed by adapter recovery."""
+        return self._recovery_generation
+
+    def __enter__(self) -> "CodexSubprocessTransport":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+def _safe_error(error: Any) -> str:
+    return type(error).__name__[:64] if error is not None else "ProviderError"
+
+
+def _event_type(event: Mapping[str, Any]) -> str:
+    value = event.get("type", event.get("method", ""))
+    return value if isinstance(value, str) else ""
+
+
+def _nested_params(event: Mapping[str, Any]) -> Mapping[str, Any]:
+    params = event.get("params")
+    return params if isinstance(params, Mapping) else event
+
+
+class _StreamingResponse:
+    """Closable iterator owning one accepted app-server turn."""
+
+    def __init__(self, adapter: "CodexProviderAdapter", events: Iterable[Any], *, model: str, thread_id: str, turn_id: str, release_turn: Any = None) -> None:
+        self.adapter = adapter
+        self.transport = adapter.transport
+        self.model = model
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self._events = iter(events)
+        self._closed = False
+        self._terminal = False
+        self._terminal_chunk_sent = False
+        self._output_seen = False
+        self._cancelled = False
+        self._release_turn = release_turn
+        self._turn_released = False
+
+    def _release_once(self) -> None:
+        if self._turn_released:
+            return
+        self._turn_released = True
+        if callable(self._release_turn):
+            self._release_turn()
+
+    def __iter__(self) -> "_StreamingResponse":
+        return self
+
+    def _cancel_once(self) -> None:
+        if self._cancelled or self._terminal:
+            return
+        self._cancelled = True
+        try:
+            self.adapter.cancel_turn(self.thread_id, self.turn_id)
+        except Exception:
+            # Cancellation is cleanup, never a replacement for the original
+            # typed/ambiguous failure and never a request-path exception.
+            return
+
+    @staticmethod
+    def _is_terminal(event: Any) -> bool:
+        if not isinstance(event, Mapping):
+            return False
+        kind = _event_type(event).lower()
+        return any(marker in kind for marker in ("turn.completed", "turn/completed", "turn_complete", "turncomplete"))
+
+    def __next__(self) -> dict[str, Any]:
+        if self._closed:
+            raise StopIteration
+        try:
+            while True:
+                event = next(self._events)
+                if not isinstance(event, Mapping):
+                    continue
+                if self.adapter._is_tool_event(event):
+                    self._cancel_once()
+                    self.adapter._close_transport()
+                    self._closed = True
+                    raise ToolExecutionError()
+                failure = _classify_turn_failure(event)
+                if failure is not None:
+                    self._terminal = True
+                    self._closed = True
+                    self._release_once()
+                    if self._output_seen:
+                        raise AmbiguousProviderFailure()
+                    raise failure
+                if self._is_terminal(event):
+                    self._terminal = True
+                    self._closed = True
+                    self._release_once()
+                    if self._terminal_chunk_sent:
+                        raise StopIteration
+                    self._terminal_chunk_sent = True
+                    return {
+                        "id": "codex-turn",
+                        "object": "chat.completion.chunk",
+                        "model": self.model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    }
+                delta = self.adapter._delta(event)
+                if delta:
+                    self._output_seen = True
+                    return {
+                        "id": "codex-turn",
+                        "object": "chat.completion.chunk",
+                        "model": self.model,
+                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                    }
+        except StopIteration:
+            self._closed = True
+            self._cancel_once()
+            self._release_once()
+            raise AmbiguousProviderFailure() from None
+        except ToolExecutionError:
+            self._cancel_once()
+            self.adapter._close_transport()
+            self._release_once()
+            raise
+        except AmbiguousProviderFailure:
+            self._release_once()
+            raise
+        except (RateLimitedProviderFailure, UsageLimitProviderFailure):
+            self._release_once()
+            raise
+        except Exception:
+            self._closed = True
+            self._cancel_once()
+            self._release_once()
+            raise AmbiguousProviderFailure() from None
+
+    def close(self) -> None:
+        if self._closed and (self._terminal or self._cancelled):
+            return
+        self._closed = True
+        self._cancel_once()
+        self._release_once()
+
+    def client_disconnect(self) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        # Best-effort safety net for callers that abandon an iterator without
+        # explicitly closing it.  All cleanup is idempotent and contained.
+        try:
+            self.close()
+        except Exception:
+            return
+
+
+class CodexProviderAdapter:
+    """Map OpenAI-compatible chat requests to one app-server turn."""
+
+    provider_kind = "codex_app_server"
+    uses_api_key = False
+    MAX_INITIALIZATION_ATTEMPTS = 2
+
+    def __init__(
+        self,
+        transport: Any = None,
+        *,
+        supervisor: Any = None,
+        client_version: str = "1.0",
+        auth_home: Any = None,
+        containment_verified: bool | None = None,
+    ) -> None:
+        self.transport = transport
+        self.supervisor = supervisor
+        self.client_version = client_version
+        if containment_verified is not None and not isinstance(containment_verified, bool):
+            raise TypeError("containment_verified must be a boolean or None")
+        self.containment_verified = bool(
+            getattr(transport, "containment_verified", False)
+            if containment_verified is None else containment_verified
+        )
+        configured_home = auth_home if auth_home is not None else getattr(transport, "auth_home", None)
+        self.auth_home = os.path.realpath(os.fspath(configured_home)) if configured_home is not None else None
+        self._initialized = False
+        self._initialization_error: CodexProviderError | None = None
+        # A failed handshake is shared with concurrent callers, but it must
+        # not poison the profile forever. Allow one bounded retry after the
+        # transport/supervisor has had a chance to recover; a later recovery
+        # marker change opens a fresh bounded window.
+        self._initialization_attempts = 0
+        self._initialization_recovery_token = self._recovery_token()
+        self._initialize_lock = threading.RLock()
+        self._initialize_event: threading.Event | None = None
+        self._active_turn_lock = threading.Lock()
+        self._reasoning_efforts_by_model: dict[str, frozenset[str]] = {}
+
+    def __repr__(self) -> str:
+        return "CodexProviderAdapter(provider_kind='codex_app_server')"
+
+    def _recovery_token(self) -> tuple[Any, ...]:
+        transport_generation = getattr(self.transport, "recovery_generation", None)
+        supervisor = self.supervisor
+        if supervisor is None:
+            supervisor_token: tuple[Any, ...] = ()
+        else:
+            process = getattr(supervisor, "process", None)
+            state = getattr(supervisor, "state", None)
+            supervisor_token = (
+                getattr(supervisor, "restart_count", None),
+                getattr(state, "value", state),
+                id(process) if process is not None else None,
+            )
+        return (transport_generation, *supervisor_token)
+
+    def _request(self, method: str, params: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+        sender = getattr(self.transport, "request", None)
+        if not callable(sender) and callable(self.transport):
+            sender = self.transport
+        if not callable(sender):
+            raise ProtocolError("app-server transport unavailable")
+        try:
+            # JSON-RPC distinguishes an omitted params member from an empty
+            # object. Official schema methods such as account/read reject the
+            # latter, so preserve the caller's omission through the adapter.
+            response = sender(method, None if params is None else dict(params))
+        except CodexProviderError:
+            if self._initialized:
+                self._close_transport(reset_initialization=True)
+            raise
+        except Exception as error:
+            if self._initialized:
+                self._close_transport(reset_initialization=True)
+            raise CodexProviderError("provider operation failed") from None
+        if not isinstance(response, Mapping):
+            raise ProtocolError("app-server response unavailable")
+        if response.get("error"):
+            error = response.get("error")
+            failure = _classify_structured_failure(error)
+            if failure is not None:
+                raise failure
+            code = error.get("code") if isinstance(error, Mapping) else None
+            if code in {"unauthorized", "invalid_grant", "forbidden"}:
+                raise CodexProviderError("provider operation failed")
+            raise CodexProviderError("provider operation failed")
+        return response
+
+    def _notify(self, method: str, params: Mapping[str, Any] | None = None) -> None:
+        sender = getattr(self.transport, "notify", None)
+        if not callable(sender):
+            raise ProtocolError("app-server notification transport unavailable")
+        try:
+            # Keep notifications such as initialized parameter-free; do not
+            # synthesize a params object that the official schema disallows.
+            sender(method, None if params is None else dict(params))
+        except CodexProviderError:
+            raise
+        except Exception:
+            raise CodexProviderError("provider operation failed") from None
+
+    def _close_transport(self, *, reset_initialization: bool = False) -> None:
+        closer = getattr(self.transport, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+        if reset_initialization:
+            with self._initialize_lock:
+                self._initialized = False
+                self._initialization_error = None
+                self._initialization_attempts = 0
+                self._initialization_recovery_token = self._recovery_token()
+
+    def _ensure_initialized(self) -> None:
+        if self._initialized:
+            return
+        if not self.initialize():
+            raise ProtocolError("app-server initialization unavailable")
+
+    def initialize(self) -> bool:
+        with self._initialize_lock:
+            if self._initialized:
+                return True
+            if self._initialization_error is not None:
+                if self._recovery_token() != self._initialization_recovery_token:
+                    self._initialization_error = None
+                    self._initialization_attempts = 0
+                elif self._initialization_attempts >= self.MAX_INITIALIZATION_ATTEMPTS:
+                    raise self._initialization_error
+            event = self._initialize_event
+            if event is None:
+                event = threading.Event()
+                self._initialize_event = event
+                owner = True
+                self._initialization_attempts += 1
+            else:
+                owner = False
+        if not owner:
+            event.wait(30.0)
+            with self._initialize_lock:
+                if self._initialized:
+                    return True
+                if self._initialization_error is not None:
+                    raise self._initialization_error
+            raise ProtocolError("app-server initialization unavailable")
+
+        error: CodexProviderError | None = None
+        try:
+            if self.supervisor is not None and not self.supervisor.start():
+                raise ProtocolError("Codex profile is unavailable")
+            result = self._request(
+                "initialize",
+                {"clientInfo": {"name": "citadel", "title": "Citadel", "version": self.client_version}},
+            )
+            required = ("codexHome", "platformFamily", "platformOs", "userAgent")
+            if any(not isinstance(result.get(key), str) or not result[key] for key in required):
+                raise ProtocolError("app-server initialization response malformed")
+            returned_home = os.path.realpath(result["codexHome"])
+            if self.auth_home is not None and returned_home != self.auth_home:
+                raise ProtocolError("app-server codexHome mismatch")
+            self._notify("initialized")
+        except CodexProviderError as caught:
+            error = caught
+        except Exception:
+            error = ProtocolError("app-server initialization failed")
+        if error is not None:
+            # A failed handshake may have left a half-initialized child or
+            # supervisor process behind. Close it before publishing the error
+            # so the bounded retry always starts from a clean boundary.
+            self._close_transport()
+        with self._initialize_lock:
+            if error is None:
+                self._initialized = True
+                self._initialization_error = None
+                self._initialization_attempts = 0
+                self._initialization_recovery_token = self._recovery_token()
+            else:
+                self._initialization_error = error
+                self._initialization_recovery_token = self._recovery_token()
+            event = self._initialize_event
+            self._initialize_event = None
+            if event is not None:
+                event.set()
+        if error is not None:
+            raise error
+        return True
+
+    def read_account_state(self) -> ProviderState:
+        self._ensure_initialized()
+        # account/read is a schema request whose params member is required
+        # by the installed app-server, even though its object is empty.
+        response = self._request("account/read", {})
+        authenticated = isinstance(response.get("account"), Mapping)
+        return ProviderState(authenticated=authenticated)
+
+    def discover_entitlements(self) -> tuple[str, ...]:
+        self._ensure_initialized()
+        models: list[str] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(16):
+            response = self._request("model/list", {"cursor": cursor, "limit": 100} if cursor else {"limit": 100})
+            raw = response.get("data", ())
+            if not isinstance(raw, (list, tuple)):
+                raise ProtocolError("model list response malformed")
+            for item in raw:
+                value = item.get("model", item.get("id")) if isinstance(item, Mapping) else None
+                if isinstance(value, str) and value and value not in models:
+                    models.append(value)
+                    advertised = item.get("supportedReasoningEfforts")
+                    if isinstance(advertised, (list, tuple)):
+                        efforts = frozenset(
+                            effort
+                            for option in advertised
+                            if isinstance(option, Mapping)
+                            for effort in (option.get("reasoningEffort"),)
+                            if isinstance(effort, str)
+                            and effort
+                            and len(effort) <= 64
+                            and not any(marker in effort for marker in ("\x00", "\n", "\r"))
+                        )
+                        self._reasoning_efforts_by_model[value] = efforts
+                    if len(models) >= 256:
+                        return tuple(models)
+            next_cursor = response.get("nextCursor")
+            if next_cursor is None:
+                return tuple(models)
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                raise ProtocolError("model list cursor malformed")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        raise ProtocolError("model list pagination exceeded")
+
+    def read_limits(self) -> ProviderState:
+        self._ensure_initialized()
+        response = self._request("account/rateLimits/read")
+        snapshot = response.get("rateLimits")
+        primary = snapshot.get("primary") if isinstance(snapshot, Mapping) else None
+        used_percent = primary.get("usedPercent") if isinstance(primary, Mapping) else None
+        if isinstance(used_percent, bool) or not isinstance(used_percent, (int, float)) or not math.isfinite(float(used_percent)):
+            remaining = None
+        else:
+            remaining = 1.0 - (float(used_percent) / 100.0)
+        if isinstance(remaining, bool) or not isinstance(remaining, (int, float)) or not math.isfinite(float(remaining)):
+            remaining = None
+        else:
+            remaining = max(0.0, min(1.0, float(remaining)))
+        reset_at = primary.get("resetsAt") if isinstance(primary, Mapping) else None
+        if isinstance(reset_at, bool) or not isinstance(reset_at, (int, float)) or not math.isfinite(float(reset_at)):
+            reset_at = None
+        else:
+            reset_at = float(reset_at)
+        return ProviderState(authenticated=True, remaining_fraction=remaining, reset_at=reset_at)
+
+    def create_thread(self, model: str, history: Any = ()) -> str:
+        self._ensure_initialized()
+        if not isinstance(model, str) or not model:
+            raise ValueError("model is required")
+        response = self._request(
+            "thread/start",
+            {"model": model, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": True},
+        )
+        thread = response.get("thread")
+        thread_id = thread.get("id") if isinstance(thread, Mapping) else None
+        if not isinstance(thread_id, str) or not thread_id:
+            raise ProtocolError("thread identifier unavailable")
+        return thread_id
+
+    def start_turn(
+        self,
+        thread_id: str,
+        request: Mapping[str, Any],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> Mapping[str, Any]:
+        self._ensure_initialized()
+        if not isinstance(thread_id, str) or not thread_id:
+            raise ValueError("thread_id is required")
+        self._reject_tools(request)
+        model = request.get("model")
+        reasoning_effort = self._requested_reasoning_effort(request, model)
+        params: dict[str, Any] = {
+            "threadId": thread_id,
+            "model": model,
+            "input": self._official_input(request),
+        }
+        if reasoning_effort is not None:
+            # Official app-server v2 names the turn override `effort`.
+            params["effort"] = reasoning_effort
+        return self._request("turn/start", params)
+
+    def _requested_reasoning_effort(
+        self,
+        request: Mapping[str, Any],
+        model: Any,
+    ) -> str | None:
+        if "reasoning_effort" not in request:
+            return None
+        effort = request.get("reasoning_effort")
+        if (
+            not isinstance(effort, str)
+            or not effort
+            or len(effort) > 64
+            or any(marker in effort for marker in ("\x00", "\n", "\r"))
+        ):
+            raise UnsupportedCapability("Codex reasoning effort is invalid")
+        if not isinstance(model, str) or not model:
+            raise UnsupportedCapability("Codex reasoning effort requires a model")
+
+        supported = self._reasoning_efforts_by_model.get(model)
+        if supported is None:
+            # Model discovery is already part of account-pool refresh. The
+            # bounded lookup here covers directly injected adapters and lets
+            # Citadel reject unsupported values before creating a turn.
+            self.discover_entitlements()
+            supported = self._reasoning_efforts_by_model.get(model)
+        if supported is not None and effort not in supported:
+            raise UnsupportedCapability("Codex reasoning effort is unsupported by this model")
+        return effort
+
+    def cancel_turn(self, thread_id: str, turn_id: str) -> Mapping[str, Any]:
+        self._ensure_initialized()
+        return self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+
+    cancel = cancel_turn
+
+    @staticmethod
+    def _official_input(request: Mapping[str, Any]) -> list[dict[str, str]]:
+        raw = request.get("input")
+        if isinstance(raw, str):
+            return [{"type": "text", "text": raw}]
+        messages = request.get("messages", ())
+        if not isinstance(messages, (list, tuple)):
+            raise UnsupportedCapability("Codex input must be text messages")
+        lines: list[str] = []
+        for message in messages:
+            if not isinstance(message, Mapping):
+                raise UnsupportedCapability("Codex input must be text messages")
+            role = message.get("role")
+            content = message.get("content")
+            if not isinstance(role, str) or not isinstance(content, str):
+                raise UnsupportedCapability("Codex input must be text messages")
+            lines.append(f"{role}: {content}")
+        return [{"type": "text", "text": "\n".join(lines)}]
+
+    @staticmethod
+    def _reject_tools(request: Mapping[str, Any]) -> None:
+        if not isinstance(request, Mapping):
+            raise TypeError("request must be a mapping")
+        blocked = {"tools", "functions", "tool_choice", "tool_calls", "tool_result_messages", "tool_result_items"}
+        if any(key in request and request[key] for key in blocked):
+            raise UnsupportedCapability("Codex routes require nested tools to be disabled")
+        for item in request.get("input", ()) if isinstance(request.get("input", ()), (list, tuple)) else ():
+            if isinstance(item, Mapping) and str(item.get("type", "")).lower() in {"tool", "function_call", "function_call_output"}:
+                raise UnsupportedCapability("Codex routes require tool-free input")
+
+    @staticmethod
+    def _delta(event: Mapping[str, Any]) -> str | None:
+        kind = _event_type(event).lower()
+        if "agent_message" not in kind and "agent-message" not in kind and "agentmessage" not in kind:
+            return None
+        params = _nested_params(event)
+        for key in ("delta", "text", "content"):
+            value = params.get(key)
+            if isinstance(value, str):
+                return value
+        return None
+
+    @staticmethod
+    def _is_tool_event(event: Mapping[str, Any]) -> bool:
+        kind = _event_type(event).lower()
+        normalized = re.sub(r"[^a-z0-9]", "", kind)
+        if any(
+            marker in normalized
+            for marker in (
+                "toolcall",
+                "tooloutput",
+                "functioncall",
+                "functionoutput",
+                "functioncallarguments",
+                "commandexecution",
+                "execcommand",
+                "toolresult",
+                "computercall",
+                "customtool",
+                "codeinterpreter",
+            )
+        ):
+            return True
+        params = _nested_params(event)
+        item = params.get("item", params.get("output_item"))
+        if isinstance(item, Mapping):
+            item_type = str(item.get("type", "")).lower()
+            normalized_item_type = re.sub(r"[^a-z0-9]", "", item_type)
+            if any(
+                marker in normalized_item_type
+                for marker in ("tool", "functioncall", "computercall", "customtool", "codeinterpreter")
+            ):
+                return True
+        event_type = str(params.get("type", "")).lower()
+        return any(marker in event_type for marker in ("tool", "function_call", "functioncall"))
+
+    def consume_agent_message_deltas(self, events: Iterable[Any]) -> Iterator[str]:
+        try:
+            for event in events:
+                if not isinstance(event, Mapping):
+                    continue
+                if self._is_tool_event(event):
+                    raise ToolExecutionError()
+                delta = self._delta(event)
+                if delta:
+                    yield delta
+        except CodexProviderError:
+            raise
+        except Exception:
+            raise AmbiguousProviderFailure() from None
+
+    consume_deltas = consume_agent_message_deltas
+
+    def _turn_events(self, response: Mapping[str, Any]) -> Iterable[Any]:
+        events = response.get("events", response.get("stream", ()))
+        if isinstance(events, Mapping):
+            return (events,)
+        if isinstance(events, (list, tuple)):
+            return events
+        if events is not None and not isinstance(events, (list, tuple, Mapping)):
+            return events
+        return ()
+
+    def _official_turn_events(self, response: Mapping[str, Any], thread_id: str, turn_id: str) -> Iterable[Any]:
+        events = self._turn_events(response)
+        if events:
+            return events
+        iterator = getattr(self.transport, "iter_turn_events", None)
+        if not callable(iterator):
+            raise ProtocolError("app-server notification stream unavailable")
+        return iterator(thread_id, turn_id)
+
+    def chat_completions(self, request: Mapping[str, Any], *, stream: bool = False) -> Any:
+        if not self.containment_verified:
+            raise UnsupportedCapability("Codex tool containment is not verified")
+        self._reject_tools(request)
+        self._ensure_initialized()
+        if not self._active_turn_lock.acquire(blocking=False):
+            raise CodexProviderError("provider operation failed")
+        model = request.get("model", "")
+        try:
+            self._requested_reasoning_effort(request, model)
+            thread_id = self.create_thread(model, request.get("messages", ()))
+            turn = self.start_turn(thread_id, request)
+        except Exception:
+            self._active_turn_lock.release()
+            raise
+        turn_record = turn.get("turn")
+        turn_id = turn_record.get("id") if isinstance(turn_record, Mapping) else turn.get("id")
+        if not isinstance(turn_id, str) or not turn_id:
+            self._active_turn_lock.release()
+            raise ProtocolError("turn identifier unavailable")
+        try:
+            events = self._official_turn_events(turn, thread_id, turn_id)
+        except Exception:
+            self._active_turn_lock.release()
+            raise
+        if stream:
+            return self._stream_response(events, model=model, thread_id=thread_id, turn_id=turn_id, release_turn=self._active_turn_lock.release)
+        try:
+            return self._buffer_response(events, model=model, thread_id=thread_id, turn_id=turn_id)
+        finally:
+            self._active_turn_lock.release()
+
+    def _stream_response(
+        self,
+        events: Iterable[Any],
+        *,
+        model: str,
+        thread_id: str,
+        turn_id: str,
+        release_turn: Any = None,
+    ) -> _StreamingResponse:
+        return _StreamingResponse(
+            self,
+            events,
+            model=model,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            release_turn=release_turn,
+        )
+
+    def _buffer_response(
+        self,
+        events: Iterable[Any],
+        *,
+        model: str,
+        thread_id: str,
+        turn_id: str,
+    ) -> dict[str, Any]:
+        content: list[str] = []
+        usage: Mapping[str, Any] | None = None
+        terminal = False
+        try:
+            for event in events:
+                if isinstance(event, Mapping):
+                    if self._is_tool_event(event):
+                        raise ToolExecutionError()
+                    failure = _classify_turn_failure(event)
+                    if failure is not None:
+                        if content:
+                            raise AmbiguousProviderFailure()
+                        raise failure
+                    params = _nested_params(event)
+                    candidate_usage = event.get("usage", params.get("usage"))
+                    if isinstance(candidate_usage, Mapping):
+                        usage = dict(candidate_usage)
+                    if _StreamingResponse._is_terminal(event):
+                        terminal = True
+                delta = self._delta(event) if isinstance(event, Mapping) else None
+                if delta:
+                    content.append(delta)
+        except CodexProviderError as error:
+            self._cancel_turn_safely(thread_id, turn_id)
+            if isinstance(error, ToolExecutionError):
+                self._close_transport()
+            raise
+        except Exception:
+            self._cancel_turn_safely(thread_id, turn_id)
+            raise AmbiguousProviderFailure() from None
+        if not terminal:
+            self._cancel_turn_safely(thread_id, turn_id)
+            raise AmbiguousProviderFailure()
+        response: dict[str, Any] = {
+            "id": "codex-turn",
+            "object": "chat.completion",
+            "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(content)}, "finish_reason": "stop"}],
+        }
+        if usage is not None:
+            response["usage"] = usage
+        return response
+
+    def _cancel_turn_safely(self, thread_id: str, turn_id: str) -> None:
+        try:
+            self.cancel_turn(thread_id, turn_id)
+        except Exception:
+            return
+
+    # Common adapter aliases used by request dispatchers.
+    chat = chat_completions
+    complete = chat_completions
+
+    def dispatch(self, context: Any) -> Any:
+        """Adapt a router context without adding retry/replay behavior."""
+        from .failover_router import AttemptResult
+
+        try:
+            response = self.chat_completions(context.request, stream=False)
+            return AttemptResult(response=response, status_code=200)
+        except AmbiguousProviderFailure:
+            return AttemptResult(
+                failure=__import__("lmo.failover", fromlist=["FailureClass"]).FailureClass(
+                    reason=__import__("lmo.failover", fromlist=["FailureReason"]).FailureReason.AMBIGUOUS,
+                    ambiguous=True,
+                )
+            )
+        except UnsupportedCapability:
+            return AttemptResult(
+                failure=__import__("lmo.failover", fromlist=["FailureClass"]).FailureClass(
+                    reason=__import__("lmo.failover", fromlist=["FailureReason"]).FailureReason.CAPABILITY_UNSUPPORTED,
+                )
+            )
+        except Exception:
+            return AttemptResult(response=None, failure=None, status_code=503)

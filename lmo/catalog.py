@@ -32,6 +32,7 @@ class ModelRecord:
     context_source: str | None = None
     max_output_source: str | None = None
     checked_at: float = 0.0
+    failure_domain: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -130,6 +131,7 @@ def _record(
         context_source=metadata.get("context_source"),
         max_output_source=metadata.get("max_output_source"),
         checked_at=now,
+        failure_domain=endpoint.failure_domain,
     )
 
 
@@ -154,6 +156,7 @@ def _discover_ollama_endpoint(endpoint: EndpointConfig, policy: Policy, model_ro
             expose_to_openclaw=False,
             error=models_error,
             checked_at=now,
+            failure_domain=endpoint.failure_domain,
         )]
 
     available_ids = set(parse_models_payload(models_payload))
@@ -189,6 +192,7 @@ def _discover_ollama_endpoint(endpoint: EndpointConfig, policy: Policy, model_ro
             benchmark_eligible=False,
             expose_to_openclaw=False,
             checked_at=now,
+            failure_domain=endpoint.failure_domain,
         ))
     return records
 
@@ -290,6 +294,7 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
             expose_to_openclaw=False,
             error=error,
             checked_at=now,
+            failure_domain=endpoint.failure_domain,
         )]
     discovered_ids = set(parse_models_payload(payload))
     allowed_models = set(endpoint.allowed_models)
@@ -329,6 +334,7 @@ def discover_endpoint(endpoint: EndpointConfig, policy: Policy, model_roots: lis
             benchmark_eligible=False,
             expose_to_openclaw=False,
             checked_at=now,
+            failure_domain=endpoint.failure_domain,
         ))
     return records
 

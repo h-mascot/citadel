@@ -11,13 +11,18 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlencode, urlparse
 
-from .catalog import discover_catalog
+from .catalog import ModelRecord, discover_catalog
 from .auth import AuthCache
 from .config import CanaryConfig, Compat, EndpointConfig, LMOConfig, ModelAlias, Policy
+from .failover import FailureClass, FailureReason, FailureScope, RoutePlanner, classify_status_failure, derive_capability_requirements
+from .failover_circuit import CircuitRegistry
+from .failover_policy import PrincipalContext, evaluate_transition, resolve_trusted_principal
+from .failover_router import AttemptResult, FailoverRouter, GateDecision, RouterHooks
 from .fleet_sync import parse_fleet_sync_config, read_latest_fleet_receipt
+from .http_failover import HttpFailoverBoundary, HttpFailoverDecision
 from .ram import evaluate_ram_gate, macos_memory_status
 from .residency import ensure_ready_in_scope, health_check, is_ollama_record, load_model, records_in_unload_scope, unload_record, unload_scope_key, warm_model
 from .state import StateStore
@@ -29,6 +34,34 @@ class BodyReadError(Exception):
         self.status = status
         self.error_type = error_type
         self.message = message
+
+
+class ProxyAuthenticatedPrincipalResolver:
+    """Resolve the one principal established by Citadel's proxy auth gate.
+
+    The client can provide attribution headers for observability, but those
+    headers are intentionally not consulted here. Authorization groups are
+    process configuration, and the handler marks the request only after the
+    configured proxy credential has been validated.
+    """
+
+    def __init__(self, authorization_groups: Any = ()) -> None:
+        if isinstance(authorization_groups, (str, bytes)):
+            raise TypeError("authorization_groups must be an iterable of strings")
+        try:
+            groups = tuple(authorization_groups)
+        except TypeError as exc:
+            raise TypeError("authorization_groups must be an iterable of strings") from exc
+        if not all(isinstance(group, str) and group.strip() for group in groups):
+            raise ValueError("authorization_groups must contain non-empty strings")
+        if len({group.strip().lower() for group in groups}) != len(groups):
+            raise ValueError("authorization_groups must not contain duplicates")
+        self._authorization_groups = frozenset(group.strip() for group in groups)
+
+    def resolve(self, request: Any = None) -> PrincipalContext | None:
+        if not bool(getattr(request, "_citadel_proxy_authenticated", False)):
+            return None
+        return PrincipalContext("citadel-proxy", self._authorization_groups)
 
 
 def _authorized(header_value: str | None, token: str | None) -> bool:
@@ -118,6 +151,81 @@ def _sse_response(handler: "BaseHTTPRequestHandler", events: list[dict[str, Any]
         # handler so the trace-update `finally` block can downgrade the
         # error to a non-failure status.
         setattr(handler, "_client_disconnected", True)
+
+
+def _sse_stream_response(
+    handler: "BaseHTTPRequestHandler",
+    events: Any,
+    headers: dict[str, str] | None = None,
+    *,
+    trace_payload_hashes: bool = False,
+) -> dict[str, str]:
+    """Relay generated OpenAI SSE events without buffering the stream.
+
+    The iterator is deliberately owned by the caller, which closes it in a
+    ``finally`` block after this function returns or raises. A normal
+    iterator exhaustion is the terminal boundary: only then is ``[DONE]``
+    emitted. If the client disconnects, stop writing and let the caller
+    close/cancel the accepted upstream turn.
+    """
+    # Pull and encode the first event before committing HTTP headers. This
+    # preserves the legacy structured HTTP error when an accepted turn fails
+    # before producing output, while still forwarding that first event as
+    # soon as it is available.
+    iterator = iter(events)
+    empty = object()
+    try:
+        first_event = next(iterator)
+    except StopIteration:
+        first_event = empty
+    first_wire = None if first_event is empty else json.dumps(first_event, sort_keys=True).encode()
+    first_canonical = (
+        None
+        if first_event is empty
+        else json.dumps(first_event, sort_keys=True, separators=(",", ":"), default=str).encode()
+    )
+
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("X-Accel-Buffering", "no")
+    if headers:
+        for key, value in headers.items():
+            handler.send_header(key, value)
+    # Do not send Content-Length: the HTTP/1.0 connection close delimits the
+    # response, allowing the first event to reach the client immediately.
+    handler.end_headers()
+
+    digest = hashlib.sha256() if trace_payload_hashes else None
+    if digest is not None:
+        digest.update(b"[")
+    has_event = False
+    try:
+        if first_event is not empty:
+            if digest is not None:
+                digest.update(first_canonical)
+            handler.wfile.write(b"data: " + first_wire + b"\n\n")
+            handler.wfile.flush()
+            has_event = True
+        for event in iterator:
+            wire_event = json.dumps(event, sort_keys=True).encode()
+            if digest is not None:
+                if has_event:
+                    digest.update(b",")
+                digest.update(json.dumps(event, sort_keys=True, separators=(",", ":"), default=str).encode())
+            handler.wfile.write(b"data: " + wire_event + b"\n\n")
+            handler.wfile.flush()
+            has_event = True
+        if digest is not None:
+            digest.update(b"]")
+        handler.wfile.write(b"data: [DONE]\n\n")
+        handler.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError):
+        setattr(handler, "_client_disconnected", True)
+        return {}
+    if digest is None:
+        return {}
+    return {"response_hash": digest.hexdigest()}
 
 
 def _relay_stream_response(handler: "BaseHTTPRequestHandler", upstream: Any, headers: dict[str, str] | None = None) -> None:
@@ -237,6 +345,8 @@ def _record_supports_reasoning(record: dict[str, Any] | None) -> bool:
     provider = str(record.get("provider") or "")
     model_id = str(record.get("id") or "")
     route_model = str(record.get("route_model") or "")
+    if provider == "openai-codex" and route_model.startswith("gpt-5"):
+        return True
     if provider in {"azure-openai-responses", "openai-responses", "openai"} and (route_model.startswith("gpt-5") or model_id.endswith("/gpt-5.5")):
         return True
     return provider == "anthropic" and route_model in {"claude-opus-4-8", "claude-opus-4-6", "claude-sonnet-4-6"}
@@ -926,7 +1036,7 @@ def _classify_upstream_exception(
     }
 
 
-def _write_classified_error(handler: "BaseHTTPRequestHandler", classification: dict[str, Any], *, model: str, trace_id: str, stage: str = "proxy", extra: dict[str, Any] | None = None) -> None:
+def _write_classified_error(handler: "BaseHTTPRequestHandler", classification: dict[str, Any], *, model: str, trace_id: str, stage: str = "proxy", extra: dict[str, Any] | None = None, response_headers_override: Mapping[str, str] | None = None) -> None:
     """Emit a structured error response + diagnostic headers.
 
     The body shape is stable across every error class so agents can
@@ -959,6 +1069,10 @@ def _write_classified_error(handler: "BaseHTTPRequestHandler", classification: d
         headers["X-Citadel-Upstream-Status"] = str(int(classification["upstream_status"]))
     if classification.get("retryable") and classification.get("retry_after_ms"):
         headers["Retry-After"] = str(max(1, int((int(classification["retry_after_ms"]) + 999) // 1000)))
+    if response_headers_override:
+        for key, value in response_headers_override.items():
+            if isinstance(key, str) and isinstance(value, str):
+                headers[key] = value
     _json_response(handler, int(classification["status"]), body, headers=headers)
 
 
@@ -1171,11 +1285,17 @@ class LMOHandler(BaseHTTPRequestHandler):
 
     def _require_proxy_auth(self) -> bool:
         configured, token = _auth_token(self.server.config.proxy_api_key_env)
+        # This private per-request marker is the only input consumed by the
+        # production principal resolver. In particular, caller attribution
+        # headers never establish identity or authorization.
+        self._citadel_proxy_authenticated = False
+        if not configured:
+            return True
         if (
-            not configured
-            or _authorized(self.headers.get("Authorization"), token)
+            _authorized(self.headers.get("Authorization"), token)
             or _authorized_x_api_key(self.headers.get("x-api-key"), token)
         ):
+            self._citadel_proxy_authenticated = True
             return True
         _auth_error(self, "proxy")
         return False
@@ -1420,6 +1540,12 @@ class LMOHandler(BaseHTTPRequestHandler):
             catalog = self.server.store.load_catalog()
             models = []
             for record in catalog:
+                # Codex account-pool routes are internal implementation
+                # records. Their explicitly exposed aliases are added below;
+                # publishing the canonical IDs would leak the pool topology
+                # and invite clients to bypass alias policy.
+                if record.get("provider") == "openai-codex":
+                    continue
                 if not record.get("routeable"):
                     continue
                 policy = self._policy_for(record)
@@ -1452,6 +1578,7 @@ class LMOHandler(BaseHTTPRequestHandler):
         try:
             if path == "/admin/catalog/refresh":
                 records = discover_catalog(self.server.config.endpoints, self.server.config.policies, self.server.config.model_roots, self.server.auth_cache)
+                _append_runtime_catalog_records(records, self.server.codex_runtime)
                 self.server.store.save_catalog(records)
                 _json_response(self, 200, {"ok": True, "count": len(records), "data": [r.to_dict() for r in records]})
                 return
@@ -1583,6 +1710,436 @@ class LMOHandler(BaseHTTPRequestHandler):
         self.server.store.record_event(f"model_{action}", {"model_id": record["id"], "result": result})
         _json_response(self, 200 if result.get("ok") else 409, {"model_id": record["id"], "action": action, "result": result})
 
+    def _proxy_active_chat_failover(
+        self,
+        body: dict[str, Any],
+        requested: str,
+        alias: ModelAlias,
+        primary_record: dict[str, Any],
+        trace: dict[str, Any],
+        started: float,
+    ) -> None:
+        """Run one buffered chat request through the shared failover router.
+
+        This path deliberately starts before the legacy admission gate. The
+        router owns the request-local attempt leases and calls this method's
+        result-only dispatcher; only after it returns does this method write a
+        single downstream response.
+        """
+
+        def reject(reason: str) -> None:
+            trace.update({
+                "status": 503,
+                "ok": False,
+                "error_type": "citadel_failover_not_wired",
+                "failover_status": reason,
+                "latency_ms": int((time.time() - started) * 1000),
+            })
+            self._save_trace(trace)
+            _json_response(
+                self,
+                503,
+                {
+                    "error": {
+                        "type": "citadel_failover_not_wired",
+                        "code": reason,
+                        "message": "Active HTTP failover metadata is incomplete or unsupported.",
+                        "trace_id": trace["trace_id"],
+                        "retryable": False,
+                    }
+                },
+                headers={
+                    "X-Citadel-Trace-Id": trace["trace_id"],
+                    "X-Citadel-Error-Type": "citadel_failover_not_wired",
+                },
+            )
+
+        if not isinstance(alias, ModelAlias) or alias.failover is None:
+            reject("missing_policy")
+            return
+
+        # Resolve every configured target once. Missing/non-routeable targets
+        # remain planner skips; the primary is stricter because it must supply
+        # the source boundary for transition checks and dispatch.
+        targets = [alias.target, *(candidate.target for candidate in alias.failover.candidates)]
+        target_records: dict[str, dict[str, Any]] = {}
+        for target in targets:
+            record = self._find_record(target)
+            if record is not None:
+                target_records[target] = record
+                target_records.setdefault(str(record.get("id") or ""), record)
+                target_records.setdefault(str(record.get("route_model") or ""), record)
+        primary = target_records.get(alias.target) or primary_record
+        primary_endpoint = self._endpoint_for(primary)
+        primary_kind = (primary_endpoint.kind if primary_endpoint else "").lower()
+        primary_domain = primary.get("failure_domain") or (
+            primary_endpoint.failure_domain if primary_endpoint else None
+        )
+        primary_provider = str(primary.get("provider") or "")
+        if not primary_provider or not isinstance(primary_domain, str) or not primary_domain:
+            reject("primary_failure_domain_missing")
+            return
+        if primary_kind != "openai":
+            # The buffered executor below is exact passthrough only. In
+            # particular, it must not accidentally translate Responses,
+            # Anthropic, Google, or Codex requests.
+            reject("primary_capability_unsupported")
+            return
+
+        profiles: dict[str, str] = {}
+        failure_domains: dict[str, str] = {}
+        failure_domains[alias.target] = primary_domain
+        cross_provider_denied: list[str] = []
+        principal = None
+        transition_policy = getattr(self.server, "failover_transition_policy", None)
+        for candidate in alias.failover.candidates:
+            record = target_records.get(candidate.target)
+            endpoint = self._endpoint_for(record) if record else None
+            provider = str(record.get("provider") or "") if record else ""
+            domain = (record.get("failure_domain") if record else None) or (
+                endpoint.failure_domain if endpoint else None
+            )
+            if not provider or not isinstance(domain, str) or not domain:
+                continue
+            failure_domains[candidate.target] = domain
+            if provider != primary_provider:
+                if principal is None:
+                    principal = resolve_trusted_principal(
+                        self.server.principal_resolver,
+                        self,
+                        client_headers=self.headers,
+                    )
+                transition = evaluate_transition(
+                    alias.id,
+                    "standard",
+                    primary_provider,
+                    primary_domain,
+                    provider,
+                    domain,
+                    principal=principal,
+                    authorization_group=None,
+                    policy=transition_policy,
+                    client_headers=self.headers,
+                )
+                if not transition.allowed:
+                    cross_provider_denied.append(candidate.target)
+                    continue
+            capability_profile = getattr(endpoint, "capability_profile", None) if endpoint else None
+            # Only the explicit exact-passthrough contract is safe for this
+            # first HTTP executor. GLM/Codex/translated adapters are skipped.
+            if (
+                provider == primary_provider
+                and endpoint is not None
+                and str(endpoint.kind).lower() == "openai"
+                and capability_profile == "exact_passthrough"
+            ):
+                profiles[candidate.target] = capability_profile
+
+        if cross_provider_denied:
+            try:
+                self.server.store.record_event(
+                    "failover_transition_denied",
+                    {
+                        "trace_id": trace["trace_id"],
+                        "model_id": primary["id"],
+                        "count": len(cross_provider_denied),
+                    },
+                )
+            except Exception:
+                pass
+
+        try:
+            requirements = derive_capability_requirements("chat_completions", body)
+            plan = RoutePlanner.plan(
+                requested,
+                self.server.config.model_aliases,
+                "chat_completions",
+                trace["trace_id"],
+                time.monotonic(),
+                requirements,
+                profiles,
+                failure_domains,
+            )
+        except Exception:
+            reject("planner_input_invalid")
+            return
+
+        def record_for(target: str) -> dict[str, Any] | None:
+            return target_records.get(target) or self._find_record(target)
+
+        def readiness(context: Any) -> GateDecision:
+            record = record_for(context.target)
+            endpoint = self._endpoint_for(record) if record else None
+            if not record or not record.get("routeable"):
+                return GateDecision(False, "not_ready")
+            if not bool(record.get("healthy", True)):
+                return GateDecision(False, "not_ready")
+            if not endpoint or str(endpoint.kind).lower() != "openai":
+                return GateDecision(False, "capability_unsupported")
+            if context.target != alias.target and profiles.get(context.target) != "exact_passthrough":
+                return GateDecision(False, "capability_unsupported")
+            return GateDecision.allow()
+
+        def throttle(context: Any) -> GateDecision:
+            record = record_for(context.target)
+            if not record:
+                return GateDecision(False, "not_ready")
+            gate = self.server.store.evaluate_throttle_gate(
+                record["id"],
+                self.server.config.storm_429_threshold,
+                self.server.config.storm_cooldown_seconds,
+                window_seconds=self.server.config.storm_429_window_seconds,
+            )
+            if gate.get("throttled"):
+                return GateDecision(
+                    False,
+                    "route_throttled",
+                    retry_after_ms=max(0, int(float(gate.get("retry_after_seconds") or 0.0) * 1000)),
+                )
+            return GateDecision.allow()
+
+        def fairness(_context: Any) -> GateDecision:
+            # Global client auth/quota checks already ran before this method;
+            # per-attempt fairness is intentionally bounded to one router
+            # lease and never re-enters the legacy gate.
+            return GateDecision.allow()
+
+        def retry_after_ms(headers: Any) -> int | None:
+            try:
+                value = headers.get("retry-after")
+                if value is None:
+                    return None
+                return max(0, int(float(str(value).strip()) * 1000))
+            except (TypeError, ValueError):
+                return None
+
+        class _StoreAttemptLease:
+            """Per-attempt StateStore lease; release is idempotent."""
+
+            def __init__(self, model_id: str, request_id: str, server_store: Any) -> None:
+                self.model_id = model_id
+                self.request_id = request_id
+                self.server_store = server_store
+                self.closed = False
+
+            def finish(self, *, ok: bool, error: str | None = None) -> None:
+                if self.closed:
+                    return
+                self.closed = True
+                try:
+                    self.server_store.end_request(
+                        self.model_id,
+                        ok=ok,
+                        error=error,
+                        request_id=self.request_id,
+                    )
+                except Exception:
+                    pass
+
+            def release(self) -> None:
+                self.finish(ok=False, error="attempt_aborted")
+
+        attempt_leases: dict[str, _StoreAttemptLease] = {}
+
+        def acquire_attempt(context: Any) -> Any:
+            record = record_for(context.target)
+            if not record:
+                return {"allowed": False, "reason": "account_unavailable"}
+            max_concurrent = _effective_max_concurrent(
+                self._policy_for(record).max_concurrent_requests,
+                alias,
+                self.server.config.concurrency_floor,
+            )
+            request_id = f"{context.trace_id}:{context.ordinal}"
+            fairness_payload = {
+                "request_id": request_id,
+                "traffic_class": trace.get("traffic_class", "interactive"),
+                "caller_group": trace.get("caller_group", "default"),
+            }
+            admission = self.server.store.try_begin_request(
+                record["id"],
+                max_concurrent,
+                request=fairness_payload,
+                fairness={},
+            )
+            if not admission.get("ok"):
+                return {
+                    "allowed": False,
+                    "reason": str(admission.get("reason") or "account_capacity_exhausted"),
+                }
+            lease = _StoreAttemptLease(record["id"], request_id, self.server.store)
+            attempt_leases[request_id] = lease
+            return lease
+
+        def dispatch(context: Any) -> AttemptResult:
+            record = record_for(context.target)
+            endpoint = self._endpoint_for(record) if record else None
+            if not record or not endpoint or str(endpoint.kind).lower() != "openai":
+                return AttemptResult(
+                    failure=FailureClass(
+                        reason=FailureReason.CAPABILITY_UNSUPPORTED,
+                        scope=FailureScope.MODEL,
+                        status_code=400,
+                    ),
+                    status_code=400,
+                )
+            request_id = f"{context.trace_id}:{context.ordinal}"
+            lease = attempt_leases.get(request_id)
+            if lease is None:
+                return AttemptResult(
+                    failure=FailureClass(
+                        reason=FailureReason.UNKNOWN,
+                        scope=FailureScope.NONE,
+                        status_code=503,
+                    ),
+                    status_code=503,
+                )
+            attempt_ok = False
+            attempt_error: str | None = None
+            upstream_body = self._prepare_upstream_body(dict(body), record, endpoint)
+            headers = {"Content-Type": "application/json"}
+            headers.update(self.server.auth_cache.auth_headers(endpoint))
+            headers["X-Citadel-Trace-Id"] = context.trace_id
+            headers["X-Citadel-Attempt-Id"] = f"{context.trace_id}:{context.ordinal}"
+            url = record["endpoint"].rstrip("/") + "/chat/completions"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(upstream_body).encode(),
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(
+                    req,
+                    timeout=context.timeout_seconds or self.server.proxy_timeout,
+                ) as response:
+                    raw = response.read()
+                    payload = json.loads(raw.decode("utf-8", "ignore") or "{}")
+                if not isinstance(payload, dict):
+                    attempt_error = "malformed_response"
+                    return AttemptResult(
+                        failure=FailureClass(
+                            reason=FailureReason.UNKNOWN,
+                            scope=FailureScope.NONE,
+                            status_code=502,
+                        ),
+                        status_code=502,
+                    )
+                attempt_ok = True
+                return AttemptResult(response=payload, status_code=200)
+            except urllib.error.HTTPError as exc:
+                try:
+                    exc.read()
+                finally:
+                    exc.close()
+                if exc.code in {401, 403}:
+                    self.server.auth_cache.invalidate(endpoint)
+                failure = classify_status_failure(
+                    int(exc.code),
+                    before_commit=True,
+                    retry_after_ms=retry_after_ms(exc.headers),
+                )
+                attempt_error = failure.reason.value
+                return AttemptResult(failure=failure, status_code=int(exc.code))
+            except urllib.error.URLError as exc:
+                reason = getattr(exc, "reason", None)
+                if isinstance(reason, (TimeoutError, OSError)) and isinstance(reason, TimeoutError):
+                    failure = FailureClass(
+                        reason=FailureReason.AMBIGUOUS,
+                        scope=FailureScope.NONE,
+                        ambiguous=True,
+                        status_code=504,
+                    )
+                else:
+                    failure = FailureClass(
+                        reason=FailureReason.CONNECTION_ERROR,
+                        scope=FailureScope.FAILURE_DOMAIN,
+                        retryable=True,
+                        status_code=502,
+                    )
+                attempt_error = failure.reason.value
+                return AttemptResult(failure=failure, status_code=failure.status_code)
+            except TimeoutError:
+                failure = FailureClass(
+                    reason=FailureReason.AMBIGUOUS,
+                    scope=FailureScope.NONE,
+                    ambiguous=True,
+                    status_code=504,
+                )
+                attempt_error = failure.reason.value
+                return AttemptResult(failure=failure, status_code=504)
+            except (OSError, ConnectionError):
+                failure = FailureClass(
+                    reason=FailureReason.CONNECTION_ERROR,
+                    scope=FailureScope.FAILURE_DOMAIN,
+                    retryable=True,
+                    status_code=502,
+                )
+                attempt_error = failure.reason.value
+                return AttemptResult(failure=failure, status_code=502)
+            except Exception:
+                failure = FailureClass(
+                    reason=FailureReason.UNKNOWN,
+                    scope=FailureScope.NONE,
+                    status_code=502,
+                )
+                attempt_error = failure.reason.value
+                return AttemptResult(failure=failure, status_code=502)
+            finally:
+                attempt_leases.pop(request_id, None)
+                lease.finish(ok=attempt_ok, error=attempt_error)
+
+        router = FailoverRouter(
+            hooks=RouterHooks(
+                readiness=readiness,
+                throttle=throttle,
+                fairness=fairness,
+                acquire_attempt=acquire_attempt,
+            ),
+            circuit_registry=self.server.circuit_registry,
+        )
+        result = router.execute(plan, body, dispatch)
+        result_headers = dict(result.headers)
+        result_headers.setdefault("X-Citadel-Trace-Id", trace["trace_id"])
+        trace.update({
+            "model_resolved": primary["id"],
+            "upstream_model": primary.get("route_model"),
+            "final_model": result.final_model,
+            "failover_count": result.failover_count,
+            "routing": dict(result.trace),
+            "status": result.status_code or (200 if result.success else 502),
+            "ok": result.success,
+            "error_type": None if result.success else (result.final_reason or "upstream_error"),
+            "latency_ms": int((time.time() - started) * 1000),
+        })
+        self._save_trace(trace)
+        if result.success and isinstance(result.response, dict):
+            _json_response(self, result.status_code or 200, result.response, headers=result_headers)
+            return
+        if result.outcome == "exhausted" and isinstance(result.response, dict):
+            _json_response(self, result.status_code or 503, result.response, headers=result_headers)
+            return
+        failure = result.failure or FailureClass(status_code=result.status_code or 502)
+        _write_classified_error(
+            self,
+            {
+                "status": result.status_code or failure.status_code or 502,
+                "error_type": failure.reason.value,
+                "retryable": False,
+                "retry_after_ms": failure.retry_after_ms,
+                "upstream_status": failure.status_code,
+                "hint": "upstream request failed before client commitment",
+            },
+            model=requested,
+            trace_id=trace["trace_id"],
+            stage="failover",
+            extra={
+                "final_model": result.final_model,
+                "failover_count": result.failover_count,
+            },
+            response_headers_override=result_headers,
+        )
+
     def _proxy_completion(self, upstream_path: str, inbound: str = "chat") -> None:
         body = self._read_body()
         requested = str(body.get("model") or "")
@@ -1597,6 +2154,54 @@ class LMOHandler(BaseHTTPRequestHandler):
             self._save_trace(trace)
             _json_response(self, 404, {"error": {"type": "model_not_routeable", "model": requested, "stage": "route"}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
             return
+        # The legacy proxy below owns admission, accounting, translation, and
+        # the final downstream write.  An active policy must not be allowed to
+        # fall through to that one-target path and silently claim failover.
+        # Observe remains primary-only (no additional upstream request) until
+        # static candidate evaluation and its side-effect-free attempt
+        # executor are wired here.
+        failover_decision = self.server.http_failover.evaluate(
+            alias,
+            api_kind=(
+                "chat_completions"
+                if inbound == "chat" and upstream_path == "chat/completions"
+                else "completions"
+                if inbound == "chat"
+                else "messages"
+            ),
+            streaming=body.get("stream") is True,
+        )
+        trace.update(failover_decision.trace_fields())
+        if failover_decision.blocked:
+            trace.update({
+                "status": failover_decision.status or 503,
+                "ok": False,
+                "error_type": failover_decision.error_type or "citadel_failover_not_wired",
+                "latency_ms": int((time.time() - started) * 1000),
+            })
+            self._save_trace(trace)
+            _json_response(
+                self,
+                failover_decision.status or 503,
+                failover_decision.error_payload(trace["trace_id"]),
+                headers={
+                    "X-Citadel-Trace-Id": trace["trace_id"],
+                    "X-Citadel-Error-Type": failover_decision.error_type or "citadel_failover_not_wired",
+                },
+            )
+            return
+        if failover_decision.action == "observe":
+            try:
+                self.server.store.record_event(
+                    "failover_observe_primary_only",
+                    {
+                        "trace_id": trace["trace_id"],
+                        "model_id": record["id"],
+                        "reason": failover_decision.reason,
+                    },
+                )
+            except Exception:
+                pass
         if inbound == "anthropic":
             inbound_endpoint = self._endpoint_for(record)
             inbound_kind = (inbound_endpoint.kind if inbound_endpoint else "openai").lower()
@@ -1624,6 +2229,16 @@ class LMOHandler(BaseHTTPRequestHandler):
                     headers={"X-Citadel-Trace-Id": trace["trace_id"]},
                 )
                 return
+        if failover_decision.action == "active":
+            self._proxy_active_chat_failover(
+                body,
+                requested,
+                alias,
+                record,
+                trace,
+                started,
+            )
+            return
         trace.update({"model_resolved": record["id"], "upstream_model": record.get("route_model")})
         policy = self._policy_for(record)
         body, token_warnings = _apply_policy_token_defaults(body, record, policy)
@@ -1815,11 +2430,91 @@ class LMOHandler(BaseHTTPRequestHandler):
         try:
             endpoint = self._endpoint_for(record)
             kind = (endpoint.kind if endpoint else "openai").lower()
+            if record.get("id") in self.server.codex_adapters:
+                kind = "codex_app_server"
             compat = _compat(endpoint)
             headers = {"Content-Type": "application/json"}
             if endpoint and kind != "google-generative-ai":
                 headers.update(self.server.auth_cache.auth_headers(endpoint))
-            if inbound == "anthropic":
+            if kind == "codex_app_server" and inbound == "chat":
+                authorization_group = self.server.codex_route_groups.get(record["id"])
+                if not isinstance(authorization_group, str) or not authorization_group.strip():
+                    # A directly injected Codex adapter is untrusted until its
+                    # route has explicit authorization metadata.  Missing
+                    # metadata must not silently turn authorization off.
+                    error = "codex_authorization_metadata_missing"
+                    trace.update({"status": 403, "ok": False, "error_type": error})
+                    _json_response(
+                        self,
+                        403,
+                        {"error": {"type": error, "message": "Codex route authorization metadata is required"}},
+                        headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+                    )
+                    return
+                from .failover_policy import authorize_group, resolve_trusted_principal
+                principal = resolve_trusted_principal(
+                    self.server.principal_resolver,
+                    self,
+                    client_headers=self.headers,
+                )
+                decision = authorize_group(principal, authorization_group)
+                if not decision.allowed:
+                    error = "codex_authorization_denied"
+                    trace.update({"status": 403, "ok": False, "error_type": error})
+                    _json_response(
+                        self,
+                        403,
+                        {"error": {"type": error, "message": "Codex route access denied"}},
+                        headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+                    )
+                    return
+                adapter = self.server.codex_adapters.get(record["id"])
+                if adapter is None:
+                    adapter = self.server.codex_adapters.get(
+                        f"{record.get('provider')}/{record.get('route_model')}"
+                    )
+                if adapter is None:
+                    raise RuntimeError("codex_adapter_unavailable")
+                # The public alias is for callers only; app-server receives
+                # the canonical model id selected by Citadel.
+                codex_body = dict(body)
+                codex_body["model"] = record["route_model"]
+                codex_body["_citadel_trace_id"] = trace["trace_id"]
+                if body.get("stream") is True:
+                    stream = adapter.chat_completions(codex_body, stream=True)
+                    try:
+                        response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
+                        trace.update({"status": 200, "stream": True})
+                        trace.update(
+                            _sse_stream_response(
+                                self,
+                                stream,
+                                headers=response_headers,
+                                trace_payload_hashes=self.server.config.trace_payload_hashes,
+                            )
+                        )
+                        ok = True
+                    finally:
+                        closer = getattr(stream, "close", None)
+                        if callable(closer):
+                            closer()
+                else:
+                    response_obj = adapter.chat_completions(codex_body, stream=False)
+                    if not isinstance(response_obj, dict):
+                        raise RuntimeError("codex_response_malformed")
+                    ok = True
+                    trace.update({
+                        "status": 200,
+                        "usage": response_obj.get("usage") or {},
+                        **self._trace_response_hash(response_obj),
+                    })
+                    _json_response(
+                        self,
+                        200,
+                        response_obj,
+                        headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+                    )
+            elif inbound == "anthropic":
                 # Passthrough: client and upstream both speak Anthropic
                 # Messages. Forward the body verbatim (model rewritten to the
                 # upstream route id) so tool_use/tool_result blocks, thinking
@@ -2234,6 +2929,45 @@ class LMOHandler(BaseHTTPRequestHandler):
             self._save_trace(trace)
             _json_response(self, 404, {"error": {"type": "model_not_routeable", "model": requested, "stage": "route"}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
             return
+        # Keep Responses on the same fail-closed boundary as chat/messages.
+        # Until its buffered attempt executor is wired, an explicit active
+        # policy must not silently fall through to the primary-only path.
+        failover_decision = self.server.http_failover.evaluate(
+            alias,
+            api_kind="responses",
+            streaming=body.get("stream") is True,
+        )
+        trace.update(failover_decision.trace_fields())
+        if failover_decision.blocked:
+            trace.update({
+                "status": failover_decision.status or 503,
+                "ok": False,
+                "error_type": failover_decision.error_type or "citadel_failover_not_wired",
+                "latency_ms": int((time.time() - started) * 1000),
+            })
+            self._save_trace(trace)
+            _json_response(
+                self,
+                failover_decision.status or 503,
+                failover_decision.error_payload(trace["trace_id"]),
+                headers={
+                    "X-Citadel-Trace-Id": trace["trace_id"],
+                    "X-Citadel-Error-Type": failover_decision.error_type or "citadel_failover_not_wired",
+                },
+            )
+            return
+        if failover_decision.action == "observe":
+            try:
+                self.server.store.record_event(
+                    "failover_observe_primary_only",
+                    {
+                        "trace_id": trace["trace_id"],
+                        "model_id": record["id"],
+                        "reason": failover_decision.reason,
+                    },
+                )
+            except Exception:
+                pass
         # Kind gate: only openai-responses / azure-openai-responses upstreams
         # speak the Responses dialect. Other kinds were rejected.
         responses_endpoint = self._endpoint_for(record)
@@ -2545,13 +3279,41 @@ class LMOHandler(BaseHTTPRequestHandler):
 
 
 class LMOHTTPServer(ThreadingHTTPServer):
-    def __init__(self, addr: tuple[str, int], config: LMOConfig, store: StateStore, *, verbose: bool = False, proxy_timeout: float = 300, auth_cache: AuthCache | None = None):
+    def __init__(self, addr: tuple[str, int], config: LMOConfig, store: StateStore, *, verbose: bool = False, proxy_timeout: float = 300, auth_cache: AuthCache | None = None, codex_adapters: Any = None, codex_runtime: Any = None, codex_route_groups: Any = None, principal_resolver: Any = None, http_failover: Any = None):
         super().__init__(addr, LMOHandler)
         self.config = config
         self.store = store
         self.verbose = verbose
         self.proxy_timeout = proxy_timeout
         self.auth_cache = auth_cache or AuthCache()
+        # Adapters are injected by the process supervisor so this HTTP layer
+        # never discovers auth homes or constructs OAuth credentials.
+        self.codex_adapters = dict(codex_adapters or {})
+        self.codex_runtime = codex_runtime
+        self.codex_route_groups = dict(codex_route_groups or {})
+        self.principal_resolver = (
+            principal_resolver
+            if principal_resolver is not None
+            else ProxyAuthenticatedPrincipalResolver(
+                getattr(config, "codex_authorization_groups", ())
+            )
+        )
+        self.http_failover = (
+            http_failover
+            if http_failover is not None
+            else HttpFailoverBoundary(
+                active_enabled=bool(
+                    getattr(config, "http_failover_active_enabled", False)
+                )
+            )
+        )
+        if not isinstance(self.http_failover, HttpFailoverBoundary):
+            raise TypeError("http_failover must be an HttpFailoverBoundary")
+        # Circuit health is process-local server state. Active failover creates
+        # a request-local router, but all routers must consult and update the
+        # same registry so repeated upstream failures stop producing traffic.
+        self.circuit_registry = CircuitRegistry()
+        self._codex_runtime_closed = False
         self.load_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.idle_reaper_interval = float(config.idle_reaper_interval_seconds)
@@ -2604,6 +3366,11 @@ class LMOHTTPServer(ThreadingHTTPServer):
             self.canary_thread.join(timeout=2)
         if hasattr(self, "retention_thread") and self.retention_thread.is_alive():
             self.retention_thread.join(timeout=2)
+        if not self._codex_runtime_closed:
+            self._codex_runtime_closed = True
+            closer = getattr(self.codex_runtime, "close", None)
+            if callable(closer):
+                closer()
         super().server_close()
 
     def _idle_reaper_loop(self) -> None:
@@ -2710,9 +3477,62 @@ class LMOHTTPServer(ThreadingHTTPServer):
         return results
 
 
-def create_server(host: str, port: int, config: LMOConfig, store: StateStore, *, verbose: bool = False) -> LMOHTTPServer:
+def _append_runtime_catalog_records(records: list[ModelRecord], runtime: Any) -> None:
+    """Merge the live Codex runtime catalog into a discovered catalog once."""
+    existing_ids = {record.id for record in records}
+    runtime_records = getattr(runtime, "catalog_records", ()) if runtime is not None else ()
+    for raw_record in runtime_records:
+        record = raw_record if isinstance(raw_record, ModelRecord) else ModelRecord(**raw_record)
+        if record.id in existing_ids:
+            continue
+        records.append(record)
+        existing_ids.add(record.id)
+
+
+def create_server(host: str, port: int, config: LMOConfig, store: StateStore, *, verbose: bool = False, codex_adapters: Any = None, codex_runtime: Any = None, codex_runtime_factory: Any = None, codex_route_groups: Any = None, principal_resolver: Any = None, http_failover: Any = None) -> LMOHTTPServer:
     auth_cache = AuthCache()
-    store.reconcile_active_requests(max_age_seconds=0, clear_all=True)
-    records = discover_catalog(config.endpoints, config.policies, config.model_roots, auth_cache)
-    store.save_catalog(records)
-    return LMOHTTPServer((host, port), config, store, verbose=verbose, proxy_timeout=float(config.upstream_timeout_seconds), auth_cache=auth_cache)
+    if http_failover is None:
+        # The CLI reaches this factory. Keep the default fail-closed, while
+        # allowing an operator to deliberately activate through the strict
+        # config attestation rather than an alias's mode alone.
+        http_failover = HttpFailoverBoundary(
+            active_enabled=bool(
+                getattr(config, "http_failover_active_enabled", False)
+            )
+        )
+    runtime = codex_runtime
+    adapters = codex_adapters
+    if codex_route_groups is not None and not isinstance(codex_route_groups, Mapping):
+        raise TypeError("codex_route_groups must be a mapping")
+    route_groups: Mapping[str, str] = dict(codex_route_groups or {})
+    if adapters is None:
+        if runtime is None:
+            if codex_runtime_factory is None:
+                from .codex_runtime import create_codex_runtime
+                codex_runtime_factory = create_codex_runtime
+            runtime = codex_runtime_factory(config)
+        route_adapters = getattr(runtime, "route_adapters", {})
+        if not isinstance(route_adapters, Mapping):
+            closer = getattr(runtime, "close", None)
+            if callable(closer):
+                closer()
+            raise TypeError("Codex runtime route_adapters must be a mapping")
+        adapters = route_adapters
+        candidate_groups = getattr(runtime, "route_authorization_groups", {})
+        if not isinstance(candidate_groups, Mapping):
+            closer = getattr(runtime, "close", None)
+            if callable(closer):
+                closer()
+            raise TypeError("Codex runtime route_authorization_groups must be a mapping")
+        route_groups = candidate_groups
+    try:
+        store.reconcile_active_requests(max_age_seconds=0, clear_all=True)
+        records = discover_catalog(config.endpoints, config.policies, config.model_roots, auth_cache)
+        _append_runtime_catalog_records(records, runtime)
+        store.save_catalog(records)
+        return LMOHTTPServer((host, port), config, store, verbose=verbose, proxy_timeout=float(config.upstream_timeout_seconds), auth_cache=auth_cache, codex_adapters=adapters, codex_runtime=runtime, codex_route_groups=route_groups, principal_resolver=principal_resolver, http_failover=http_failover)
+    except Exception:
+        closer = getattr(runtime, "close", None)
+        if callable(closer):
+            closer()
+        raise
