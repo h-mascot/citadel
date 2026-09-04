@@ -112,6 +112,75 @@ def test_merge_openclaw_provider_prunes_stale_managed_policy_refs():
     ]
 
 
+def test_merge_openclaw_provider_disables_tools_only_for_codex_routes():
+    config = {
+        "models": {"providers": {}},
+        "tools": {
+            "byProvider": {
+                "other/model": {"profile": "coding"},
+                "citadel-all/citadel/removed": {"deny": ["*"]},
+                "citadel-frontier/citadel/removed": {"deny": ["*"]},
+            }
+        },
+    }
+    provider_blocks = {
+        "citadel": {"models": [{"id": "citadel/luna"}, {"id": "public/tools-model"}]},
+        "citadel-all": {"models": [{"id": "citadel/luna"}, {"id": "public/tools-model"}]},
+    }
+
+    updated = merge_openclaw_provider(
+        config,
+        provider_blocks,
+        tool_free_model_ids={"citadel/luna"},
+    )
+
+    assert updated["tools"]["byProvider"] == {
+        "other/model": {"profile": "coding"},
+        "citadel/citadel/luna": {"deny": ["*"]},
+        "citadel-all/citadel/luna": {"deny": ["*"]},
+    }
+    assert merge_openclaw_provider(
+        updated,
+        provider_blocks,
+        tool_free_model_ids={"citadel/luna"},
+    ) == updated
+
+
+def test_merge_openclaw_provider_preserves_exact_policy_while_denying_tools():
+    config = {
+        "models": {"providers": {}},
+        "tools": {
+            "byProvider": {
+                "citadel-all/citadel/luna": {
+                    "profile": "minimal",
+                    "deny": ["browser"],
+                }
+            }
+        },
+    }
+
+    updated = merge_openclaw_provider(
+        config,
+        {"citadel-all": {"models": [{"id": "citadel/luna"}]}},
+        tool_free_model_ids={"citadel/luna"},
+    )
+
+    assert updated["tools"]["byProvider"]["citadel-all/citadel/luna"] == {
+        "profile": "minimal",
+        "deny": ["browser", "*"],
+    }
+
+
+def test_per_agent_openclaw_registry_does_not_gain_tool_policy():
+    updated = merge_openclaw_provider(
+        {"providers": {}},
+        {"citadel-all": {"models": [{"id": "citadel/luna"}]}},
+        tool_free_model_ids={"citadel/luna"},
+    )
+
+    assert "tools" not in updated
+
+
 def test_model_policy_excludes_path_backed_refs_but_keeps_catalog_entries():
     path_model = "enterprise-mlx//Users/enterprise/models/local-model"
     config = {
@@ -170,7 +239,11 @@ def test_unchanged_sync_hardens_owner_only_mode_without_backup(tmp_path):
         headers=attribution_headers_for_target(target),
         proxy_api_key="test-secret",
     )
-    current = merge_openclaw_provider({"models": {"providers": {}}}, blocks)
+    current = merge_openclaw_provider(
+        {"models": {"providers": {}}},
+        blocks,
+        tool_free_model_ids={"citadel/luna"},
+    )
     config_path.write_text(render_json(current))
     os.chmod(config_path, 0o644)
 
@@ -422,6 +495,8 @@ def test_configured_proxy_token_is_exported_to_both_fleet_renderers_and_not_rece
     openclaw = json.loads(openclaw_path.read_text())
     assert openclaw_result["ok"] is True
     assert openclaw["models"]["providers"]["citadel"]["apiKey"] == token
+    assert openclaw["tools"]["byProvider"]["citadel/citadel/luna"] == {"deny": ["*"]}
+    assert openclaw["tools"]["byProvider"]["citadel-all/citadel/luna"] == {"deny": ["*"]}
     assert token not in json.dumps(openclaw_result)
 
     hermes_path = tmp_path / "hermes.yaml"

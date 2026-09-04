@@ -324,7 +324,13 @@ def dedupe_model_fallbacks(config: dict[str, Any]) -> None:
     walk(config)
 
 
-def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, Any] | dict[str, dict[str, Any]], *, fallback_replacements: dict[str, str] | None = None) -> dict[str, Any]:
+def merge_openclaw_provider(
+    config: dict[str, Any],
+    provider_block: dict[str, Any] | dict[str, dict[str, Any]],
+    *,
+    fallback_replacements: dict[str, str] | None = None,
+    tool_free_model_ids: set[str] | None = None,
+) -> dict[str, Any]:
     """Upsert Citadel into OpenClaw's real provider registry shapes.
 
     OpenClaw uses `models.providers` in full gateway configs and top-level
@@ -402,6 +408,44 @@ def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, An
                         if model_ref not in existing:
                             policy_allow.append(model_ref)
                             existing.add(model_ref)
+        if tool_free_model_ids is not None:
+            active_refs: set[str] = set()
+            for provider_name, block in provider_blocks.items():
+                for model in block.get("models", []) or []:
+                    if not isinstance(model, dict) or model.get("id") not in tool_free_model_ids:
+                        continue
+                    model_ref = _openclaw_policy_model_ref(provider_name, model["id"])
+                    if model_ref is not None:
+                        active_refs.add(model_ref)
+            tools = updated.get("tools")
+            if tools is None and active_refs:
+                tools = updated.setdefault("tools", {})
+            if tools is not None and not isinstance(tools, dict):
+                raise ValueError("unsupported_openclaw_tools_shape")
+            by_provider = tools.get("byProvider") if isinstance(tools, dict) else None
+            if by_provider is None and active_refs:
+                by_provider = tools.setdefault("byProvider", {})
+            if by_provider is not None and not isinstance(by_provider, dict):
+                raise ValueError("unsupported_openclaw_tools_by_provider_shape")
+            if by_provider is None:
+                return updated
+            for key in list(by_provider):
+                if (
+                    isinstance(key, str)
+                    and _is_citadel_allowed_model_key(key)
+                    and key not in active_refs
+                    and by_provider[key] == {"deny": ["*"]}
+                ):
+                    del by_provider[key]
+            for model_ref in sorted(active_refs):
+                policy = by_provider.setdefault(model_ref, {})
+                if not isinstance(policy, dict):
+                    raise ValueError("unsupported_openclaw_tool_policy_shape")
+                deny = policy.setdefault("deny", [])
+                if not isinstance(deny, list):
+                    raise ValueError("unsupported_openclaw_tool_policy_deny_shape")
+                if "*" not in deny:
+                    deny.append("*")
         return updated
     providers = updated.setdefault("providers", {})
     if not isinstance(providers, dict):
@@ -638,7 +682,17 @@ def sync_one_target(
             for path in paths:
                 original_text = read_target_file(target, path)
                 original = json.loads(original_text)
-                updated = merge_openclaw_provider(original, provider_blocks, fallback_replacements=fleet.fallback_replacements)
+                tool_free_model_ids = {
+                    str(record.get("id"))
+                    for record in records
+                    if record.get("provider") == "openai-codex" and record.get("id")
+                }
+                updated = merge_openclaw_provider(
+                    original,
+                    provider_blocks,
+                    fallback_replacements=fleet.fallback_replacements,
+                    tool_free_model_ids=tool_free_model_ids,
+                )
                 rendered = render_json(updated)
                 file_receipt = {
                     "path": redacted_path(path),
