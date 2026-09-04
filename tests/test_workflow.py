@@ -2170,17 +2170,18 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
         cfg_path.write_text(json.dumps({
             "state_path": str(state_path),
             "ram_gate":{"min_free_gb":0},
-            "endpoints":[{"name":"google","base_url":self.base.replace('/v1','/v1beta'),"kind":"google-generative-ai","enabled":True,"static_only":True,"static_models":["gemini-test"],"api_key_command": f"{sys.executable} {secret_script}","api_key_json_key":"GOOGLE_API_KEY","auth_header_name":""}],
+            "endpoints":[{"name":"google","base_url":self.base.replace('/v1','/v1beta'),"kind":"google-generative-ai","enabled":True,"static_only":True,"static_models":["gemini-3.7-flash"],"api_key_command": f"{sys.executable} {secret_script}","api_key_json_key":"GOOGLE_API_KEY","auth_header_name":""}],
             "policies":{"default":{"expose_to_openclaw":True}}
         }))
         srv, store = self._server_from_config(cfg_path)
         try:
             root=f"http://127.0.0.1:{srv.server_port}"
-            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"google/gemini-test","messages":[{"role":"user","content":"hi"}]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+            req=urllib.request.Request(root+"/v1/chat/completions", data=json.dumps({"model":"google/gemini-3.7-flash","messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"high","summary":"auto"}}).encode(), headers={"Content-Type":"application/json"}, method="POST")
             with urllib.request.urlopen(req) as r:
                 out=json.loads(r.read().decode())
             self.assertEqual(out["choices"][0]["message"]["content"], "ok-google")
             self.assertIn("contents", FakeOpenAIHandler.last_body)
+            self.assertEqual(FakeOpenAIHandler.last_body["generationConfig"]["thinkingConfig"], {"thinkingLevel": "HIGH", "includeThoughts": True})
         finally:
             srv.shutdown(); srv.server_close(); store.close()
 

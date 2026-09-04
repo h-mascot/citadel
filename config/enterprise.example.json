@@ -365,7 +365,6 @@
         "gemini-3.5-flash",
         "gemini-3.1-flash-lite-image",
         "gemini-omni-flash-preview",
-        "veo-3.1-lite-generate-preview",
         "gemini-3-pro-preview",
         "gemini-3.1-pro-preview-customtools",
         "gemini-3-pro-image-preview",
@@ -374,6 +373,7 @@
         "gemini-3.1-flash-image",
         "gemini-3.5-flash-lite",
         "gemini-3.7-flash",
+        "gemini-3.8-flash",
         "gemini-3.1-flash-tts-preview",
         "gemini-3.5-transcribe"
       ],
@@ -668,7 +668,7 @@
     },
     {
       "allowed_models": [
-        "deepseek-v4-flash-0731-ablit-100"
+        "deepseek-v4-flash-vision-exp-ablit"
       ],
       "auth_header": false,
       "base_url": "http://127.0.0.1:18888/v1",
@@ -678,7 +678,7 @@
       "name": "daystrom-dspark-ablit",
       "requires_auth": false,
       "static_models": [
-        "deepseek-v4-flash-0731-ablit-100"
+        "deepseek-v4-flash-vision-exp-ablit"
       ],
       "static_only": false
     },
@@ -872,6 +872,50 @@
       "allowed_models": [
         "qwen38-27b-uncensored-mlx-4bit"
       ]
+    },
+    {
+      "api_key_command": "cat /Users/enterprise/.hermes/secrets/openbmb-modelbest.key",
+      "auth_header": true,
+      "base_url": "https://api.modelbest.cn/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "modelbest",
+      "requires_auth": true,
+      "static_models": [
+        "MiniCPM5-2B-0822"
+      ],
+      "static_only": true,
+      "headers": {
+        "User-Agent": "Hermes-Citadel/1.0 (OpenBMB ModelBest)"
+      }
+    },
+    {
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh GOOGLE_API_KEY",
+      "api_key_json_key": "GOOGLE_API_KEY",
+      "auth_header_name": "",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "enabled": true,
+      "kind": "google-interactions",
+      "name": "google-omni",
+      "static_models": [
+        "gemini-omni-1.1-flash"
+      ],
+      "static_only": true
+    },
+    {
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh GOOGLE_API_KEY",
+      "api_key_json_key": "GOOGLE_API_KEY",
+      "auth_header_name": "",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "enabled": true,
+      "kind": "google-veo-predict",
+      "name": "google-veo",
+      "static_models": [
+        "veo-3.1-generate-preview",
+        "veo-3.1-fast-generate-preview",
+        "veo-3.1-lite-generate-preview"
+      ],
+      "static_only": true
     }
   ],
   "fairness": {
@@ -969,11 +1013,11 @@
       "target": "kimi-code/kimi-k2.7-code"
     },
     "citadel/deepseek": {
-      "description": "Canonical DeepSeek V4 Flash 0731 production lane on two-node Daystrom; Tech2Wild/Tony recipe at commit 2d4820f with official weights, Patch 4 and Patch 5.",
+      "description": "DEFAULT 2026-09-01: DeepSeek V4 Flash Vision-Exp ABLITERATED local lane (Keys rev 48095b34, MTP k=6, vision-capable) on dual DGX Spark via daystrom-dspark-ablit. Previously official 0731 text lane (stopped; rollback via 0731 candidate). Same lane as daystrom/deepseek-ablit.",
       "expose": true,
       "fail_closed": true,
       "max_concurrent_requests": 6,
-      "target": "daystrom-dspark/deepseek-v4-flash-0731"
+      "target": "daystrom-dspark-ablit/deepseek-v4-flash-vision-exp-ablit"
     },
     "citadel/deepseek-vision": {
       "description": "DeepSeek V4 Flash Vision Exp via OpenRouter; experimental hosted image-in/text-out route, not local Daystrom residency.",
@@ -1095,11 +1139,11 @@
       "target": "daystrom-dspark/deepseek-v4-flash-0731"
     },
     "daystrom/deepseek-ablit": {
-      "description": "ACTIVE 2026-08-31: DeepSeek V4 Flash 0731 abliterated (100% refusal-direction ablation, MTP-preserved, rev 6c47916) dual DGX-Spark lane. Swapped in for Henry per direct request; official DSpark restore: daystrom restore-official script + alias flip back. GLM-5.3-Flash EXL3 lane stopped for this swap.",
+      "description": "ACTIVE 2026-09-01: DeepSeek V4 Flash Vision-Exp ABLITERATED (Keys gated repo drowzeys/keys-DeepSeekV4Flash-Vision-EXP-ablit rev 48095b34, MTP k=6, vision-capable) dual DGX-Spark lane. MiaAI-Lab release de230b45. Swapped in per Henry request; text+vision smoke PASS. Rollback: 0731-ablit-100 candidate via variant stop/restore-official.",
       "expose": true,
       "fail_closed": true,
       "max_concurrent_requests": 6,
-      "target": "daystrom-dspark-ablit/deepseek-v4-flash-0731-ablit-100"
+      "target": "daystrom-dspark-ablit/deepseek-v4-flash-vision-exp-ablit"
     },
     "daystrom/glm53-dflash2": {
       "description": "Benchmark-only GLM-5.3-Flash NVFP4 + incoai DFlash2 drafter on Daystrom 2x DGX Spark; pinned LibertAIDAI rev 11d73216cd636238e82e1d77fe1042ffab36e7fa and incoai rev 7d74cdd881ed7e32c31175984a67823127b66cfe; hidden from broad catalog.",
@@ -1212,7 +1256,8 @@
       "fail_closed": true,
       "max_concurrent_requests": 1,
       "target": "rapid-mlx-qwen38-uncensored/qwen38-27b-uncensored-mlx-4bit"
-    }
+    },
+    "gemini38flash": "google/gemini-3.8-flash"
   },
   "model_roots": [
     "/Users/enterprise/models",
@@ -1399,15 +1444,11 @@
       "expose_to_openclaw": false,
       "health_timeout_seconds": 30,
       "idle_ttl_seconds": 600,
-      "keep_resident": false,
+      "keep_resident": true,
       "load_command": [
         "/usr/bin/ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=10",
         "daystrom-u1",
-        "/home/henrymascot/daystrom/variants/deepseek-v4-flash-0731-ablit-100/start"
+        "/home/henrymascot/daystrom/variants/deepseek-v4-flash-vision-exp-ablit/start"
       ],
       "load_timeout_seconds": 1800,
       "max_concurrent_requests": 6,
@@ -1416,16 +1457,12 @@
       "min_free_ram_gb": 0,
       "unload_command": [
         "/usr/bin/ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=10",
         "daystrom-u1",
-        "/home/henrymascot/daystrom/variants/deepseek-v4-flash-0731-ablit-100/restore-official"
+        "/home/henrymascot/daystrom/variants/deepseek-v4-flash-vision-exp-ablit/stop"
       ],
       "unload_scope": "endpoint",
       "unload_timeout_seconds": 1800,
-      "warmup_prompt": "Reply exactly: DS0731_ABLIT_OK",
+      "warmup_prompt": "Reply exactly: VISIONEXP_ABLIT_OK",
       "warmup_timeout_seconds": 300
     },
     "daystrom-dspark/Qwen3.8-Flash-Next-NVFP4": {
@@ -2780,6 +2817,36 @@
       "unload_timeout_seconds": 120,
       "warmup_prompt": "Return exactly WARMUP_OK",
       "warmup_timeout_seconds": 600
+    },
+    "modelbest/MiniCPM5-2B-0822": {
+      "context_window": 32768,
+      "max_output_tokens": 8192,
+      "default_max_tokens": 8192,
+      "warmup_prompt": "Return OK",
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120,
+      "load_timeout_seconds": 120,
+      "unload_timeout_seconds": 120,
+      "max_concurrent_requests": 1,
+      "min_reasoning_max_tokens": {
+        "xai_thought_level": 4096
+      },
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "load_command": [],
+      "unload_command": []
+    },
+    "google-omni": {
+      "benchmark_eligible": false,
+      "context_window": 131072,
+      "expose_to_openclaw": false,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 57920
+    },
+    "google-veo": {
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "max_concurrent_requests": 1
     }
   },
   "ram_gate": {
@@ -2794,5 +2861,26 @@
   "trace_enabled": true,
   "trace_payload_hashes": true,
   "trace_retention_limit": 10000,
-  "upstream_timeout_seconds": 1200
+  "upstream_timeout_seconds": 1200,
+  "_onboard_meta": [
+    {
+      "model_id": "MiniCPM5-2B-0822",
+      "endpoint": "modelbest",
+      "endpoint_base_url": "https://api.modelbest.cn/v1",
+      "endpoint_kind": "openai",
+      "synthesised_by": "citadel model onboard",
+      "phase_summary": {
+        "A_reachability": "ok",
+        "B_reasoning": "ok",
+        "C_window": "skipped",
+        "D_modalities": "partial",
+        "E_pricing": "skipped"
+      },
+      "recommended_reasoning_dials": [
+        "openai_chat_reasoning_effort",
+        "xai_thought_level"
+      ],
+      "vendor_pricing_url": null
+    }
+  ]
 }
