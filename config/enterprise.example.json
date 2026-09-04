@@ -280,7 +280,6 @@
         "gemini-3.5-flash",
         "gemini-3.1-flash-lite-image",
         "gemini-omni-flash-preview",
-        "veo-3.1-lite-generate-preview",
         "gemini-3-pro-preview",
         "gemini-3.1-pro-preview-customtools",
         "gemini-3-pro-image-preview",
@@ -804,6 +803,34 @@
       "headers": {
         "User-Agent": "Hermes-Citadel/1.0 (OpenBMB ModelBest)"
       }
+    },
+    {
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh GOOGLE_API_KEY",
+      "api_key_json_key": "GOOGLE_API_KEY",
+      "auth_header_name": "",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "enabled": true,
+      "kind": "google-interactions",
+      "name": "google-omni",
+      "static_models": [
+        "gemini-omni-1.1-flash"
+      ],
+      "static_only": true
+    },
+    {
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh GOOGLE_API_KEY",
+      "api_key_json_key": "GOOGLE_API_KEY",
+      "auth_header_name": "",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "enabled": true,
+      "kind": "google-veo-predict",
+      "name": "google-veo",
+      "static_models": [
+        "veo-3.1-generate-preview",
+        "veo-3.1-fast-generate-preview",
+        "veo-3.1-lite-generate-preview"
+      ],
+      "static_only": true
     }
   ],
   "fairness": {
@@ -2722,6 +2749,18 @@
       "expose_to_openclaw": false,
       "load_command": [],
       "unload_command": []
+    },
+    "google-omni": {
+      "benchmark_eligible": false,
+      "context_window": 131072,
+      "expose_to_openclaw": false,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 57920
+    },
+    "google-veo": {
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "max_concurrent_requests": 1
     }
   },
   "ram_gate": {

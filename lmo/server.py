@@ -1825,7 +1825,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             kind = (endpoint.kind if endpoint else "openai").lower()
             compat = _compat(endpoint)
             headers = {"Content-Type": "application/json"}
-            if endpoint and kind != "google-generative-ai":
+            if endpoint and kind not in {"google-generative-ai", "google-interactions", "google-veo-predict"}:
                 headers.update(self.server.auth_cache.auth_headers(endpoint))
             if inbound == "anthropic":
                 # Passthrough: client and upstream both speak Anthropic
@@ -2032,6 +2032,76 @@ class LMOHandler(BaseHTTPRequestHandler):
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 ok = True
                 response_obj = _openai_chat_response(record, _extract_google_text(payload), payload.get("usageMetadata") or {})
+                trace.update({"status": 200, "usage": response_obj.get("usage") or {}, **self._trace_response_hash(response_obj)})
+                response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
+                if token_warnings:
+                    response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
+                _json_response(self, 200, response_obj, headers=response_headers)
+            elif kind == "google-interactions":
+                # Gemini Interactions API (e.g. gemini-omni-1.1-flash), which
+                # rejects generateContent ("This model only supports
+                # Interactions API"). Map OpenAI chat -> {"model", "input"} and
+                # extract text from steps[].content[].text (type=model_output).
+                key = self.server.auth_cache.resolve_api_key(endpoint) if endpoint else None
+                if not key:
+                    raise RuntimeError("missing_google_api_key")
+                chat_texts: list[str] = []
+                system_text: list[str] = []
+                for message in body.get("messages") or []:
+                    if not isinstance(message, dict):
+                        continue
+                    role = message.get("role", "user")
+                    text = _message_text(message.get("content"))
+                    if role in {"system", "developer"}:
+                        system_text.append(text)
+                    elif text:
+                        chat_texts.append(text)
+                prompt = "\n".join([*system_text, *chat_texts]) or _chat_text(body)
+                upstream_body: dict[str, Any] = {"model": record["route_model"], "input": prompt}
+                if body.get("max_tokens") is not None:
+                    upstream_body["max_output_tokens"] = body.get("max_tokens")
+                if body.get("temperature") is not None:
+                    upstream_body["temperature"] = body.get("temperature")
+                url = record["endpoint"].rstrip("/") + "/interactions"
+                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
+                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                    payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+                texts: list[str] = []
+                for step in payload.get("steps") or []:
+                    if isinstance(step, dict) and step.get("type") == "model_output":
+                        for part in step.get("content") or []:
+                            if isinstance(part, dict) and part.get("type") == "text" and part.get("text") is not None:
+                                texts.append(str(part["text"]))
+                usage_meta = payload.get("usage") or {}
+                usage_map = {
+                    "promptTokenCount": usage_meta.get("total_input_tokens"),
+                    "candidatesTokenCount": usage_meta.get("total_output_tokens"),
+                    "totalTokenCount": usage_meta.get("total_tokens"),
+                }
+                response_obj = _openai_chat_response(record, "".join(texts), usage_map)
+                trace.update({"status": 200, "usage": response_obj.get("usage") or {}, **self._trace_response_hash(response_obj)})
+                response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
+                if token_warnings:
+                    response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
+                _json_response(self, 200, response_obj, headers=response_headers)
+            elif kind == "google-veo-predict":
+                # Veo 3.1 video generation via predictLongRunning. Text-prompt
+                # chat requests start an operation; the operation name is
+                # returned in the assistant message (clients poll upstream).
+                key = self.server.auth_cache.resolve_api_key(endpoint) if endpoint else None
+                if not key:
+                    raise RuntimeError("missing_google_api_key")
+                prompt = _chat_text(body)
+                upstream_body = {
+                    "instances": [{"prompt": prompt}],
+                    "parameters": {"aspectRatio": str(body.get("aspect_ratio") or "16:9")},
+                }
+                url = record["endpoint"].rstrip("/") + f"/models/{record['route_model']}:predictLongRunning"
+                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
+                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                    payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+                op_name = str(payload.get("name") or "")
+                response_obj = _openai_chat_response(record, json.dumps({"operation": op_name, "status": "started", "poll": f"{record['endpoint'].rstrip('/')}/{op_name}"}) if op_name else json.dumps(payload))
                 trace.update({"status": 200, "usage": response_obj.get("usage") or {}, **self._trace_response_hash(response_obj)})
                 response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                 if token_warnings:
@@ -2457,7 +2527,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             endpoint = self._endpoint_for(record)
             kind = (endpoint.kind if endpoint else "openai").lower()
             headers = {"Content-Type": "application/json"}
-            if endpoint and kind != "google-generative-ai":
+            if endpoint and kind not in {"google-generative-ai", "google-interactions", "google-veo-predict"}:
                 headers.update(self.server.auth_cache.auth_headers(endpoint))
             # Passthrough: client and upstream both speak the OpenAI
             # Responses dialect. Forward the body verbatim (model rewritten
