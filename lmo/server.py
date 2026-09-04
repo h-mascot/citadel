@@ -2056,12 +2056,14 @@ class LMOHandler(BaseHTTPRequestHandler):
                         system_text.append(text)
                     elif text:
                         chat_texts.append(text)
-                prompt = "\n".join([*system_text, *chat_texts]) or _chat_text(body)
+                prompt = "\n".join(chat_texts) or _chat_text(body)
                 upstream_body: dict[str, Any] = {"model": record["route_model"], "input": prompt}
-                if body.get("max_tokens") is not None:
-                    upstream_body["max_output_tokens"] = body.get("max_tokens")
-                if body.get("temperature") is not None:
-                    upstream_body["temperature"] = body.get("temperature")
+                # Interactions API (v1beta) accepts only model/input/
+                # system_instruction/tools/response_format at the top level;
+                # max_tokens/temperature are NOT supported parameters.
+                system_instruction = "\n".join([t for t in system_text if t])
+                if system_instruction:
+                    upstream_body["system_instruction"] = system_instruction
                 url = record["endpoint"].rstrip("/") + "/interactions"
                 req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
                 with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
