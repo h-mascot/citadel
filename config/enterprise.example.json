@@ -789,8 +789,9 @@
     },
     {
       "allowed_models": [
-        "stealth/ox-alpha",
-        "deepseek/deepseek-v4-flash-vision-exp"
+        "deepseek/deepseek-v4-flash-vision-exp",
+        "meta/muse-spark-1.3-contributor",
+        "stealth/ox-alpha"
       ],
       "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh OPENROUTER_API_KEY",
       "api_key_json_key": "OPENROUTER_API_KEY",
@@ -812,8 +813,9 @@
         }
       },
       "static_models": [
-        "stealth/ox-alpha",
-        "deepseek/deepseek-v4-flash-vision-exp"
+        "deepseek/deepseek-v4-flash-vision-exp",
+        "meta/muse-spark-1.3-contributor",
+        "stealth/ox-alpha"
       ],
       "static_only": false
     },
@@ -2882,6 +2884,17 @@
       "context_window": 1048576,
       "max_output_tokens": 131072,
       "expose_to_openclaw": false
+    },
+    "openrouter/meta/muse-spark-1.3-contributor": {
+      "benchmark_eligible": false,
+      "context_window": 1048576,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 45,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "max_output_tokens": 131072,
+      "warmup_timeout_seconds": 120
     }
   },
   "ram_gate": {
