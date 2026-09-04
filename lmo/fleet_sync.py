@@ -363,6 +363,33 @@ def merge_openclaw_provider(config: dict[str, Any], provider_block: dict[str, An
             for model in block.get("models", []) or []:
                 if isinstance(model, dict) and model.get("id"):
                     allowed_models.setdefault(f"{provider_name}/{model['id']}", {})
+        # OpenClaw 2026.8+ enforces explicit CLI model overrides through a
+        # separate modelPolicy.allow list. When that list is already
+        # restrictive, add each propagated model ref explicitly so Citadel
+        # models remain usable after sync. An absent or empty allow list means
+        # unrestricted access, so leave it untouched rather than accidentally
+        # converting it into an allow-list policy.
+        model_policy = defaults.get("modelPolicy")
+        if isinstance(model_policy, dict):
+            policy_allow = model_policy.get("allow")
+            if isinstance(policy_allow, list) and policy_allow:
+                active_wildcards = {f"{provider_name}/*" for provider_name in provider_blocks}
+                policy_allow[:] = [
+                    item
+                    for item in policy_allow
+                    if not isinstance(item, str)
+                    or not _is_citadel_allowed_model_key(item)
+                    or item in active_wildcards
+                ]
+                existing = {item for item in policy_allow if isinstance(item, str)}
+                for provider_name, block in provider_blocks.items():
+                    for model in block.get("models", []) or []:
+                        if not isinstance(model, dict) or not model.get("id"):
+                            continue
+                        model_ref = f"{provider_name}/{model['id']}"
+                        if model_ref not in existing:
+                            policy_allow.append(model_ref)
+                            existing.add(model_ref)
         return updated
     providers = updated.setdefault("providers", {})
     if not isinstance(providers, dict):
@@ -475,14 +502,39 @@ import json, os, pathlib, shutil, sys, time
 path=pathlib.Path(sys.argv[1]).expanduser()
 backup_dir=pathlib.Path(sys.argv[2]).expanduser()
 content=sys.stdin.read()
-backup_dir.mkdir(parents=True, exist_ok=True)
+backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+os.chmod(backup_dir, 0o700)
 ts=time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
 backup=backup_dir / f'{path.name}.{ts}.{os.getpid()}.bak'
 shutil.copy2(path, backup)
+os.chmod(backup, 0o600)
 tmp=path.with_name(f'.{path.name}.citadel-tmp-{os.getpid()}')
-tmp.write_text(content, encoding='utf-8')
-os.replace(tmp, path)
-print(json.dumps({'backup_path': str(backup), 'bytes_written': len(content.encode('utf-8'))}, sort_keys=True))
+try:
+    fd=os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write(content)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+finally:
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+print(json.dumps({'backup_path': str(backup), 'bytes_written': len(content.encode('utf-8')), 'mode': '0600'}, sort_keys=True))
+"""
+
+_SECURE_MODE_CODE = """
+import json, os, pathlib, stat, sys
+path=pathlib.Path(sys.argv[1]).expanduser()
+if not path.is_file():
+    raise RuntimeError(f'fleet target is not a regular file: {path}')
+before=stat.S_IMODE(path.stat().st_mode)
+os.chmod(path, 0o600)
+after=stat.S_IMODE(path.stat().st_mode)
+if after != 0o600:
+    raise RuntimeError(f'fleet target mode verification failed: {path}')
+print(json.dumps({'mode_before': f'{before:04o}', 'mode_after': f'{after:04o}', 'mode_hardened': before != after}, sort_keys=True))
 """
 
 
@@ -497,6 +549,13 @@ def write_target_file(target: FleetTarget, path: str, content: str, backup_dir: 
     proc = _run_python(target, _WRITE_CODE, [path, backup_dir], input_text=content, timeout=45)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout or f"write failed: {path}").strip())
+    return json.loads(proc.stdout)
+
+
+def secure_target_file_mode(target: FleetTarget, path: str) -> dict[str, Any]:
+    proc = _run_python(target, _SECURE_MODE_CODE, [path], timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or f"mode hardening failed: {path}").strip())
     return json.loads(proc.stdout)
 
 
@@ -583,6 +642,7 @@ def sync_one_target(
                     if file_receipt["changed"]:
                         backup_dir = str((fleet.backup_dir / target.id) if target.host == "local" and not target.ssh_host else Path(f"~/.citadel/backups/fleet-sync/{target.id}"))
                         write_info = write_target_file(target, path, rendered, backup_dir)
+                    mode_info = secure_target_file_mode(target, path)
                     reread = read_target_file(target, path)
                     try:
                         verified = json.loads(reread) == updated
@@ -591,6 +651,7 @@ def sync_one_target(
                     file_receipt.update({
                         "sha256_after": sha256_text(reread),
                         "backup_path": redacted_path(write_info["backup_path"]) if write_info else None,
+                        **mode_info,
                         "verified": verified,
                     })
                 result["files"].append(file_receipt)
@@ -626,6 +687,7 @@ def sync_one_target(
                 if file_receipt["changed"]:
                     backup_dir = str((fleet.backup_dir / target.id) if target.host == "local" and not target.ssh_host else Path(f"~/.citadel/backups/fleet-sync/{target.id}"))
                     write_info = write_target_file(target, target.config_path, rendered, backup_dir)
+                mode_info = secure_target_file_mode(target, target.config_path)
                 reread = read_target_file(target, target.config_path)
                 try:
                     verified = yaml.safe_load(reread) == updated
@@ -634,6 +696,7 @@ def sync_one_target(
                 file_receipt.update({
                     "sha256_after": sha256_text(reread),
                     "backup_path": redacted_path(write_info["backup_path"]) if write_info else None,
+                    **mode_info,
                     "verified": verified,
                 })
             result["files"].append(file_receipt)

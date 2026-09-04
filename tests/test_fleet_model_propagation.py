@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import plistlib
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,8 +24,10 @@ from lmo.fleet_sync import (
     parse_fleet_sync_config,
     render_json,
     sha256_text,
+    secure_target_file_mode,
     sync_fleet,
     sync_one_target,
+    write_target_file,
 )
 
 
@@ -35,6 +39,164 @@ def test_codex_gpt5_fleet_model_exposes_reasoning_controls():
     })
 
     assert block["reasoning"] is True
+
+
+def test_merge_openclaw_provider_extends_restrictive_model_policy_with_explicit_refs():
+    config = {
+        "models": {"providers": {}},
+        "agents": {
+            "defaults": {
+                "modelPolicy": {
+                    "allow": ["existing/model", "citadel-all/*"],
+                }
+            }
+        },
+    }
+    provider_blocks = {
+        "citadel-all": {
+            "models": [
+                {"id": "citadel/luna"},
+                {"id": "azure-openai-responses/gpt-5.6-luna"},
+            ]
+        }
+    }
+
+    updated = merge_openclaw_provider(config, provider_blocks)
+
+    assert updated["agents"]["defaults"]["modelPolicy"]["allow"] == [
+        "existing/model",
+        "citadel-all/*",
+        "citadel-all/citadel/luna",
+        "citadel-all/azure-openai-responses/gpt-5.6-luna",
+    ]
+
+
+def test_merge_openclaw_provider_does_not_restrict_empty_model_policy():
+    config = {
+        "models": {"providers": {}},
+        "agents": {"defaults": {"modelPolicy": {"allow": []}}},
+    }
+
+    updated = merge_openclaw_provider(
+        config,
+        {"citadel-all": {"models": [{"id": "citadel/luna"}]}},
+    )
+
+    assert updated["agents"]["defaults"]["modelPolicy"]["allow"] == []
+
+
+def test_merge_openclaw_provider_prunes_stale_managed_policy_refs():
+    config = {
+        "models": {"providers": {}},
+        "agents": {
+            "defaults": {
+                "modelPolicy": {
+                    "allow": [
+                        "existing/model",
+                        "citadel-all/removed-model",
+                        "citadel-frontier/*",
+                    ],
+                }
+            }
+        },
+    }
+
+    updated = merge_openclaw_provider(
+        config,
+        {"citadel-all": {"models": [{"id": "citadel/luna"}]}},
+    )
+
+    assert updated["agents"]["defaults"]["modelPolicy"]["allow"] == [
+        "existing/model",
+        "citadel-all/citadel/luna",
+    ]
+
+
+def test_write_target_file_and_backup_are_owner_only(tmp_path):
+    config_path = tmp_path / "openclaw.json"
+    config_path.write_text("old")
+    os.chmod(config_path, 0o644)
+
+    receipt = write_target_file(
+        FleetTarget(id="local", kind="openclaw"),
+        str(config_path),
+        "new",
+        str(tmp_path / "backups"),
+    )
+
+    backup_path = Path(receipt["backup_path"])
+    assert config_path.read_text() == "new"
+    assert backup_path.read_text() == "old"
+    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(backup_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(backup_path.parent.stat().st_mode) == 0o700
+    assert receipt["mode"] == "0600"
+    assert list(tmp_path.glob(".openclaw.json.citadel-tmp-*")) == []
+
+
+def test_unchanged_sync_hardens_owner_only_mode_without_backup(tmp_path):
+    records = [{
+        "id": "citadel/luna",
+        "provider": "openai-codex",
+        "route_model": "gpt-5.6-luna",
+    }]
+    config_path = tmp_path / "openclaw.json"
+    target = FleetTarget(id="local-openclaw", kind="openclaw", config_path=str(config_path))
+    fleet = FleetSyncConfig(proxy_base_url="http://citadel.test/v1", backup_dir=tmp_path / "backups")
+    blocks = openclaw_provider_blocks(
+        records,
+        fleet.proxy_base_url,
+        headers=attribution_headers_for_target(target),
+        proxy_api_key="test-secret",
+    )
+    current = merge_openclaw_provider({"models": {"providers": {}}}, blocks)
+    config_path.write_text(render_json(current))
+    os.chmod(config_path, 0o644)
+
+    result = sync_one_target(
+        target,
+        records,
+        fleet,
+        dry_run=False,
+        proxy_api_key="test-secret",
+    )
+
+    receipt = result["files"][0]
+    assert result["ok"] is True
+    assert receipt["changed"] is False
+    assert receipt["backup_path"] is None
+    assert receipt["mode_before"] == "0644"
+    assert receipt["mode_after"] == "0600"
+    assert receipt["mode_hardened"] is True
+    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+    assert not (tmp_path / "backups").exists()
+
+
+def test_remote_mode_hardening_uses_bounded_ssh_python_command(monkeypatch):
+    observed = {}
+
+    def fake_run(cmd, **kwargs):
+        observed["cmd"] = cmd
+        observed["kwargs"] = kwargs
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"mode_before": "0644", "mode_after": "0600", "mode_hardened": True}),
+            stderr="",
+        )
+
+    monkeypatch.setattr("lmo.fleet_sync.subprocess.run", fake_run)
+
+    receipt = secure_target_file_mode(
+        FleetTarget(id="zora", kind="openclaw", host="mascotm3", ssh_host="mascotm3"),
+        "~/.openclaw-zora/openclaw.json",
+    )
+
+    assert observed["cmd"][:6] == [
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "mascotm3",
+    ]
+    assert "os.chmod(path, 0o600)" in observed["cmd"][-1]
+    assert observed["kwargs"]["timeout"] == 30
+    assert receipt["mode_after"] == "0600"
 
 
 def _report(model_id: str = "fake/new-model") -> SimpleNamespace:
