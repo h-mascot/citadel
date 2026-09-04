@@ -19,6 +19,14 @@ from lmo.server import create_server
 from lmo.state import StateStore
 
 
+CODEX_ROUTE = "openai-codex/gpt-5.6-luna"
+CODEX_ALIAS = "citadel/luna"
+
+
+def _codex_aliases():
+    return {CODEX_ALIAS: {"target": CODEX_ROUTE, "expose": True}}
+
+
 class Adapter:
     def chat_completions(self, request, *, stream=False):
         if stream:
@@ -33,7 +41,7 @@ class Adapter:
 
 class Runtime:
     def __init__(self, adapter=None):
-        route = "openai-codex/gpt-5.6-luna"
+        route = CODEX_ROUTE
         self.route_adapters = {route: adapter or Adapter()}
         self.route_authorization_groups = {route: "henry-authorized"}
         self.catalog_records = ({
@@ -119,6 +127,7 @@ class CodexAuthorizationHTTPTests(unittest.TestCase):
                 "state_path": str(root / "state.sqlite"),
                 "ram_gate": {"min_free_gb": 0},
                 "endpoints": [],
+                "aliases": _codex_aliases(),
                 "policies": {"default": {}},
             }))
             config = load_config(config_path)
@@ -141,7 +150,7 @@ class CodexAuthorizationHTTPTests(unittest.TestCase):
                     "POST",
                     "/v1/chat/completions",
                     body=json.dumps({
-                        "model": "openai-codex/gpt-5.6-luna",
+                        "model": CODEX_ALIAS,
                         "messages": [],
                         "stream": True,
                     }),
@@ -171,11 +180,11 @@ class CodexAuthorizationHTTPTests(unittest.TestCase):
                 thread.join(timeout=2)
                 store.close()
 
-    def _request(self, principal):
+    def _request(self, principal, model=CODEX_ALIAS, path="/v1/chat/completions"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config_path = root / "config.json"
-            config_path.write_text(json.dumps({"state_path": str(root / "state.sqlite"), "ram_gate": {"min_free_gb": 0}, "endpoints": [], "policies": {"default": {}}}))
+            config_path.write_text(json.dumps({"state_path": str(root / "state.sqlite"), "ram_gate": {"min_free_gb": 0}, "endpoints": [], "aliases": _codex_aliases(), "policies": {"default": {}}}))
             config = load_config(config_path)
             store = StateStore(config.state_path)
             runtime = Runtime()
@@ -184,8 +193,8 @@ class CodexAuthorizationHTTPTests(unittest.TestCase):
             thread.start()
             try:
                 request = urllib.request.Request(
-                    f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
-                    data=json.dumps({"model": "openai-codex/gpt-5.6-luna", "messages": []}).encode(),
+                    f"http://127.0.0.1:{server.server_port}{path}",
+                    data=json.dumps({"model": model, "messages": []}).encode(),
                     headers={"Content-Type": "application/json", "X-Citadel-Caller": "spoofed"},
                 )
                 try:
@@ -213,6 +222,7 @@ class CodexAuthorizationHTTPTests(unittest.TestCase):
                 "proxy_api_key_env": "CITADEL_TEST_PROXY",
                 "codex_authorization_groups": groups,
                 "endpoints": [],
+                "aliases": _codex_aliases(),
                 "policies": {"default": {}},
             }))
             config = load_config(config_path)
@@ -229,7 +239,7 @@ class CodexAuthorizationHTTPTests(unittest.TestCase):
                     }
                     request = urllib.request.Request(
                         f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
-                        data=json.dumps({"model": "openai-codex/gpt-5.6-luna", "messages": []}).encode(),
+                        data=json.dumps({"model": CODEX_ALIAS, "messages": []}).encode(),
                         headers=request_headers,
                     )
                     try:
@@ -286,11 +296,23 @@ class CodexAuthorizationHTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload["id"], "ok")
 
+    def test_direct_canonical_codex_route_is_not_publicly_callable(self):
+        for path in ("/v1/chat/completions", "/v1/responses"):
+            with self.subTest(path=path):
+                status, payload = self._request(
+                    PrincipalContext("henry", frozenset({"henry-authorized"})),
+                    model=CODEX_ROUTE,
+                    path=path,
+                )
+
+                self.assertEqual(status, 404)
+                self.assertEqual(payload["error"]["type"], "model_not_routeable")
+
     def test_direct_codex_adapter_without_route_metadata_is_denied(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config_path = root / "config.json"
-            config_path.write_text(json.dumps({"state_path": str(root / "state.sqlite"), "ram_gate": {"min_free_gb": 0}, "endpoints": [], "policies": {"default": {}}}))
+            config_path.write_text(json.dumps({"state_path": str(root / "state.sqlite"), "ram_gate": {"min_free_gb": 0}, "endpoints": [], "aliases": _codex_aliases(), "policies": {"default": {}}}))
             config = load_config(config_path)
             store = StateStore(config.state_path)
             runtime = Runtime()
@@ -310,7 +332,7 @@ class CodexAuthorizationHTTPTests(unittest.TestCase):
             try:
                 request = urllib.request.Request(
                     f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
-                    data=json.dumps({"model": "openai-codex/gpt-5.6-luna", "messages": []}).encode(),
+                    data=json.dumps({"model": CODEX_ALIAS, "messages": []}).encode(),
                     headers={"Content-Type": "application/json"},
                 )
                 try:
@@ -333,7 +355,7 @@ class CodexAuthorizationHTTPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config_path = root / "config.json"
-            config_path.write_text(json.dumps({"state_path": str(root / "state.sqlite"), "ram_gate": {"min_free_gb": 0}, "endpoints": [], "policies": {"default": {}}}))
+            config_path.write_text(json.dumps({"state_path": str(root / "state.sqlite"), "ram_gate": {"min_free_gb": 0}, "endpoints": [], "aliases": _codex_aliases(), "policies": {"default": {}}}))
             config = load_config(config_path)
             store = StateStore(config.state_path)
             runtime = Runtime()
@@ -344,11 +366,11 @@ class CodexAuthorizationHTTPTests(unittest.TestCase):
             )
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            route = "openai-codex/gpt-5.6-luna"
+            route = CODEX_ROUTE
             try:
                 request = urllib.request.Request(
                     f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
-                    data=json.dumps({"model": route, "messages": [], "stream": True}).encode(),
+                    data=json.dumps({"model": CODEX_ALIAS, "messages": [], "stream": True}).encode(),
                     headers={"Content-Type": "application/json"},
                 )
                 with urllib.request.urlopen(request, timeout=5) as response:

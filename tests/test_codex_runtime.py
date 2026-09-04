@@ -8,6 +8,7 @@ from lmo.codex_runtime import (
     UnsupportedCodexTransport,
     create_codex_runtime,
 )
+from lmo.codex_accounts import AccountPool
 from lmo.config import (
     CodexAccountPool,
     CodexProfile,
@@ -169,7 +170,7 @@ class CodexRuntimeTests(unittest.TestCase):
         self.assertTrue(RecordingAdapter.instances[0].kwargs["containment_verified"])
 
     def test_enabled_pool_is_constructed_from_configured_profiles(self):
-        configured = profile()
+        configured = profile(containment_verified=True)
         account_pool = CodexAccountPool(
             id="henry-codex",
             authorization_group="henry-authorized",
@@ -194,8 +195,96 @@ class CodexRuntimeTests(unittest.TestCase):
         self.assertTrue(built.profiles[0].enabled)
         self.assertEqual(built.kwargs["affinity_ttl_seconds"], 900)
 
+    def test_uncontained_profile_is_never_selectable_from_runtime_pool(self):
+        configured = profile(containment_verified=False)
+        account_pool = CodexAccountPool(
+            id="henry-codex", authorization_group="henry-authorized",
+            profiles=(configured.id,), enabled=True,
+        )
+        route = CodexModelRoute(
+            id="openai-codex/gpt-5.6-luna", provider="openai-codex",
+            upstream_model="gpt-5.6-luna", account_pool="henry-codex",
+            failure_domain="openai-codex-service",
+        )
+        runtime = create_codex_runtime(
+            provider(profiles=(configured,), pools=(account_pool,), models=(route,)),
+            transport_factory=RecordingTransport,
+            adapter_factory=RecordingAdapter,
+            pool_factory=AccountPool,
+        )
+
+        built_pool = runtime.pools[account_pool.id]
+        built_pool.profiles[0].entitled_models = frozenset({route.upstream_model})
+        self.assertFalse(built_pool.profiles[0].enabled)
+        self.assertEqual(built_pool.eligible(route.upstream_model), ())
+        self.assertIsNone(built_pool.select(route.upstream_model, "trace-uncontained"))
+        record = runtime.catalog_records[0]
+        self.assertFalse(record["routeable"])
+        self.assertFalse(record["healthy"])
+        self.assertFalse(record["loaded"])
+        self.assertEqual(record["error"], "codex_no_eligible_profile")
+
+    def test_mixed_pool_selects_only_verified_profile(self):
+        unsafe = profile("luna-unsafe", containment_verified=False)
+        safe = profile("luna-safe", containment_verified=True)
+        account_pool = CodexAccountPool(
+            id="henry-codex", authorization_group="henry-authorized",
+            profiles=(unsafe.id, safe.id), enabled=True,
+        )
+        route = CodexModelRoute(
+            id="openai-codex/gpt-5.6-luna", provider="openai-codex",
+            upstream_model="gpt-5.6-luna", account_pool="henry-codex",
+            failure_domain="openai-codex-service",
+        )
+        runtime = create_codex_runtime(
+            provider(profiles=(unsafe, safe), pools=(account_pool,), models=(route,)),
+            transport_factory=RecordingTransport,
+            adapter_factory=RecordingAdapter,
+            pool_factory=AccountPool,
+        )
+
+        built_pool = runtime.pools[account_pool.id]
+        for account in built_pool.profiles:
+            account.entitled_models = frozenset({route.upstream_model})
+        self.assertEqual(
+            [account.profile_id for account in built_pool.eligible(route.upstream_model)],
+            [safe.id],
+        )
+        self.assertEqual(built_pool.select(route.upstream_model, "trace-mixed").profile_id, safe.id)
+        record = runtime.catalog_records[0]
+        self.assertTrue(record["routeable"])
+        self.assertTrue(record["healthy"])
+        self.assertTrue(record["loaded"])
+        self.assertIsNone(record["error"])
+
+    def test_profile_without_runtime_adapter_is_never_selectable(self):
+        configured = profile(containment_verified=True)
+        account_pool = CodexAccountPool(
+            id="henry-codex", authorization_group="henry-authorized",
+            profiles=(configured.id,), enabled=True,
+        )
+        route = CodexModelRoute(
+            id="openai-codex/gpt-5.6-luna", provider="openai-codex",
+            upstream_model="gpt-5.6-luna", account_pool="henry-codex",
+            failure_domain="openai-codex-service",
+        )
+        runtime = create_codex_runtime(
+            provider(profiles=(configured,), pools=(account_pool,), models=(route,)),
+            transport_factory=RecordingTransport,
+            adapter_factory=lambda *_args, **_kwargs: None,
+            pool_factory=AccountPool,
+        )
+
+        built_pool = runtime.pools[account_pool.id]
+        built_pool.profiles[0].entitled_models = frozenset({route.upstream_model})
+        self.assertFalse(built_pool.profiles[0].enabled)
+        self.assertIsNone(built_pool.select(route.upstream_model, "trace-no-adapter"))
+        record = runtime.catalog_records[0]
+        self.assertFalse(record["routeable"])
+        self.assertEqual(record["error"], "codex_no_eligible_profile")
+
     def test_model_route_exposes_pool_backed_canonical_adapter(self):
-        configured = profile()
+        configured = profile(containment_verified=True)
         account_pool = CodexAccountPool(
             id="henry-codex", authorization_group="henry-authorized",
             profiles=(configured.id,), enabled=True,
@@ -215,6 +304,68 @@ class CodexRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.route_authorization_groups[route.id], "henry-authorized")
         self.assertEqual(runtime.catalog_records[0]["id"], route.id)
         self.assertEqual(runtime.catalog_records[0]["failure_domain"], "openai-codex-service")
+
+    def test_catalog_keeps_configured_route_but_reports_unavailable_without_verified_profile(self):
+        configured = profile(containment_verified=False)
+        account_pool = CodexAccountPool(
+            id="henry-codex", authorization_group="henry-authorized",
+            profiles=(configured.id,), enabled=True,
+        )
+        route = CodexModelRoute(
+            id="openai-codex/gpt-5.6-luna", provider="openai-codex",
+            upstream_model="gpt-5.6-luna", account_pool="henry-codex",
+            failure_domain="openai-codex-service",
+        )
+        runtime = CodexRuntime(
+            provider(profiles=(configured,), pools=(account_pool,), models=(route,)),
+            profiles={configured.id: object()},
+            route_adapters={route.id: object()},
+            enabled=True,
+        )
+        record = runtime.catalog_records[0]
+        self.assertTrue(record["configured"])
+        self.assertFalse(record["routeable"])
+        self.assertFalse(record["healthy"])
+        self.assertFalse(record["loaded"])
+        self.assertEqual(record["state"], "unavailable")
+        self.assertEqual(record["error"], "codex_no_eligible_profile")
+
+    def test_catalog_reports_disabled_pool_and_missing_profile_as_unavailable(self):
+        configured = profile(containment_verified=True)
+        route = CodexModelRoute(
+            id="openai-codex/gpt-5.6-luna", provider="openai-codex",
+            upstream_model="gpt-5.6-luna", account_pool="henry-codex",
+            failure_domain="openai-codex-service",
+        )
+        for pool, expected_error in (
+            (
+                CodexAccountPool(
+                    id="henry-codex", authorization_group="henry-authorized",
+                    profiles=(configured.id,), enabled=False,
+                ),
+                "codex_account_pool_disabled",
+            ),
+            (
+                CodexAccountPool(
+                    id="henry-codex", authorization_group="henry-authorized",
+                    profiles=("missing-profile",), enabled=True,
+                ),
+                "codex_no_eligible_profile",
+            ),
+        ):
+            runtime = CodexRuntime(
+                provider(profiles=(configured,), pools=(pool,), models=(route,)),
+                profiles={configured.id: object()},
+                route_adapters={route.id: object()},
+                enabled=True,
+            )
+            record = runtime.catalog_records[0]
+            self.assertTrue(record["configured"])
+            self.assertFalse(record["routeable"])
+            self.assertFalse(record["healthy"])
+            self.assertFalse(record["loaded"])
+            self.assertEqual(record["state"], "unavailable")
+            self.assertEqual(record["error"], expected_error)
 
     def test_unix_transport_is_rejected_before_any_resource_is_constructed(self):
         configured = profile(kind="unix")

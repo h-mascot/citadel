@@ -361,7 +361,17 @@ class CodexRuntime:
                         raise ValueError(
                             f"Codex account pool {pool_id!r} references unknown profile {profile_id!r}"
                         )
-                    account_profiles.append(_account_profile(profile))
+                    account_profile = _account_profile(profile)
+                    # A pool must never reserve a profile whose runtime
+                    # adapter is absent.  The profile may be referenced by
+                    # configuration even when it was disabled before
+                    # resource construction, or an injected factory may
+                    # decline to provide an adapter.  Keep the entry for
+                    # diagnostics, but make it ineligible for selection.
+                    resource = built_profiles.get(profile_id)
+                    if resource is None or getattr(resource, "adapter", None) is None:
+                        account_profile.enabled = False
+                    account_profiles.append(account_profile)
                 built_pools[pool_id] = pool_factory(
                     pool_id,
                     getattr(pool_config, "authorization_group"),
@@ -427,30 +437,60 @@ class CodexRuntime:
                     groups[route_id] = pool.authorization_group
         return MappingProxyType(groups)
 
+    def _catalog_route_eligibility(self, route: Any) -> tuple[bool, str | None]:
+        """Return whether a configured route has a safe backing profile."""
+        provider = self.provider_config
+        if provider is None:
+            return False, "codex_provider_unavailable"
+        pool = provider.account_pools.get(route.account_pool)
+        if pool is None:
+            return False, "codex_account_pool_unavailable"
+        if not bool(getattr(pool, "enabled", False)):
+            return False, "codex_account_pool_disabled"
+        for profile_id in tuple(getattr(pool, "profiles", ())):
+            profile = provider.profiles.get(profile_id)
+            resource = self._profiles.get(profile_id)
+            if profile is None or resource is None:
+                continue
+            if (
+                bool(getattr(profile, "enabled", False))
+                and bool(getattr(profile, "containment_verified", False))
+                and getattr(profile, "authorization_group", None)
+                == getattr(pool, "authorization_group", None)
+                and getattr(resource, "adapter", None) is not None
+            ):
+                return True, None
+        return False, "codex_no_eligible_profile"
+
     @property
     def catalog_records(self) -> tuple[dict[str, Any], ...]:
         if self.provider_config is None:
             return ()
-        return tuple({
-            "id": route_id,
-            "provider": "openai-codex",
-            "endpoint": "",
-            "route_model": route.upstream_model,
-            "configured": True,
-            "routeable": True,
-            "healthy": True,
-            "loaded": True,
-            "state": "ready",
-            "benchmark_eligible": False,
-            "expose_to_openclaw": False,
-            "error": None,
-            "context_window": None,
-            "max_output_tokens": None,
-            "context_source": None,
-            "max_output_source": None,
-            "checked_at": time.time(),
-            "failure_domain": route.failure_domain,
-        } for route_id, route in self.provider_config.models.items() if route_id in self._route_adapters)
+        records = []
+        for route_id, route in self.provider_config.models.items():
+            eligible, error = self._catalog_route_eligibility(route)
+            routeable = eligible and route_id in self._route_adapters
+            records.append({
+                "id": route_id,
+                "provider": "openai-codex",
+                "endpoint": "",
+                "route_model": route.upstream_model,
+                "configured": True,
+                "routeable": routeable,
+                "healthy": routeable,
+                "loaded": routeable,
+                "state": "ready" if routeable else "unavailable",
+                "benchmark_eligible": False,
+                "expose_to_openclaw": False,
+                "error": error or (None if routeable else "codex_route_adapter_unavailable"),
+                "context_window": None,
+                "max_output_tokens": None,
+                "context_source": None,
+                "max_output_source": None,
+                "checked_at": time.time(),
+                "failure_domain": route.failure_domain,
+            })
+        return tuple(records)
 
     @property
     def supervisors(self) -> Mapping[str, CodexProfileSupervisor]:
@@ -574,7 +614,13 @@ def _account_profile(profile: Any) -> AccountProfile:
         authorization_group=getattr(profile, "authorization_group"),
         priority=getattr(profile, "priority"),
         max_concurrent_turns=getattr(profile, "max_concurrent_turns"),
-        enabled=bool(getattr(profile, "enabled", False)),
+        # ``AccountPool`` only knows about AccountProfile, not the source
+        # CodexProfile.  Carry the containment attestation into the pool's
+        # existing enabled gate so an untrusted profile cannot be selected.
+        enabled=bool(
+            getattr(profile, "enabled", False)
+            and getattr(profile, "containment_verified", False)
+        ),
     )
 
 

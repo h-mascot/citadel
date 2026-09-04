@@ -1371,6 +1371,13 @@ class LMOHandler(BaseHTTPRequestHandler):
         target = alias.target if alias else model_id
         return self._find_record(target), alias
 
+    def _resolve_public_model(self, model_id: str) -> tuple[dict[str, Any] | None, ModelAlias | None]:
+        """Resolve a caller model while keeping Codex pool routes internal."""
+        record, alias = self._resolve_model(model_id)
+        if alias is None and record and record.get("provider") == "openai-codex":
+            return None, None
+        return record, alias
+
     def _trace_context(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         attribution = _request_attribution(self.headers)
         trace = {
@@ -2155,7 +2162,7 @@ class LMOHandler(BaseHTTPRequestHandler):
         if inbound != "chat":
             trace["inbound_dialect"] = inbound
         started = time.time()
-        record, alias = self._resolve_model(requested)
+        record, alias = self._resolve_public_model(requested)
         trace["alias_target"] = alias.target if alias else None
         if not record or not record.get("routeable"):
             trace.update({"status": 404, "ok": False, "error_type": "model_not_routeable", "latency_ms": int((time.time() - started) * 1000)})
@@ -3002,7 +3009,7 @@ class LMOHandler(BaseHTTPRequestHandler):
         trace = self._trace_context("/v1/responses", body)
         trace["inbound_dialect"] = "responses"
         started = time.time()
-        record, alias = self._resolve_model(requested)
+        record, alias = self._resolve_public_model(requested)
         trace["alias_target"] = alias.target if alias else None
         if not record or not record.get("routeable"):
             trace.update({"status": 404, "ok": False, "error_type": "model_not_routeable", "latency_ms": int((time.time() - started) * 1000)})
