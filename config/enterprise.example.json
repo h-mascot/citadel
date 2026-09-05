@@ -1153,13 +1153,6 @@
       "max_concurrent_requests": 10,
       "target": "daystrom-btl3/BTL-3"
     },
-    "daystrom/deepseek": {
-      "description": "Daystrom U1+U2 DeepSeek V4 Flash 0731 official checkpoint; Tech2Wild/Tony recipe commit 2d4820f, Patch 4 and Patch 5, explicit fail-closed route.",
-      "expose": true,
-      "fail_closed": true,
-      "max_concurrent_requests": 6,
-      "target": "daystrom-dspark/deepseek-v4-flash-0731"
-    },
     "daystrom/deepseek-ablit": {
       "description": "ACTIVE 2026-09-01: DeepSeek V4 Flash Vision-Exp ABLITERATED (Keys gated repo drowzeys/keys-DeepSeekV4Flash-Vision-EXP-ablit rev 48095b34, MTP k=6, vision-capable) dual DGX-Spark lane. MiaAI-Lab release de230b45. Swapped in per Henry request; text+vision smoke PASS. Rollback: 0731-ablit-100 candidate via variant stop/restore-official.",
       "expose": true,
