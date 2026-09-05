@@ -1,5 +1,12 @@
 {
   "aliases": {
+    "citadel/astra": {
+      "description": "GPT-6 Astra through the isolated Citadel Codex account pool.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 2,
+      "target": "openai-codex/gpt-6-astra"
+    },
     "citadel/opus5": {
       "description": "Direct Anthropic Claude Opus 5 through Citadel.",
       "expose": true,
@@ -86,6 +93,12 @@
     }
   },
   "models": {
+    "openai-codex/gpt-6-astra": {
+      "provider": "openai-codex",
+      "upstream_model": "gpt-6-astra",
+      "account_pool": "henry-codex",
+      "failure_domain": "openai-codex-service"
+    },
     "openai-codex/gpt-5.6-luna": {
       "provider": "openai-codex",
       "upstream_model": "gpt-5.6-luna",
