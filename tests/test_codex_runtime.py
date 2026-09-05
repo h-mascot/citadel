@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 import unittest
+from types import SimpleNamespace
+from typing import cast
 
 from lmo.codex_runtime import (
+    CodexProfileResources,
     CodexRuntime,
+    PooledCodexAdapter,
     UnsupportedCodexTransport,
     create_codex_runtime,
 )
-from lmo.codex_accounts import AccountPool
+from lmo.codex_accounts import AccountPool, AccountProfile, AccountState, QuotaSnapshot
 from lmo.config import (
     CodexAccountPool,
     CodexProfile,
@@ -105,6 +110,57 @@ class RecordingPool:
         self.profiles = tuple(profiles)
         self.kwargs = kwargs
         type(self).instances.append(self)
+
+
+class PooledCodexAdapterTests(unittest.TestCase):
+    def test_refreshes_expired_profile_before_selection(self):
+        model = "gpt-6-astra"
+        profile = AccountProfile(
+            profile_id="personal",
+            authorization_group="henry-authorized",
+            entitled_models=frozenset({model}),
+        )
+        now = time.monotonic()
+        pool = AccountPool(
+            "pool",
+            "henry-authorized",
+            [profile],
+            state_ttl_seconds=1,
+        )
+        pool.update_quota(
+            profile.profile_id,
+            QuotaSnapshot(remaining_fraction=1.0, observed_at=now - 10),
+        )
+
+        class FakeProvider:
+            def __init__(self):
+                self.refresh_calls = 0
+
+            def read_account_state(self):
+                self.refresh_calls += 1
+                return SimpleNamespace(authenticated=True)
+
+            def discover_entitlements(self):
+                return (model,)
+
+            def read_limits(self):
+                return SimpleNamespace(remaining_fraction=1.0, reset_at=None)
+
+            def chat_completions(self, request, *, stream=False):
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        provider = FakeProvider()
+        route = SimpleNamespace(upstream_model=model)
+        resources = cast(
+            dict[str, CodexProfileResources],
+            {"personal": SimpleNamespace(adapter=provider)},
+        )
+        adapter = PooledCodexAdapter(route, pool, resources)
+
+        response = adapter.chat_completions({"model": model})
+
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(provider.refresh_calls, 1)
 
 
 class CodexRuntimeTests(unittest.TestCase):

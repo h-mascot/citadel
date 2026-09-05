@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import plistlib
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "deploy-to-services.sh"
+RUNTIME_DIR_HELPER = ROOT / "scripts" / "ensure_codex_runtime_dirs.py"
 
 
 class DeployToServicesCliTests(unittest.TestCase):
@@ -38,6 +40,116 @@ class DeployToServicesCliTests(unittest.TestCase):
 
     def test_chat_smoke_disables_reasoning_for_visible_output(self):
         self.assertIn('"thinking": {"type": "disabled"}', SCRIPT.read_text())
+
+    def test_runtime_dir_helper_preserves_existing_parent_permissions(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            parent = root / "shared"
+            parent.mkdir()
+            parent.chmod(0o755)
+            config = root / "config.json"
+            cwd = parent / "runtime" / "personal"
+            config.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "openai-codex": {
+                                "enabled": True,
+                                "profiles": {
+                                    "personal": {
+                                        "enabled": True,
+                                        "transport": {"cwd": str(cwd)},
+                                    }
+                                },
+                            }
+                        }
+                    }
+                )
+            )
+
+            result = subprocess.run(
+                [sys.executable, str(RUNTIME_DIR_HELPER), str(config)],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(cwd.is_dir())
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(cwd.stat().st_mode), 0o700)
+
+    def test_runtime_dir_helper_normalizes_lexical_and_symlinked_paths(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            target = root / "target"
+            target.mkdir()
+            link = root / "link"
+            link.symlink_to(target, target_is_directory=True)
+            config = root / "config.json"
+            configured_cwd = link / "unused" / ".." / "runtime" / "personal"
+            config.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "openai-codex": {
+                                "enabled": True,
+                                "profiles": {
+                                    "personal": {
+                                        "enabled": True,
+                                        "transport": {"cwd": str(configured_cwd)},
+                                    }
+                                },
+                            }
+                        }
+                    }
+                )
+            )
+
+            result = subprocess.run(
+                [sys.executable, str(RUNTIME_DIR_HELPER), str(config)],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((target / "runtime" / "personal").is_dir())
+            self.assertFalse((target / "unused").exists())
+
+    def test_runtime_dir_helper_skips_disabled_provider(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = root / "config.json"
+            cwd = root / "should-not-exist"
+            config.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "openai-codex": {
+                                "enabled": False,
+                                "profiles": {
+                                    "personal": {
+                                        "enabled": True,
+                                        "transport": {"cwd": str(cwd)},
+                                    }
+                                },
+                            }
+                        }
+                    }
+                )
+            )
+
+            result = subprocess.run(
+                [sys.executable, str(RUNTIME_DIR_HELPER), str(config)],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(cwd.exists())
+            self.assertIn("provider disabled", result.stdout)
 
     def test_check_launch_agents_rejects_checkout_paths(self):
         with tempfile.TemporaryDirectory() as temp_dir:

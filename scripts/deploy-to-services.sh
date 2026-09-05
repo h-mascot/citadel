@@ -409,8 +409,14 @@ print(f"chat smoke OK: {content!r}")
 '
 }
 
+ensure_codex_runtime_dirs() {
+  local config="$APP_DIR/config/enterprise.example.json"
+  "$PYTHON_BIN" "$SCRIPT_DIR/ensure_codex_runtime_dirs.py" "$config"
+}
+
 restart_and_verify() {
   configure_proxy_auth
+  ensure_codex_runtime_dirs
   info "reloading $LABEL from its installed LaunchAgent"
   reload_service_launch_agent || die "failed to reload LaunchAgent $LABEL"
   wait_for_models || die "live /v1/models did not become ready within ${WAIT_SECONDS}s"

@@ -182,6 +182,7 @@ class PooledCodexAdapter:
             selection = self.pool.select(
                 self.route.upstream_model,
                 trace_id,
+                refresh=self._refresh,
                 exclude_profile_id=exclude_profile_id,
             )
             if selection is None:
