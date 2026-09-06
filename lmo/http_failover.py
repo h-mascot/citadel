@@ -125,7 +125,8 @@ class HttpFailoverBoundary:
                 mode=mode,
                 reason="observe_primary_only",
             )
-        if self.active_enabled and not streaming and api_kind in {None, "chat_completions"}:
+        buffered_local_stream = bool(getattr(policy, "local_only", False))
+        if self.active_enabled and (not streaming or buffered_local_stream) and api_kind in {None, "chat_completions"}:
             return HttpFailoverDecision("active", mode=mode, reason="active_policy")
         reason = (
             "streaming_attempt_executor_not_wired"

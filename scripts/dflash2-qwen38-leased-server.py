@@ -265,11 +265,18 @@ def _memory_gate(min_free_gb: float) -> dict[str, Any]:
     return {"observed_free_gb": round(free_gb, 2), "min_free_gb": min_free_gb, "checked_at": _utc_now()}
 
 
-def _server_argv(args: argparse.Namespace) -> list[str]:
+def _server_argv(args: argparse.Namespace, artifact: dict[str, Any]) -> list[str]:
+    # Serve the verified target, never the shared model roots persisted by
+    # another oMLX session. oMLX names models after their directory basename.
+    target_dir = Path(artifact["target"]["model_dir"])
+    if target_dir.name != args.model_id:
+        raise PrelaunchError("verified target directory does not match model-id")
     return [
         args.server_bin,
         "serve",
         "--base-path", "/Users/enterprise/.omlx-dflash2-exact",
+        "--model-dir", str(target_dir.parent),
+        "--no-hf-cache",
         "--host", args.host,
         "--port", str(args.port),
         "--max-concurrent-requests", "1",
@@ -415,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         ram_gate = _memory_gate(args.min_free_gb)
         if signal_state["received"] is not None:
             raise PrelaunchError("termination requested before launch")
-        argv = _server_argv(args)
+        argv = _server_argv(args, artifact_full)
         acquired_at = _utc_now()
         starting_payload: dict[str, Any] = {
             "schema_version": 1,

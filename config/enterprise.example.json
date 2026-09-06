@@ -689,6 +689,9 @@
       "kind": "openai",
       "max_concurrent_requests": 6,
       "name": "daystrom-dspark-ablit",
+      "local_inference": true,
+      "failure_domain": "local-daystrom",
+      "capability_profile": "exact_passthrough",
       "requires_auth": false,
       "static_models": [
         "deepseek-v4-flash-vision-exp-ablit"
@@ -795,6 +798,9 @@
       "enabled": true,
       "kind": "openai",
       "name": "dflash2-qwen38",
+      "local_inference": true,
+      "failure_domain": "local-enterprise",
+      "capability_profile": "exact_passthrough",
       "requires_auth": false,
       "static_models": [
         "Qwen3.8-27B-4bit"
@@ -1050,7 +1056,14 @@
     "citadel/deepseek": {
       "description": "DEFAULT 2026-09-01: DeepSeek V4 Flash Vision-Exp ABLITERATED local lane (Keys rev 48095b34, MTP k=6, vision-capable) on dual DGX Spark via daystrom-dspark-ablit. Previously official 0731 text lane (stopped; rollback via 0731 candidate). Same lane as daystrom/deepseek-ablit.",
       "expose": true,
-      "fail_closed": true,
+      "fail_closed": false,
+      "failover": {
+        "mode": "active",
+        "local_only": true,
+        "max_attempts": 2,
+        "overall_deadline_ms": 120000,
+        "candidates": [{"target": "dflash2-qwen38/Qwen3.8-27B-4bit", "apis": ["chat_completions"]}]
+      },
       "max_concurrent_requests": 6,
       "target": "daystrom-dspark-ablit/deepseek-v4-flash-vision-exp-ablit"
     },
@@ -1675,7 +1688,7 @@
       "expose_to_openclaw": true,
       "health_timeout_seconds": 30,
       "idle_ttl_seconds": 600,
-      "keep_resident": false,
+      "keep_resident": true,
       "load_command": [
         "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
         "load",

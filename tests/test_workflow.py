@@ -2420,7 +2420,7 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
                 policy = cfg.policies[name]
                 provider = name.split("/", 1)[0]
                 self.assertIn(provider, endpoints)
-                self.assertFalse(policy.keep_resident)
+                self.assertEqual(policy.keep_resident, name == "dflash2-qwen38/Qwen3.8-27B-4bit")
                 self.assertGreater(policy.idle_ttl_seconds, 0)
                 self.assertEqual(policy.unload_scope, "endpoint")
                 self.assertTrue(policy.load_command)

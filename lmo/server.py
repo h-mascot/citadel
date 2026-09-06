@@ -16,7 +16,7 @@ from urllib.parse import urlencode, urlparse
 
 from .catalog import ModelRecord, discover_catalog
 from .auth import AuthCache
-from .config import CanaryConfig, Compat, EndpointConfig, LMOConfig, ModelAlias, Policy
+from .config import CanaryConfig, Compat, EndpointConfig, LMOConfig, ModelAlias, Policy, is_local_inference_endpoint
 from .failover import FailureClass, FailureReason, FailureScope, RoutePlanner, classify_status_failure, derive_capability_requirements
 from .failover_circuit import CircuitRegistry
 from .failover_policy import PrincipalContext, evaluate_transition, resolve_trusted_principal
@@ -26,6 +26,38 @@ from .http_failover import HttpFailoverBoundary, HttpFailoverDecision
 from .ram import evaluate_ram_gate, macos_memory_status
 from .residency import ensure_ready_in_scope, health_check, is_ollama_record, load_model, records_in_unload_scope, unload_record, unload_scope_key, warm_model
 from .state import StateStore
+
+
+class _LocalNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _local_http_opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalNoRedirect())
+
+
+def _read_local_response(response, deadline: float, *, limit: int | None = None) -> bytes:
+    """Read within an absolute budget; keepalive bytes cannot renew it."""
+    chunks = []
+    size = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("local routing deadline exceeded")
+        response.fp.raw._sock.settimeout(remaining)
+        chunk = response.read1(min(65536, limit - size + 1) if limit is not None else 65536)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("local routing deadline exceeded")
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+        if limit is not None and size > limit:
+            raise ValueError("local response exceeds size limit")
+        if response.isclosed():
+            break
+    return b"".join(chunks)
 
 
 class BodyReadError(Exception):
@@ -1743,6 +1775,7 @@ class LMOHandler(BaseHTTPRequestHandler):
         """
 
         def reject(reason: str) -> None:
+            is_local = bool(alias and alias.failover and alias.failover.local_only)
             trace.update({
                 "status": 503,
                 "ok": False,
@@ -1758,7 +1791,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     "error": {
                         "type": "citadel_failover_not_wired",
                         "code": reason,
-                        "message": "Active HTTP failover metadata is incomplete or unsupported.",
+                        "message": "Local AI routing failed its configuration boundary. No cloud fallback was used." if is_local else "Active HTTP failover metadata is incomplete or unsupported.",
                         "trace_id": trace["trace_id"],
                         "retryable": False,
                     }
@@ -1772,6 +1805,14 @@ class LMOHandler(BaseHTTPRequestHandler):
         if not isinstance(alias, ModelAlias) or alias.failover is None:
             reject("missing_policy")
             return
+
+        local_only = alias.failover.local_only
+        downstream_stream = body.get("stream") is True
+        if local_only:
+            # Buffer each attempt completely. No output or tool delta reaches
+            # the caller until routing has made its one final commitment.
+            body = dict(body, stream=False)
+            body.pop("stream_options", None)
 
         # Resolve every configured target once. Missing/non-routeable targets
         # remain planner skips; the primary is stricter because it must supply
@@ -1787,6 +1828,17 @@ class LMOHandler(BaseHTTPRequestHandler):
         primary = target_records.get(alias.target) or primary_record
         primary_endpoint = self._endpoint_for(primary)
         primary_kind = (primary_endpoint.kind if primary_endpoint else "").lower()
+        configured_targets = {
+            target: next((endpoint for endpoint in self.server.config.endpoints if target.startswith(endpoint.name + "/")), None)
+            for target in targets
+        }
+        if local_only and any(
+            not is_local_inference_endpoint(configured_targets[target])
+            or (target in target_records and str(target_records[target].get("endpoint", "")).rstrip("/") != configured_targets[target].base_url.rstrip("/"))
+            for target in targets
+        ):
+            reject("local_boundary_denied")
+            return
         primary_domain = primary.get("failure_domain") or (
             primary_endpoint.failure_domain if primary_endpoint else None
         )
@@ -1817,7 +1869,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             if not provider or not isinstance(domain, str) or not domain:
                 continue
             failure_domains[candidate.target] = domain
-            if provider != primary_provider:
+            if provider != primary_provider and not local_only:
                 if principal is None:
                     principal = resolve_trusted_principal(
                         self.server.principal_resolver,
@@ -1843,7 +1895,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             # Only the explicit exact-passthrough contract is safe for this
             # first HTTP executor. GLM/Codex/translated adapters are skipped.
             if (
-                provider == primary_provider
+                (provider == primary_provider or local_only)
                 and endpoint is not None
                 and str(endpoint.kind).lower() == "openai"
                 and capability_profile == "exact_passthrough"
@@ -1865,6 +1917,29 @@ class LMOHandler(BaseHTTPRequestHandler):
 
         try:
             requirements = derive_capability_requirements("chat_completions", body)
+            local_supported_fields = {
+                "model", "messages", "tools", "tool_choice", "max_tokens",
+                "max_completion_tokens", "temperature", "top_p", "stream",
+                "chat_template_kwargs", "reasoning_effort",
+            }
+            if local_only and (
+                requirements.multimodal or requirements.alternate_modalities
+                or requirements.stateful_reference_fields
+                or set(body) - local_supported_fields
+                or ("tool_choice" in body and body["tool_choice"] not in (None, "auto", "none"))
+                or ("tools" in body and (
+                    not isinstance(body["tools"], list)
+                    or any(not isinstance(tool, dict) or tool.get("type") != "function" or not isinstance(tool.get("function"), dict) or tool["function"].get("strict") not in (None, False) for tool in body["tools"])
+                ))
+                or ("chat_template_kwargs" in body and (
+                    not isinstance(body["chat_template_kwargs"], dict)
+                    or set(body["chat_template_kwargs"]) - {"enable_thinking", "reasoning_effort"}
+                ))
+            ):
+                # The installed DFlash engine supports only this proven
+                # text/tool subset. Schema acceptance is not enforcement of
+                # stop, logit bias, grammar, or other generation constraints.
+                profiles.clear()
             plan = RoutePlanner.plan(
                 requested,
                 self.server.config.model_aliases,
@@ -1887,7 +1962,28 @@ class LMOHandler(BaseHTTPRequestHandler):
             endpoint = self._endpoint_for(record) if record else None
             if not record or not record.get("routeable"):
                 return GateDecision(False, "not_ready")
-            if not bool(record.get("healthy", True)):
+            if not endpoint or not endpoint.enabled or str(endpoint.kind).lower() != "openai":
+                return GateDecision(False, "not_ready")
+            if local_only and context.target != alias.target:
+                # oMLX /models lists available weights, even when unloaded.
+                # Its status API is the authoritative prewarm/residency gate.
+                remaining = plan.deadline_at_monotonic - time.monotonic()
+                if remaining <= 0:
+                    return GateDecision(False, "not_ready")
+                try:
+                    req = urllib.request.Request(endpoint.base_url.rstrip("/") + "/models/status", headers=self.server.auth_cache.auth_headers(endpoint))
+                    probe_deadline = min(plan.deadline_at_monotonic, time.monotonic() + 5.0)
+                    with _local_http_opener().open(req, timeout=min(5.0, remaining)) as response:
+                        status = json.loads(_read_local_response(response, probe_deadline, limit=65536))
+                    if not any(model.get("id") == record["route_model"] and model.get("loaded") is True and model.get("is_loading") is not True for model in status.get("models", []) if isinstance(model, dict)):
+                        self.server.store.update_model_payload(record["id"], healthy=False, loaded=False, state="cold")
+                        return GateDecision(False, "not_ready")
+                    self.server.store.update_model_payload(record["id"], healthy=True, loaded=True, state="ready", error=None)
+                except Exception:
+                    return GateDecision(False, "not_ready")
+            # Local primary readiness is determined by the completion attempt;
+            # cached discovery health cannot make a recovered lane unreachable.
+            if not local_only and not bool(record.get("healthy", True)):
                 return GateDecision(False, "not_ready")
             if not endpoint or str(endpoint.kind).lower() != "openai":
                 return GateDecision(False, "capability_unsupported")
@@ -1965,6 +2061,10 @@ class LMOHandler(BaseHTTPRequestHandler):
                 alias,
                 self.server.config.concurrency_floor,
             )
+            if local_only and context.target != alias.target:
+                # The primary alias's capacity must not widen the destination
+                # lane (Qwen has one request slot, even though DeepSeek has six).
+                max_concurrent = max(1, min(max_concurrent, self._policy_for(record).max_concurrent_requests))
             request_id = f"{context.trace_id}:{context.ordinal}"
             fairness_payload = {
                 "request_id": request_id,
@@ -2011,12 +2111,15 @@ class LMOHandler(BaseHTTPRequestHandler):
                 )
             attempt_ok = False
             attempt_error: str | None = None
-            upstream_body = self._prepare_upstream_body(dict(body), record, endpoint)
+            attempt_body = dict(body)
+            if "max_completion_tokens" not in attempt_body:
+                attempt_body, _warnings = _apply_policy_token_defaults(attempt_body, record, self._policy_for(record))
+            upstream_body = self._prepare_upstream_body(attempt_body, record, endpoint)
             headers = {"Content-Type": "application/json"}
             headers.update(self.server.auth_cache.auth_headers(endpoint))
             headers["X-Citadel-Trace-Id"] = context.trace_id
             headers["X-Citadel-Attempt-Id"] = f"{context.trace_id}:{context.ordinal}"
-            url = record["endpoint"].rstrip("/") + "/chat/completions"
+            url = (endpoint.base_url if local_only else record["endpoint"]).rstrip("/") + "/chat/completions"
             req = urllib.request.Request(
                 url,
                 data=json.dumps(upstream_body).encode(),
@@ -2024,13 +2127,24 @@ class LMOHandler(BaseHTTPRequestHandler):
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(
+                # Local lanes cannot redirect a request (or use an ambient
+                # HTTP proxy) to a cloud endpoint after admission.
+                open_request = _local_http_opener().open if local_only else urllib.request.urlopen
+                with open_request(
                     req,
+                    # Timeout replay is prohibited: reserving half for a
+                    # fallback that cannot run would only truncate healthy work.
                     timeout=context.timeout_seconds or self.server.proxy_timeout,
                 ) as response:
-                    raw = response.read()
+                    if local_only:
+                        raw = _read_local_response(response, plan.deadline_at_monotonic)
+                    else:
+                        raw = response.read()
                     payload = json.loads(raw.decode("utf-8", "ignore") or "{}")
-                if not isinstance(payload, dict):
+                if not isinstance(payload, dict) or (local_only and not (
+                    isinstance(payload.get("choices"), list) and payload["choices"]
+                    and all(isinstance(c, dict) and isinstance(c.get("message"), dict) for c in payload["choices"])
+                )):
                     attempt_error = "malformed_response"
                     return AttemptResult(
                         failure=FailureClass(
@@ -2041,6 +2155,8 @@ class LMOHandler(BaseHTTPRequestHandler):
                         status_code=502,
                     )
                 attempt_ok = True
+                if local_only:
+                    self.server.store.update_model_payload(record["id"], healthy=True, loaded=True, error=None)
                 return AttemptResult(response=payload, status_code=200)
             except urllib.error.HTTPError as exc:
                 try:
@@ -2127,7 +2243,45 @@ class LMOHandler(BaseHTTPRequestHandler):
             "error_type": None if result.success else (result.final_reason or "upstream_error"),
             "latency_ms": int((time.time() - started) * 1000),
         })
+        if result.success and isinstance(result.response, dict):
+            trace["usage"] = result.response.get("usage") or {}
         self._save_trace(trace)
+        if local_only:
+            result_headers["X-Citadel-Cloud-Fallback"] = "disabled"
+            if not result.success:
+                failure_status = result.status_code if result.status_code and result.status_code >= 400 else 503
+                _json_response(self, failure_status, {"error": {
+                    "type": "citadel_local_routing_failed",
+                    "code": "local_models_unavailable",
+                    "message": "Local AI request failed: DeepSeek could not complete this request, and the Enterprise Qwen fallback did not produce a response. Fallback may be skipped when unavailable, incompatible, or unsafe to retry. No cloud fallback was used.",
+                    "trace_id": trace["trace_id"], "retryable": bool(result.failure and result.failure.safe_to_retry),
+                    "cloud_fallback_used": False,
+                    "reason": result.final_reason,
+                    "routing": dict(result.trace),
+                }}, headers=result_headers)
+                return
+            if isinstance(result.response, dict):
+                result.response["citadel"] = {
+                    "fallback_used": result.final_model != alias.target,
+                    "requested_model": requested, "final_model": result.final_model,
+                    "cloud_fallback_used": False, "trace_id": trace["trace_id"],
+                    "message": "Fallback used: DeepSeek was unavailable; Enterprise Qwen 3.8 27B answered." if result.final_model != alias.target else "",
+                }
+                if downstream_stream:
+                    payload = result.response
+                    common = {"id": payload.get("id", trace["trace_id"]), "object": "chat.completion.chunk", "created": payload.get("created", int(time.time())), "model": payload.get("model"), "citadel": payload["citadel"]}
+                    choices = payload.get("choices", [])
+                    deltas = []
+                    for choice in choices:
+                        delta = dict(choice.get("message") or {})
+                        if delta.get("tool_calls"):
+                            delta["tool_calls"] = [dict(call, index=index) for index, call in enumerate(delta["tool_calls"])]
+                        chunk_choice = {"index": choice.get("index", 0), "delta": delta, "finish_reason": None}
+                        if "logprobs" in choice:
+                            chunk_choice["logprobs"] = choice["logprobs"]
+                        deltas.append(chunk_choice)
+                    _sse_response(self, [dict(common, choices=deltas), dict(common, choices=[{"index": c.get("index", 0), "delta": {}, "finish_reason": c.get("finish_reason", "stop")} for c in choices], usage=payload.get("usage", {}))], headers=result_headers)
+                    return
         if result.success and isinstance(result.response, dict):
             _json_response(self, result.status_code or 200, result.response, headers=result_headers)
             return

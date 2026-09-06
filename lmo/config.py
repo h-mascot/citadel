@@ -8,6 +8,7 @@ import os
 import re
 from types import MappingProxyType
 from typing import Any
+from urllib.parse import urlparse
 
 
 _FAILURE_DOMAIN_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
@@ -38,8 +39,12 @@ class EndpointConfig:
     # Explicit request-shape contract used by active HTTP failover. A
     # candidate is never inferred to be lossless from its endpoint kind.
     capability_profile: str | None = None
+    # Operator attestation: a loopback proxy alone does not establish locality.
+    local_inference: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.local_inference, bool):
+            raise ValueError("local_inference must be a boolean")
         if self.failure_domain is not None and (
             not isinstance(self.failure_domain, str)
             or _FAILURE_DOMAIN_PATTERN.fullmatch(self.failure_domain) is None
@@ -231,6 +236,7 @@ class FailoverPolicy:
     overall_deadline_ms: int = 60_000
     backoff: FailoverBackoff = field(default_factory=FailoverBackoff)
     ambiguous_replay: str = "never"
+    local_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -777,7 +783,7 @@ def _parse_failover(raw: Any) -> FailoverPolicy:
         raise ValueError("failover policy must be an object")
     _reject_unknown_keys(
         raw,
-        {"mode", "candidates", "max_attempts", "overall_deadline_ms", "backoff", "ambiguous_replay"},
+        {"mode", "candidates", "max_attempts", "overall_deadline_ms", "backoff", "ambiguous_replay", "local_only"},
         "failover policy",
     )
     mode = raw.get("mode")
@@ -850,6 +856,7 @@ def _parse_failover(raw: Any) -> FailoverPolicy:
         overall_deadline_ms=overall_deadline_ms,
         backoff=backoff,
         ambiguous_replay=ambiguous_replay,
+        local_only=_codex_bool(raw.get("local_only", False), "failover.local_only"),
     )
 
 
@@ -915,6 +922,13 @@ def _validate_failover_targets(
     for alias in aliases.values():
         if alias.failover is None:
             continue
+        if alias.failover.local_only:
+            if alias.failover.mode != "active" or alias.fail_closed:
+                raise ValueError(f"{alias.id}: local_only requires active protected execution and fail_closed false")
+            for target in [alias.target, *(c.target for c in alias.failover.candidates)]:
+                endpoint = targets.get(target)
+                if not is_local_inference_endpoint(endpoint):
+                    raise ValueError(f"{alias.id}: local-only target {target!r} requires an attested local OpenAI endpoint")
         _resolve_failover_target(
             alias.id, "primary", alias.target, aliases, targets
         )
@@ -933,6 +947,14 @@ def _validate_failover_targets(
                     f"{candidate.target!r} declares unsupported API(s) {names!r} "
                     f"for endpoint kind {endpoint.kind!r}"
                 )
+
+
+def is_local_inference_endpoint(endpoint: EndpointConfig | None) -> bool:
+    """Require both explicit locality attestation and a literal loopback address."""
+    if endpoint is None or endpoint.local_inference is not True or endpoint.kind != "openai":
+        return False
+    url = urlparse(endpoint.base_url)
+    return url.scheme == "http" and url.hostname in {"127.0.0.1", "::1"} and not url.username and not url.password
 
 
 def _parse_aliases(raw: Any) -> dict[str, ModelAlias]:
