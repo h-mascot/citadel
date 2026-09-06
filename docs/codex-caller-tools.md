@@ -1,0 +1,36 @@
+# Codex caller-tool bridge
+
+The Codex Chat Completions adapter supports ordinary function tools and text
+content arrays, including Hermes tool-call/result history. It requires the
+installed app-server dynamic-tool protocol (verified with Codex 0.153.3).
+
+Citadel registers caller tools with `thread/start.dynamicTools`. An exact
+declared `item/tool/call` request becomes an OpenAI `tool_calls` response only
+after the isolated app-server process stops. Citadel never executes the tool
+or sends a fabricated result to Codex. Hermes executes its own tool normally.
+
+The next HTTP request starts a fresh ephemeral thread using the caller's full
+validated JSON transcript, including roles, call IDs, arguments, and genuine
+tool results. This is stateless transcript reconstruction, not native session
+resume; there is no pending account lease or tool operation across HTTP calls.
+One tool call is returned per completion. Prior parallel calls in caller history
+must all have matching results. Accepted tool turns are not automatically retried.
+
+Both buffered and streamed Chat Completions responses preserve tool calls.
+`tool_choice: auto` and `none` are supported. Forced/required choice, strict
+function schemas, legacy functions, and image/audio content fail explicitly
+with non-retryable HTTP 400 `unsupported_capability`; they are not silently
+converted to weaker contracts. Existing account quota selection is unchanged.
+
+Environment access is disabled on thread and turn creation, and native shell,
+unified execution, multi-agent/code-mode, web, app and plugin tools are disabled.
+Native tool events still fail closed. The production profiles' effective MCP
+server lists were empty at verification; keep provider auth homes isolated and
+do not add MCP servers to these profiles without extending the containment gate.
+
+Verification: `tests/test_codex_chat_tools.py` exercises caller-tool output,
+real subprocess framing (including early requests), stream shape, history,
+unknown tools, native tool rejection, and unsupported-contract classification.
+`PYTHONPATH=. python3 scripts/smoke-astra-tools.py config/enterprise.example.json`
+runs a bounded real Astra call/result round trip, supplying only a synthetic
+receipt as the caller result. It sends no external messages or tool side effects.

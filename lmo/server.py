@@ -937,6 +937,13 @@ def _classify_upstream_exception(
     """
     # urllib wraps the underlying socket error; socket.timeout is a builtin
     # TimeoutError on 3.10+, so we test for the bases explicitly.
+    from .codex_provider import UnsupportedCapability
+    if isinstance(exc, UnsupportedCapability) and not exc.accepted:
+        return {
+            "status": 400, "error_type": "unsupported_capability", "retryable": False,
+            "retry_after_ms": 0, "upstream_status": 0,
+            "hint": "Codex supports text messages and ordinary function tools with auto/none choice; strict/forced tools and non-text content are unsupported",
+        }
     if isinstance(exc, TimeoutError) or getattr(exc, "name", "") == "timeout":
         return {
             "status": 504,

@@ -22,6 +22,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterator
 
+from .codex_chat import dynamic_tools, messages_input
+
 
 class CodexProviderError(RuntimeError):
     code = "codex_provider_error"
@@ -189,6 +191,27 @@ class CodexSubprocessTransport:
     MAX_PATH_ENTRIES = 64
     MAX_PATH_ENTRY_LENGTH = 512
     MAX_FRAME_BYTES = 4 * 1024 * 1024
+
+    _client_tool_names: frozenset[str] = frozenset()
+    _client_tool_thread: str | None = None
+
+    def set_client_tools(self, thread_id: str, names: Iterable[str]) -> None:
+        self._client_tool_thread = thread_id
+        self._client_tool_names = frozenset(names)
+
+    def _is_client_tool_message(self, message: Mapping[str, Any]) -> bool:
+        params = message.get("params")
+        if not isinstance(params, Mapping) or params.get("threadId") != self._client_tool_thread:
+            return False
+        if message.get("method") == "item/tool/call" and "id" in message:
+            item = params
+        elif message.get("method") == "item/started" and "id" not in message:
+            item = params.get("item")
+            if not isinstance(item, Mapping) or item.get("type") != "dynamicToolCall":
+                return False
+        else:
+            return False
+        return item.get("tool") in self._client_tool_names and item.get("namespace") is None
 
     def __init__(
         self,
@@ -550,6 +573,9 @@ class CodexSubprocessTransport:
                         raise ProtocolError("app-server response unavailable")
                     incoming_method = response.get("method")
                     if isinstance(incoming_method, str) and incoming_method:
+                        if self._is_client_tool_message(response):
+                            self._queue_notification(response)
+                            continue
                         if self._is_unsafe_message(response):
                             raise ToolExecutionError()
                         if "id" in response:
@@ -663,6 +689,11 @@ class CodexSubprocessTransport:
                 if not isinstance(method, str) or not method:
                     self._close_process()
                     raise ProtocolError("unexpected app-server response")
+                if self._is_client_tool_message(message):
+                    if not self._notification_matches(message, thread_id, turn_id):
+                        raise ToolExecutionError()
+                    yield message
+                    continue
                 if self._is_unsafe_message(message):
                     raise ToolExecutionError()
                 if "id" in message:
@@ -732,6 +763,14 @@ class CodexSubprocessTransport:
                 # An explicit close is also a recovery boundary when the
                 # failed child has already been reaped.
                 self._recovery_generation += 1
+
+    def stop_for_client_tool(self) -> None:
+        """Do not expose a caller tool until its isolated generation is stopped."""
+        with self._lock:
+            process = self._process
+            self.close()
+            if process is not None and process.poll() is None:
+                raise AmbiguousProviderFailure()
 
     @property
     def recovery_generation(self) -> int:
@@ -812,6 +851,18 @@ class _StreamingResponse:
             while True:
                 event = next(self._events)
                 if not isinstance(event, Mapping):
+                    continue
+                call = self.adapter._client_tool_call(event, self.thread_id, self.turn_id)
+                if call is not None:
+                    self.adapter._stop_for_client_tool(self._events)
+                    self._terminal = True
+                    self._closed = True
+                    self._release_once()
+                    return {
+                        "id": "codex-turn", "object": "chat.completion.chunk", "model": self.model,
+                        "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, **call}]}, "finish_reason": "tool_calls"}],
+                    }
+                if self.adapter._client_tool_started(event, self.thread_id, self.turn_id):
                     continue
                 if self.adapter._is_tool_event(event):
                     self._cancel_once()
@@ -928,6 +979,7 @@ class CodexProviderAdapter:
         self._initialize_event: threading.Event | None = None
         self._active_turn_lock = threading.Lock()
         self._reasoning_efforts_by_model: dict[str, frozenset[str]] = {}
+        self._client_tools: list[dict[str, Any]] = []
 
     def __repr__(self) -> str:
         return "CodexProviderAdapter(provider_kind='codex_app_server')"
@@ -1045,7 +1097,7 @@ class CodexProviderAdapter:
                 raise ProtocolError("Codex profile is unavailable")
             result = self._request(
                 "initialize",
-                {"clientInfo": {"name": "citadel", "title": "Citadel", "version": self.client_version}},
+                {"clientInfo": {"name": "citadel", "title": "Citadel", "version": self.client_version}, "capabilities": {"experimentalApi": True}},
             )
             required = ("codexHome", "platformFamily", "platformOs", "userAgent")
             if any(not isinstance(result.get(key), str) or not result[key] for key in required):
@@ -1151,14 +1203,34 @@ class CodexProviderAdapter:
         self._ensure_initialized()
         if not isinstance(model, str) or not model:
             raise ValueError("model is required")
-        response = self._request(
-            "thread/start",
-            {"model": model, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": True},
-        )
+        params: dict[str, Any] = {
+            "model": model, "allowProviderModelFallback": False,
+            "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": True,
+            "environments": [], "selectedCapabilityRoots": [],
+            "config": {"features.shell_tool": False, "features.unified_exec": False,
+                       "features.multi_agent": False, "features.code_mode": False,
+                       "features.code_mode_host": False, "features.apps": False,
+                       "features.plugins": False, "features.remote_plugin": False,
+                       "features.tool_suggest": False,
+                       "web_search": "disabled"},
+        }
+        if self._client_tools:
+            params["dynamicTools"] = self._client_tools
+            params["developerInstructions"] = (
+                "You are serving a Chat Completions caller. Input is a JSON conversation transcript. "
+                "Respect the supplied system/developer instructions and answer its latest user turn. "
+                "Assistant tool_calls and tool messages are past calls and actual caller results, not new requests. "
+                "Use only the provided dynamic functions when a new tool is needed. The caller executes them. "
+                "Do not repeat a completed call when its result already answers the request."
+            )
+        response = self._request("thread/start", params)
         thread = response.get("thread")
         thread_id = thread.get("id") if isinstance(thread, Mapping) else None
         if not isinstance(thread_id, str) or not thread_id:
             raise ProtocolError("thread identifier unavailable")
+        configure = getattr(self.transport, "set_client_tools", None)
+        if callable(configure):
+            configure(thread_id, [tool["name"] for tool in self._client_tools])
         return thread_id
 
     def start_turn(
@@ -1171,13 +1243,13 @@ class CodexProviderAdapter:
         self._ensure_initialized()
         if not isinstance(thread_id, str) or not thread_id:
             raise ValueError("thread_id is required")
-        self._reject_tools(request)
         model = request.get("model")
         reasoning_effort = self._requested_reasoning_effort(request, model)
         params: dict[str, Any] = {
             "threadId": thread_id,
             "model": model,
             "input": self._official_input(request),
+            "environments": [],
         }
         if reasoning_effort is not None:
             # Official app-server v2 names the turn override `effort`.
@@ -1221,33 +1293,10 @@ class CodexProviderAdapter:
 
     @staticmethod
     def _official_input(request: Mapping[str, Any]) -> list[dict[str, str]]:
-        raw = request.get("input")
-        if isinstance(raw, str):
-            return [{"type": "text", "text": raw}]
-        messages = request.get("messages", ())
-        if not isinstance(messages, (list, tuple)):
-            raise UnsupportedCapability("Codex input must be text messages")
-        lines: list[str] = []
-        for message in messages:
-            if not isinstance(message, Mapping):
-                raise UnsupportedCapability("Codex input must be text messages")
-            role = message.get("role")
-            content = message.get("content")
-            if not isinstance(role, str) or not isinstance(content, str):
-                raise UnsupportedCapability("Codex input must be text messages")
-            lines.append(f"{role}: {content}")
-        return [{"type": "text", "text": "\n".join(lines)}]
-
-    @staticmethod
-    def _reject_tools(request: Mapping[str, Any]) -> None:
-        if not isinstance(request, Mapping):
-            raise TypeError("request must be a mapping")
-        blocked = {"tools", "functions", "tool_choice", "tool_calls", "tool_result_messages", "tool_result_items"}
-        if any(key in request and request[key] for key in blocked):
-            raise UnsupportedCapability("Codex routes require nested tools to be disabled")
-        for item in request.get("input", ()) if isinstance(request.get("input", ()), (list, tuple)) else ():
-            if isinstance(item, Mapping) and str(item.get("type", "")).lower() in {"tool", "function_call", "function_call_output"}:
-                raise UnsupportedCapability("Codex routes require tool-free input")
+        try:
+            return messages_input(request)
+        except (ValueError, TypeError):
+            raise UnsupportedCapability() from None
 
     @staticmethod
     def _delta(event: Mapping[str, Any]) -> str | None:
@@ -1263,6 +1312,8 @@ class CodexProviderAdapter:
 
     @staticmethod
     def _is_tool_event(event: Mapping[str, Any]) -> bool:
+        if CodexSubprocessTransport._is_unsafe_message(event):
+            return True
         kind = _event_type(event).lower()
         normalized = re.sub(r"[^a-z0-9]", "", kind)
         if any(
@@ -1334,12 +1385,17 @@ class CodexProviderAdapter:
     def chat_completions(self, request: Mapping[str, Any], *, stream: bool = False) -> Any:
         if not self.containment_verified:
             raise UnsupportedCapability("Codex tool containment is not verified")
-        self._reject_tools(request)
+        try:
+            tools = dynamic_tools(request)
+            self._official_input(request)
+        except (ValueError, TypeError):
+            raise UnsupportedCapability() from None
         self._ensure_initialized()
         if not self._active_turn_lock.acquire(blocking=False):
             raise CodexProviderError("provider operation failed")
         model = request.get("model", "")
         try:
+            self._client_tools = tools
             self._requested_reasoning_effort(request, model)
             thread_id = self.create_thread(model, request.get("messages", ()))
             turn = self.start_turn(thread_id, request)
@@ -1362,6 +1418,53 @@ class CodexProviderAdapter:
             return self._buffer_response(events, model=model, thread_id=thread_id, turn_id=turn_id)
         finally:
             self._active_turn_lock.release()
+
+    def _client_tool_started(self, event: Mapping[str, Any], thread_id: str, turn_id: str) -> bool:
+        params = _nested_params(event)
+        item = params.get("item")
+        return (
+            event.get("method") == "item/started" and isinstance(item, Mapping)
+            and item.get("type") == "dynamicToolCall" and item.get("namespace") is None
+            and item.get("tool") in {tool["name"] for tool in self._client_tools}
+            and params.get("threadId") == thread_id and params.get("turnId") == turn_id
+        )
+
+    def _client_tool_call(self, event: Mapping[str, Any], thread_id: str, turn_id: str) -> dict[str, Any] | None:
+        if event.get("method") != "item/tool/call":
+            return None
+        params = _nested_params(event)
+        call_id = params.get("callId")
+        arguments = params.get("arguments")
+        if (
+            "id" not in event or params.get("threadId") != thread_id or params.get("turnId") != turn_id
+            or params.get("namespace") is not None
+            or params.get("tool") not in {tool["name"] for tool in self._client_tools}
+            or not isinstance(call_id, str) or not call_id or len(call_id) > 256
+            or not isinstance(arguments, dict)
+        ):
+            raise ToolExecutionError()
+        try:
+            encoded = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        except (ValueError, TypeError):
+            raise ToolExecutionError() from None
+        return {"id": call_id, "type": "function", "function": {"name": params["tool"], "arguments": encoded}}
+
+    def _stop_for_client_tool(self, events: Any) -> None:
+        # End the pending generation, not the tool: no execution or fabricated
+        # tool response occurs here. Next HTTP request reconstructs caller history.
+        closer = getattr(events, "close", None)
+        if callable(closer):
+            closer()
+        stopper = getattr(self.transport, "stop_for_client_tool", None)
+        if callable(stopper):
+            stopper()
+        else:
+            self.transport.close()
+        with self._initialize_lock:
+            self._initialized = False
+            self._initialization_error = None
+            self._initialization_attempts = 0
+            self._initialization_recovery_token = self._recovery_token()
 
     def _stream_response(
         self,
@@ -1395,6 +1498,15 @@ class CodexProviderAdapter:
         try:
             for event in events:
                 if isinstance(event, Mapping):
+                    call = self._client_tool_call(event, thread_id, turn_id)
+                    if call is not None:
+                        self._stop_for_client_tool(events)
+                        return {
+                            "id": "codex-turn", "object": "chat.completion", "model": model,
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(content) or None, "tool_calls": [call]}, "finish_reason": "tool_calls"}],
+                        }
+                    if self._client_tool_started(event, thread_id, turn_id):
+                        continue
                     if self._is_tool_event(event):
                         raise ToolExecutionError()
                     failure = _classify_turn_failure(event)
