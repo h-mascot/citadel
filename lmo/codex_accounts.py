@@ -262,7 +262,7 @@ class AccountPool:
             return False
         return True
 
-    def _eligible_profile(self, profile: AccountProfile, now: float) -> bool:
+    def _eligible_profile(self, profile: AccountProfile, now: float, *, ignore_capacity: bool = False) -> bool:
         """Check every model-independent eligibility invariant.
 
         Selection and reservation share this predicate under ``_lock``. The
@@ -273,7 +273,7 @@ class AccountPool:
             return False
         if profile.state is not AccountState.HEALTHY:
             return False
-        if not profile.tools_disabled or profile.active_turns >= profile.max_concurrent_turns:
+        if not profile.tools_disabled or (not ignore_capacity and profile.active_turns >= profile.max_concurrent_turns):
             return False
         if profile.quota.limited or profile.stale:
             return False
@@ -500,6 +500,12 @@ class AccountPool:
                 for profile in candidates
                 if profile.state is AccountState.RATE_LIMITED or profile.quota.limited
             )
+            if any(
+                self._eligible_profile(profile, time.monotonic(), ignore_capacity=True)
+                and profile.active_turns >= profile.max_concurrent_turns
+                for profile in candidates
+            ):
+                return ExhaustionStatus(429, "accounts_busy")
             if candidates and len(rate_limited) == len(candidates):
                 resets = [
                     profile.quota.reset_at

@@ -22,6 +22,12 @@ function schemas, legacy functions, and image/audio content fail explicitly
 with non-retryable HTTP 400 `unsupported_capability`; they are not silently
 converted to weaker contracts. Existing account quota selection is unchanged.
 
+When all otherwise-eligible accounts are occupied, requests wait up to 30
+seconds for capacity before any turn is started. They then return retryable
+429 `accounts_busy` if still saturated. Quota exhaustion keeps its separate
+429 classification and reset hint; other account unavailability remains 503.
+No active generation is replayed and no depleted account is used to bypass quota.
+
 Environment access is disabled on thread and turn creation, and native shell,
 unified execution, multi-agent/code-mode, web, app and plugin tools are disabled.
 Native tool events still fail closed. The production profiles' effective MCP

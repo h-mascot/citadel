@@ -14,7 +14,7 @@ from typing import Any, Callable
 import time
 import uuid
 
-from .codex_accounts import AccountFailure, AccountPool, AccountProfile, AccountState, QuotaSnapshot
+from .codex_accounts import AccountFailure, AccountPool, AccountProfile, AccountState, ExhaustionStatus, QuotaSnapshot
 from .codex_provider import CodexProviderAdapter, CodexProviderError, CodexSubprocessTransport
 from .codex_supervisor import CodexProfileSupervisor
 from .config import CodexProviderConfig
@@ -22,6 +22,14 @@ from .config import CodexProviderConfig
 
 class CodexRuntimeError(RuntimeError):
     """Base class for bounded runtime composition failures."""
+
+
+class CodexAccountUnavailable(CodexRuntimeError):
+    """Sanitized pool exhaustion, preserving its public HTTP/retry contract."""
+
+    def __init__(self, status: ExhaustionStatus) -> None:
+        super().__init__(status.reason)
+        self.status = status
 
 
 class UnsupportedCodexTransport(CodexRuntimeError, ValueError):
@@ -113,6 +121,8 @@ class _LeasedStream:
 class PooledCodexAdapter:
     """Select one entitled account for a configured canonical Codex model."""
 
+    CAPACITY_WAIT_SECONDS = 30.0
+
     provider_kind = "codex_app_server"
     uses_api_key = False
     MAX_SELECTION_ATTEMPTS = 64
@@ -175,6 +185,7 @@ class PooledCodexAdapter:
         request: Mapping[str, Any],
         trace_id: str,
         *,
+        capacity_deadline: float,
         exclude_profile_id: str | None = None,
         stream: bool = True,
     ) -> tuple[Any, Any, str]:
@@ -185,9 +196,25 @@ class PooledCodexAdapter:
                 refresh=self._refresh,
                 exclude_profile_id=exclude_profile_id,
             )
-            if selection is None:
+            while selection is None:
                 status = self.pool.exhaustion_status(self.route.upstream_model)
-                raise CodexRuntimeError(status.reason)
+                remaining = capacity_deadline - time.monotonic()
+                if status.reason != "accounts_busy" or remaining <= 0:
+                    raise CodexAccountUnavailable(status)
+                # Wait only before a turn is accepted. Never replay a started
+                # generation or occupy an account lease while waiting for one.
+                time.sleep(min(0.1, remaining))
+                if time.monotonic() >= capacity_deadline:
+                    raise CodexAccountUnavailable(status)
+                selection = self.pool.select(
+                    # Discovery can block on the active profile's transport.
+                    # Poll cached eligibility only; do not turn a bounded wait
+                    # into a synchronous metadata operation behind that turn.
+                    self.route.upstream_model, trace_id,
+                    exclude_profile_id=exclude_profile_id,
+                )
+                if time.monotonic() >= capacity_deadline:
+                    raise CodexAccountUnavailable(status)
             try:
                 lease = self.pool.lease(selection)
             except RuntimeError:
@@ -220,7 +247,7 @@ class PooledCodexAdapter:
                 raise
             return response, lease, selection.profile_id
         status = self.pool.exhaustion_status(self.route.upstream_model)
-        raise CodexRuntimeError(status.reason)
+        raise CodexAccountUnavailable(status)
 
     def _retry_stream(
         self,
@@ -228,29 +255,32 @@ class PooledCodexAdapter:
         trace_id: str,
         error: CodexProviderError,
         failed_profile_id: str | None,
+        *,
+        capacity_deadline: float,
     ) -> tuple[Any, Any, str]:
         if failed_profile_id is None:
             raise CodexRuntimeError("stream failover account unavailable")
         self.pool.record_failure(failed_profile_id, self._account_failure(error))
-        return self._open_stream(request, trace_id, exclude_profile_id=failed_profile_id)
+        return self._open_stream(request, trace_id, capacity_deadline=capacity_deadline, exclude_profile_id=failed_profile_id)
 
     def chat_completions(self, request: Mapping[str, Any], *, stream: bool = False) -> Any:
         for profile in self.pool.profiles:
             if profile.last_refresh is None or profile.stale:
                 self.pool.refresh(profile.profile_id, self._refresh)
         trace_id = str(request.get("_citadel_trace_id") or uuid.uuid4())
+        capacity_deadline = time.monotonic() + self.CAPACITY_WAIT_SECONDS
         if stream:
-            response, lease, profile_id = self._open_stream(request, trace_id)
+            response, lease, profile_id = self._open_stream(request, trace_id, capacity_deadline=capacity_deadline)
             return _LeasedStream(
                 response,
                 lease,
                 profile_id=profile_id,
                 retry_factory=lambda error, failed_profile_id: self._retry_stream(
-                    request, trace_id, error, failed_profile_id
+                    request, trace_id, error, failed_profile_id, capacity_deadline=capacity_deadline
                 ),
             )
         while True:
-            response, lease, profile_id = self._open_stream(request, trace_id, stream=False)
+            response, lease, profile_id = self._open_stream(request, trace_id, capacity_deadline=capacity_deadline, stream=False)
             try:
                 lease.release()
             except Exception:

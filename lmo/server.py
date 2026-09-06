@@ -938,6 +938,14 @@ def _classify_upstream_exception(
     # urllib wraps the underlying socket error; socket.timeout is a builtin
     # TimeoutError on 3.10+, so we test for the bases explicitly.
     from .codex_provider import UnsupportedCapability
+    from .codex_runtime import CodexAccountUnavailable
+    if isinstance(exc, CodexAccountUnavailable):
+        return {
+            "status": exc.status.status_code, "error_type": exc.status.reason,
+            "retryable": True, "retry_after_ms": min(86400, exc.status.retry_after or 2) * 1000,
+            "upstream_status": 0,
+            "hint": "Codex accounts are busy; retry this model after the indicated delay" if exc.status.reason == "accounts_busy" else "No eligible Codex account is available; check account quota and authentication",
+        }
     if isinstance(exc, UnsupportedCapability) and not exc.accepted:
         return {
             "status": 400, "error_type": "unsupported_capability", "retryable": False,
