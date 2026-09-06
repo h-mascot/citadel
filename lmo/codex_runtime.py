@@ -136,11 +136,15 @@ class PooledCodexAdapter:
         resource = self.resources.get(profile.profile_id)
         if resource is None:
             return {"state": AccountState.UNAVAILABLE}
-        state = resource.adapter.read_account_state()
+        snapshot = getattr(resource.adapter, "read_profile_metadata", None)
+        if callable(snapshot):
+            state, entitled, limits = snapshot(reset_transport=profile.state is AccountState.UNAVAILABLE)
+        else:
+            state = resource.adapter.read_account_state()
+            entitled = resource.adapter.discover_entitlements()
+            limits = resource.adapter.read_limits()
         if not state.authenticated:
             return {"state": AccountState.ENROLLMENT_REQUIRED, "entitled_models": ()}
-        entitled = resource.adapter.discover_entitlements()
-        limits = resource.adapter.read_limits()
         quota = QuotaSnapshot(
             remaining_fraction=limits.remaining_fraction,
             reset_at=limits.reset_at,
@@ -264,9 +268,6 @@ class PooledCodexAdapter:
         return self._open_stream(request, trace_id, capacity_deadline=capacity_deadline, exclude_profile_id=failed_profile_id)
 
     def chat_completions(self, request: Mapping[str, Any], *, stream: bool = False) -> Any:
-        for profile in self.pool.profiles:
-            if profile.last_refresh is None or profile.stale:
-                self.pool.refresh(profile.profile_id, self._refresh)
         trace_id = str(request.get("_citadel_trace_id") or uuid.uuid4())
         capacity_deadline = time.monotonic() + self.CAPACITY_WAIT_SECONDS
         if stream:

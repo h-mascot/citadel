@@ -12,9 +12,13 @@ from enum import Enum
 import hashlib
 import hmac
 import math
+import logging
 import threading
 import time
 from typing import Any, Iterator
+
+
+logger = logging.getLogger(__name__)
 
 
 class AccountState(str, Enum):
@@ -227,6 +231,7 @@ class AccountPool:
         self._lock = threading.RLock()
         self._refreshing: dict[str, threading.Event] = {}
         self.refresh_count = 0
+        self._refresh_retry_at: dict[str, float] = {}
         for profile in profiles:
             self.register(profile)
 
@@ -269,6 +274,8 @@ class AccountPool:
         reservation path uses it for legacy profile-only leases, while a
         model-bearing ``AccountSelection`` additionally checks entitlement.
         """
+        if profile.profile_id in self._refreshing:
+            return False
         if not profile.enabled or profile.authorization_group != self.authorization_group:
             return False
         if profile.state is not AccountState.HEALTHY:
@@ -288,6 +295,24 @@ class AccountPool:
         with self._lock:
             return tuple(profile for profile in self._profiles.values() if self._eligible(profile, model, current))
 
+    def _refresh_due(self, profile: AccountProfile, now: float) -> bool:
+        # Never send metadata RPCs through the transport of an active turn.
+        # Tool completion can replace that transport before a waiting RPC runs.
+        if not profile.enabled or profile.active_turns:
+            return False
+        if now < self._refresh_retry_at.get(profile.profile_id, 0.0):
+            return False
+        if profile.state in {AccountState.UNAVAILABLE, AccountState.RATE_LIMITED,
+                             AccountState.CAPACITY_EXHAUSTED, AccountState.COOLDOWN}:
+            return True
+        if profile.state is not AccountState.HEALTHY:
+            return False
+        return (
+            profile.last_refresh is None or profile.stale
+            or (self.state_ttl_seconds > 0
+                and now - profile.last_refresh > self.state_ttl_seconds)
+        )
+
     def select(
         self,
         model: str,
@@ -301,25 +326,18 @@ class AccountPool:
             trace_id = "unknown"
         current = time.monotonic() if now is None else float(now)
         eligible = self.eligible(model, now=current)
+        if exclude_profile_id is not None:
+            eligible = tuple(p for p in eligible if p.profile_id != exclude_profile_id)
         if not eligible and callable(refresh):
             with self._lock:
                 stale = tuple(
                     profile.profile_id
                     for profile in self._profiles.values()
-                    if profile.enabled
-                    and profile.state is AccountState.HEALTHY
-                    and (
-                        profile.last_refresh is None
-                        or profile.stale
-                        or (
-                            self.state_ttl_seconds > 0
-                            and profile.last_refresh is not None
-                            and current - profile.last_refresh > self.state_ttl_seconds
-                        )
-                    )
+                    if profile.profile_id != exclude_profile_id
+                    and self._refresh_due(profile, current)
                 )
             for profile_id in stale:
-                self.refresh(profile_id, refresh)
+                self.refresh(profile_id, refresh, only_if_due=True)
         eligible = self.eligible(model, now=current)
         if exclude_profile_id is not None:
             eligible = tuple(profile for profile in eligible if profile.profile_id != exclude_profile_id)
@@ -411,6 +429,9 @@ class AccountPool:
         failure = AccountFailure(failure)
         with self._lock:
             profile = self._profiles[profile_id]
+            if failure in {AccountFailure.UNAVAILABLE, AccountFailure.RATE_LIMITED,
+                           AccountFailure.USAGE_LIMIT, AccountFailure.CAPACITY_EXHAUSTED}:
+                self._refresh_retry_at[profile_id] = time.monotonic() + 5.0
             if failure in {AccountFailure.REVOKED, AccountFailure.INVALID}:
                 profile.state = AccountState.AUTH_ERROR
             elif failure in {AccountFailure.RATE_LIMITED, AccountFailure.USAGE_LIMIT}:
@@ -422,14 +443,19 @@ class AccountPool:
             elif failure is AccountFailure.SUCCESS:
                 profile.state = AccountState.HEALTHY
 
-    def refresh(self, profile_id: str, callback: Any) -> bool:
+    def refresh(self, profile_id: str, callback: Any, *, only_if_due: bool = False) -> bool:
         if not callable(callback):
             raise TypeError("refresh callback must be callable")
         with self._lock:
             if profile_id not in self._profiles:
                 return False
+            profile = self._profiles[profile_id]
+            if profile.active_turns:
+                return False
             event = self._refreshing.get(profile_id)
             if event is None:
+                if only_if_due and not self._refresh_due(profile, time.monotonic()):
+                    return False
                 event = threading.Event()
                 self._refreshing[profile_id] = event
                 owner = True
@@ -444,8 +470,10 @@ class AccountPool:
             with self._lock:
                 self.refresh_count += 1
             return True
-        except Exception:
+        except Exception as error:
             self.record_failure(profile_id, AccountFailure.UNAVAILABLE)
+            logger.warning("Codex account metadata refresh failed: account=%s error_type=%s; retry in 5s",
+                           self.get(profile_id).account_hash, type(error).__name__)
             return False
         finally:
             with self._lock:
@@ -465,6 +493,7 @@ class AccountPool:
                 profile.entitled_models = frozenset(item for item in entitled if isinstance(item, str))
             profile.last_refresh = time.monotonic()
             profile.stale = False
+            self._refresh_retry_at.pop(profile_id, None)
             if "quota" in result and isinstance(result["quota"], QuotaSnapshot):
                 profile.quota = result["quota"]
 

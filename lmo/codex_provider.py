@@ -1132,6 +1132,20 @@ class CodexProviderAdapter:
             raise error
         return True
 
+    def read_profile_metadata(self, *, reset_transport: bool = False) -> tuple[ProviderState, tuple[str, ...], ProviderState]:
+        """Read account metadata without overlapping a turn in any shared pool."""
+        if not self._active_turn_lock.acquire(blocking=False):
+            raise ProtocolError("app-server metadata busy")
+        try:
+            if reset_transport:
+                self._close_transport(reset_initialization=True)
+            state = self.read_account_state()
+            if not state.authenticated:
+                return state, (), state
+            return state, self.discover_entitlements(), self.read_limits()
+        finally:
+            self._active_turn_lock.release()
+
     def read_account_state(self) -> ProviderState:
         self._ensure_initialized()
         # account/read is a schema request whose params member is required
@@ -1390,11 +1404,11 @@ class CodexProviderAdapter:
             self._official_input(request)
         except (ValueError, TypeError):
             raise UnsupportedCapability() from None
-        self._ensure_initialized()
         if not self._active_turn_lock.acquire(blocking=False):
             raise CodexProviderError("provider operation failed")
         model = request.get("model", "")
         try:
+            self._ensure_initialized()
             self._client_tools = tools
             self._requested_reasoning_effort(request, model)
             thread_id = self.create_thread(model, request.get("messages", ()))

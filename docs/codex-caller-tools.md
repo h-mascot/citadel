@@ -40,3 +40,21 @@ unknown tools, native tool rejection, and unsupported-contract classification.
 `PYTHONPATH=. python3 scripts/smoke-astra-tools.py config/enterprise.example.json`
 runs a bounded real Astra call/result round trip, supplying only a synthetic
 receipt as the caller result. It sends no external messages or tool side effects.
+
+## Account metadata recovery
+
+Account metadata refresh and active turns reserve the same profile exclusively.
+Expired metadata is refreshed only when that profile is idle, so a tool handoff
+cannot replace the child process underneath a metadata request.
+
+Transient unavailable, rate-limit, and capacity states become eligible for a
+fresh metadata check after a five-second backoff. An unavailable profile also
+gets a fresh transport handshake window at that recovery boundary. A successful
+check must still confirm authentication, model entitlement, and quota before
+the account can serve another turn. Disabled and authentication-error profiles
+are not automatically re-enabled.
+
+Refresh failures log only an opaque account hash and exception class. A busy
+profile whose metadata expires can still return a retryable error; the next
+request refreshes it once idle. This does not bypass quota or promise zero
+capacity errors. Regression coverage is in `tests/test_codex_account_recovery.py`.
