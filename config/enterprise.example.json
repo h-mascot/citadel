@@ -90,7 +90,8 @@
           "rebind_on_preoutput_quota": true
         }
       }
-    }
+    },
+    "bonsai2-mlx": {}
   },
   "models": {
     "openai-codex/gpt-6-astra": {
@@ -959,6 +960,38 @@
         "muse-spark-1.2"
       ],
       "static_only": true
+    },
+    {
+      "allowed_models": [
+        "bonsai2-27b-pq20"
+      ],
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18091/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "bonsai2-prism",
+      "local_inference": true,
+      "failure_domain": "local-enterprise",
+      "requires_auth": false,
+      "static_models": [
+        "bonsai2-27b-pq20"
+      ]
+    },
+    {
+      "allowed_models": [
+        "bonsai2-27b-mlx"
+      ],
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18092/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "bonsai2-mlx",
+      "local_inference": true,
+      "failure_domain": "local-enterprise",
+      "requires_auth": false,
+      "static_models": [
+        "bonsai2-27b-mlx"
+      ]
     }
   ],
   "fairness": {
@@ -1307,7 +1340,21 @@
       "max_concurrent_requests": 1,
       "target": "rapid-mlx-qwen38-uncensored/qwen38-27b-uncensored-mlx-4bit"
     },
-    "gemini38flash": "google/gemini-3.8-flash"
+    "gemini38flash": "google/gemini-3.8-flash",
+    "citadel/bonsai2-27b": {
+      "description": "Ternary Bonsai 2 27B (PQ2_0 ternary g128, Prism llama.cpp fork b10685) local lane on Enterprise port 18091; wired 2026-09-18; Apache-2.0; Qwen3.8-27B derivative at ~7.2GB.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 1,
+      "target": "bonsai2-prism/bonsai2-27b-pq20"
+    },
+    "citadel/bonsai2-27b-mlx": {
+      "description": "Bonsai 2 27B MLX 2-bit ternary (prism-ml/Ternary-Bonsai-2-27B-mlx-2bit, 8.6GB pack with FP16 vision tower; Hadamard-aware loader served via bonsai2-mlx-server.py, lease-wrapped rapidmlx pattern, venv with pinned mlx 0.32/mlx-lm 0.31.3/transformers 5.5.0) on Enterprise port 18092; wired 2026-09-18.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 1,
+      "target": "bonsai2-mlx/bonsai2-27b-mlx"
+    }
   },
   "model_roots": [
     "/Users/enterprise/models",
@@ -2934,6 +2981,47 @@
       "max_concurrent_requests": 2,
       "max_output_tokens": 131072,
       "warmup_timeout_seconds": 120
+    },
+    "bonsai2-mlx": {
+      "benchmark_eligible": true,
+      "context_window": 40000,
+      "default_max_tokens": 16000,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1800,
+      "keep_resident": false,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.bonsai2-27b-mlx",
+        "--endpoint",
+        "http://127.0.0.1:18092/v1",
+        "--model",
+        "bonsai2-27b-mlx",
+        "--port",
+        "18092",
+        "--timeout",
+        "180"
+      ],
+      "load_timeout_seconds": 240,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 32000,
+      "min_free_ram_gb": 16,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.bonsai2-27b-mlx",
+        "--endpoint",
+        "http://127.0.0.1:18092/v1",
+        "--model",
+        "bonsai2-27b-mlx",
+        "--port",
+        "18092"
+      ],
+      "unload_timeout_seconds": 60,
+      "warmup_timeout_seconds": 120
     }
   },
   "ram_gate": {
@@ -2948,7 +3036,7 @@
   "trace_enabled": true,
   "trace_payload_hashes": true,
   "trace_retention_limit": 10000,
-  "upstream_timeout_seconds": 1200,
+  "upstream_timeout_seconds": 3900,
   "_onboard_meta": [
     {
       "model_id": "MiniCPM5-2B-0822",
