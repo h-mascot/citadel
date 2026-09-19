@@ -2903,7 +2903,9 @@ class LMOHandler(BaseHTTPRequestHandler):
                     # Lyria music generation returns MP3/WAV inlineData alongside
                     # timed-lyrics text; request both modalities explicitly.
                     generation_config["responseModalities"] = ["AUDIO", "TEXT"]
-                if body.get("max_tokens") is not None:
+                if body.get("max_tokens") is not None and not is_lyria:
+                    # Token caps are meaningless for fixed-length music generation
+                    # and upstream returns HTTP 500 when maxOutputTokens is set.
                     generation_config["maxOutputTokens"] = body.get("max_tokens")
                 if body.get("temperature") is not None:
                     generation_config["temperature"] = body.get("temperature")
