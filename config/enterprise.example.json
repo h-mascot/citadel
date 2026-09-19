@@ -91,7 +91,8 @@
         }
       }
     },
-    "bonsai2-mlx": {}
+    "bonsai2-mlx": {},
+    "splash-qwen38-27b": {}
   },
   "models": {
     "openai-codex/gpt-6-astra": {
@@ -978,6 +979,24 @@
       "static_models": [
         "bonsai2-27b-mlx"
       ]
+    },
+    {
+      "name": "splash-qwen38-27b",
+      "kind": "openai",
+      "base_url": "http://127.0.0.1:8000/v1",
+      "enabled": true,
+      "auth_header": true,
+      "requires_auth": true,
+      "local_inference": true,
+      "allowed_models": [
+        "incoai/Qwen3.8-27B-Splash"
+      ],
+      "static_models": [
+        "incoai/Qwen3.8-27B-Splash"
+      ],
+      "failure_domain": "local-enterprise",
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/splash-key-json.sh",
+      "api_key_json_key": "SPLASH_API_KEY"
     }
   ],
   "fairness": {
@@ -1333,6 +1352,10 @@
       "fail_closed": true,
       "max_concurrent_requests": 1,
       "target": "bonsai2-mlx/bonsai2-27b-mlx"
+    },
+    "citadel/qwen38-27b-splash": {
+      "target": "splash-qwen38-27b/incoai/Qwen3.8-27B-Splash",
+      "description": "Qwen3.8-27B served by Inco Splash (fused Metal kernels, DFlash2 speculative drafts, 8-bit KV), local lane on Enterprise :8000; wired 2026-09-19; Apache-2.0 engine; ~44 tok/s decode measured, 256K context."
     }
   },
   "model_roots": [
@@ -3001,6 +3024,13 @@
       ],
       "unload_timeout_seconds": 60,
       "warmup_timeout_seconds": 120
+    },
+    "splash-qwen38-27b": {
+      "min_free_ram_gb": 16,
+      "max_output_tokens": 32000,
+      "context_window": 262144,
+      "idle_ttl_seconds": 1800,
+      "max_concurrent_requests": 2
     }
   },
   "ram_gate": {
