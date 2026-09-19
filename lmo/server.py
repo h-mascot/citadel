@@ -658,6 +658,25 @@ def _extract_google_text(payload: dict[str, Any]) -> str:
     return "".join(texts)
 
 
+def _extract_google_audio(payload: dict[str, Any]) -> dict[str, str] | None:
+    """Return an OpenAI-style audio object from Gemini inlineData parts, if any."""
+    inline = None
+    for cand in payload.get("candidates") or []:
+        content = cand.get("content") if isinstance(cand, dict) else None
+        for part in (content or {}).get("parts") or []:
+            data = part.get("inlineData") or part.get("inline_data")
+            if isinstance(data, dict) and data.get("data"):
+                inline = data
+    if not inline:
+        return None
+    mime = str(inline.get("mimeType") or "audio/mpeg")
+    return {
+        "id": f"citadel-audio-{int(time.time() * 1000)}",
+        "format": "wav" if "wav" in mime else "mp3",
+        "b64_json": str(inline["data"]),
+    }
+
+
 def _extract_anthropic_text(payload: dict[str, Any]) -> str:
     texts: list[str] = []
     for part in payload.get("content") or []:
@@ -2879,6 +2898,11 @@ class LMOHandler(BaseHTTPRequestHandler):
                 if system_parts:
                     upstream_body["systemInstruction"] = {"parts": system_parts}
                 generation_config: dict[str, Any] = {}
+                is_lyria = str(record["route_model"]).startswith("lyria-")
+                if is_lyria:
+                    # Lyria music generation returns MP3/WAV inlineData alongside
+                    # timed-lyrics text; request both modalities explicitly.
+                    generation_config["responseModalities"] = ["AUDIO", "TEXT"]
                 if body.get("max_tokens") is not None:
                     generation_config["maxOutputTokens"] = body.get("max_tokens")
                 if body.get("temperature") is not None:
@@ -2903,6 +2927,10 @@ class LMOHandler(BaseHTTPRequestHandler):
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 ok = True
                 response_obj = _openai_chat_response(record, _extract_google_text(payload), payload.get("usageMetadata") or {})
+                if is_lyria:
+                    audio_part = _extract_google_audio(payload)
+                    if audio_part:
+                        response_obj["choices"][0]["message"]["audio"] = audio_part
                 trace.update({"status": 200, "usage": response_obj.get("usage") or {}, **self._trace_response_hash(response_obj)})
                 response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                 if token_warnings:

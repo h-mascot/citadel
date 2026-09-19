@@ -2394,7 +2394,6 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
     def test_enterprise_local_launchagent_policies_are_reaper_eligible(self):
         cfg = load_config(Path(__file__).resolve().parents[1] / "config" / "enterprise.example.json")
         expected = {
-            "daystrom-dspark": ("ai.enterprise.citadel.daystrom-dspark-tunnel", "18888"),
             "dflash2-qwen38/Qwen3.8-27B-4bit": ("ai.enterprise.dflash2-qwen38", "18085"),
             "kokoro-local": ("com.kokoro-voice-server", "8000"),
             "llama-qwen38/qwen38-27b-ad-iq2s": ("ai.enterprise.llama-qwen38-iq2s", "18090"),

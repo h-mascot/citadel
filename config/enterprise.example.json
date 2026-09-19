@@ -1,4 +1,25 @@
 {
+  "_onboard_meta": [
+    {
+      "endpoint": "modelbest",
+      "endpoint_base_url": "https://api.modelbest.cn/v1",
+      "endpoint_kind": "openai",
+      "model_id": "MiniCPM5-2B-0822",
+      "phase_summary": {
+        "A_reachability": "ok",
+        "B_reasoning": "ok",
+        "C_window": "skipped",
+        "D_modalities": "partial",
+        "E_pricing": "skipped"
+      },
+      "recommended_reasoning_dials": [
+        "openai_chat_reasoning_effort",
+        "xai_thought_level"
+      ],
+      "synthesised_by": "citadel model onboard",
+      "vendor_pricing_url": null
+    }
+  ],
   "aliases": {
     "citadel/astra": {
       "description": "GPT-6 Astra through the isolated Citadel Codex account pool.",
@@ -7,19 +28,6 @@
       "max_concurrent_requests": 2,
       "target": "openai-codex/gpt-6-astra"
     },
-    "citadel/opus5": {
-      "description": "Direct Anthropic Claude Opus 5 through Citadel.",
-      "expose": true,
-      "max_concurrent_requests": 10,
-      "target": "anthropic/claude-opus-5"
-    },
-    "daystrom/glm53-exl3": {
-      "description": "Benchmark-only GLM-5.3-Flash EXL3-TR3 4bpw + incoai DFlash2 on Daystrom 2x DGX Spark; pinned Mia-AiLab rev 024db9f7e9871e8efdf21538ba55af7442be3cd5 and incoai rev 7d74cdd881ed7e32c31175984a67823127b66cfe; hidden from broad catalog.",
-      "expose": false,
-      "fail_closed": true,
-      "max_concurrent_requests": 1,
-      "target": "daystrom-dspark/GLM-5.3-Flash-EXL3"
-    },
     "citadel/luna": {
       "description": "GPT-5.6 Luna through the isolated Citadel Codex account pool.",
       "expose": true,
@@ -27,91 +35,25 @@
       "max_concurrent_requests": 2,
       "target": "openai-codex/gpt-5.6-luna"
     },
+    "citadel/opus5": {
+      "description": "Direct Anthropic Claude Opus 5 through Citadel.",
+      "expose": true,
+      "max_concurrent_requests": 10,
+      "target": "anthropic/claude-opus-5"
+    },
     "citadel/sol": {
       "description": "GPT-5.6 Sol through the isolated Citadel Codex account pool.",
       "expose": true,
       "fail_closed": true,
       "max_concurrent_requests": 2,
       "target": "openai-codex/gpt-5.6-sol"
-    }
-  },
-  "codex_authorization_groups": [
-    "henry-codex"
-  ],
-  "proxy_api_key_env": "CITADEL_PROXY_API_KEY",
-  "http_failover_active_enabled": true,
-  "providers": {
-    "openai-codex": {
-      "kind": "codex_app_server",
-      "enabled": true,
-      "profiles": {
-        "personal": {
-          "enabled": true,
-          "containment_verified": true,
-          "authorization_group": "henry-codex",
-          "auth_home": "/Users/enterprise/.citadel/codex-accounts/luna",
-          "priority": 100,
-          "max_concurrent_turns": 1,
-          "transport": {
-            "kind": "stdio",
-            "argv": [
-              "/Users/enterprise/.local/bin/codex",
-              "app-server"
-            ],
-            "cwd": "/Users/enterprise/.citadel/codex-runtime/personal"
-          }
-        },
-        "herald": {
-          "enabled": true,
-          "containment_verified": true,
-          "authorization_group": "henry-codex",
-          "auth_home": "/Users/enterprise/.citadel/codex-accounts/herald",
-          "priority": 200,
-          "max_concurrent_turns": 1,
-          "transport": {
-            "kind": "stdio",
-            "argv": [
-              "/Users/enterprise/.local/bin/codex",
-              "app-server"
-            ],
-            "cwd": "/Users/enterprise/.citadel/codex-runtime/herald"
-          }
-        }
-      },
-      "account_pools": {
-        "henry-codex": {
-          "enabled": true,
-          "authorization_group": "henry-codex",
-          "profiles": [
-            "personal",
-            "herald"
-          ],
-          "affinity_ttl_seconds": 86400,
-          "rebind_on_preoutput_quota": true
-        }
-      }
     },
-    "bonsai2-mlx": {},
-    "splash-qwen38-27b": {}
-  },
-  "models": {
-    "openai-codex/gpt-6-astra": {
-      "provider": "openai-codex",
-      "upstream_model": "gpt-6-astra",
-      "account_pool": "henry-codex",
-      "failure_domain": "openai-codex-service"
-    },
-    "openai-codex/gpt-5.6-luna": {
-      "provider": "openai-codex",
-      "upstream_model": "gpt-5.6-luna",
-      "account_pool": "henry-codex",
-      "failure_domain": "openai-codex-service"
-    },
-    "openai-codex/gpt-5.6-sol": {
-      "provider": "openai-codex",
-      "upstream_model": "gpt-5.6-sol",
-      "account_pool": "henry-codex",
-      "failure_domain": "openai-codex-service"
+    "daystrom/glm53-exl3": {
+      "description": "Benchmark-only GLM-5.3-Flash EXL3-TR3 4bpw + incoai DFlash2 on Daystrom 2x DGX Spark; pinned Mia-AiLab rev 024db9f7e9871e8efdf21538ba55af7442be3cd5 and incoai rev 7d74cdd881ed7e32c31175984a67823127b66cfe; hidden from broad catalog.",
+      "expose": false,
+      "fail_closed": true,
+      "max_concurrent_requests": 1,
+      "target": "daystrom-dspark/GLM-5.3-Flash-EXL3"
     }
   },
   "canaries": [
@@ -155,6 +97,9 @@
     }
   ],
   "canary_interval_seconds": 0,
+  "codex_authorization_groups": [
+    "henry-codex"
+  ],
   "concurrency_floor": 1,
   "endpoints": [
     {
@@ -390,7 +335,10 @@
         "gemini-3.7-flash",
         "gemini-3.8-flash",
         "gemini-3.1-flash-tts-preview",
-        "gemini-3.5-transcribe"
+        "gemini-3.5-transcribe",
+        "lyria-3.5",
+        "lyria-3-clip-preview",
+        "lyria-3-pro-preview"
       ],
       "static_only": true
     },
@@ -688,13 +636,13 @@
       ],
       "auth_header": false,
       "base_url": "http://127.0.0.1:18888/v1",
+      "capability_profile": "exact_passthrough",
       "enabled": true,
+      "failure_domain": "local-daystrom",
       "kind": "openai",
+      "local_inference": true,
       "max_concurrent_requests": 6,
       "name": "daystrom-dspark-ablit",
-      "local_inference": true,
-      "failure_domain": "local-daystrom",
-      "capability_profile": "exact_passthrough",
       "requires_auth": false,
       "static_models": [
         "deepseek-v4-flash-vision-exp-ablit",
@@ -799,12 +747,12 @@
       ],
       "auth_header": false,
       "base_url": "http://127.0.0.1:18085/v1",
-      "enabled": true,
-      "kind": "openai",
-      "name": "dflash2-qwen38",
-      "local_inference": true,
-      "failure_domain": "local-enterprise",
       "capability_profile": "exact_passthrough",
+      "enabled": true,
+      "failure_domain": "local-enterprise",
+      "kind": "openai",
+      "local_inference": true,
+      "name": "dflash2-qwen38",
       "requires_auth": false,
       "static_models": [
         "Qwen3.8-27B-4bit"
@@ -887,6 +835,9 @@
       ]
     },
     {
+      "allowed_models": [
+        "qwen38-27b-uncensored-mlx-4bit"
+      ],
       "auth_header": false,
       "base_url": "http://127.0.0.1:8027/v1",
       "enabled": true,
@@ -895,9 +846,6 @@
       "requires_auth": false,
       "static_models": [
         "qwen38-27b-uncensored-mlx-4bit"
-      ],
-      "allowed_models": [
-        "qwen38-27b-uncensored-mlx-4bit"
       ]
     },
     {
@@ -905,16 +853,16 @@
       "auth_header": true,
       "base_url": "https://api.modelbest.cn/v1",
       "enabled": true,
+      "headers": {
+        "User-Agent": "Hermes-Citadel/1.0 (OpenBMB ModelBest)"
+      },
       "kind": "openai",
       "name": "modelbest",
       "requires_auth": true,
       "static_models": [
         "MiniCPM5-2B-0822"
       ],
-      "static_only": true,
-      "headers": {
-        "User-Agent": "Hermes-Citadel/1.0 (OpenBMB ModelBest)"
-      }
+      "static_only": true
     },
     {
       "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh GOOGLE_API_KEY",
@@ -945,18 +893,18 @@
       "static_only": true
     },
     {
-      "name": "meta",
-      "kind": "openai",
-      "base_url": "https://api.meta.ai/v1",
-      "api_key_json_key": "META_API_KEY",
-      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh META_API_KEY",
-      "auth_header": true,
-      "enabled": true,
       "allowed_models": [
         "muse-spark-1.3",
         "muse-spark-1.3-contributor",
         "muse-spark-1.2"
       ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh META_API_KEY",
+      "api_key_json_key": "META_API_KEY",
+      "auth_header": true,
+      "base_url": "https://api.meta.ai/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "meta",
       "static_models": [
         "muse-spark-1.3",
         "muse-spark-1.3-contributor",
@@ -971,32 +919,32 @@
       "auth_header": false,
       "base_url": "http://127.0.0.1:18092/v1",
       "enabled": true,
-      "kind": "openai",
-      "name": "bonsai2-mlx",
-      "local_inference": true,
       "failure_domain": "local-enterprise",
+      "kind": "openai",
+      "local_inference": true,
+      "name": "bonsai2-mlx",
       "requires_auth": false,
       "static_models": [
         "bonsai2-27b-mlx"
       ]
     },
     {
-      "name": "splash-qwen38-27b",
-      "kind": "openai",
-      "base_url": "http://127.0.0.1:8000/v1",
-      "enabled": true,
-      "auth_header": true,
-      "requires_auth": true,
-      "local_inference": true,
       "allowed_models": [
         "incoai/Qwen3.8-27B-Splash"
       ],
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/splash-key-json.sh",
+      "api_key_json_key": "SPLASH_API_KEY",
+      "auth_header": true,
+      "base_url": "http://127.0.0.1:8000/v1",
+      "enabled": true,
+      "failure_domain": "local-enterprise",
+      "kind": "openai",
+      "local_inference": true,
+      "name": "splash-qwen38-27b",
+      "requires_auth": true,
       "static_models": [
         "incoai/Qwen3.8-27B-Splash"
-      ],
-      "failure_domain": "local-enterprise",
-      "api_key_command": "/Users/enterprise/Code/citadel/scripts/splash-key-json.sh",
-      "api_key_json_key": "SPLASH_API_KEY"
+      ]
     }
   ],
   "fairness": {
@@ -1029,7 +977,6 @@
   },
   "fleet_sync": {
     "backup_dir": "/Users/enterprise/.citadel/backups/fleet-sync",
-    "proxy_api_key_env": "CITADEL_PROXY_API_KEY",
     "fallback_replacements": {
       "kimi-code/kimi-for-coding": "kimi-code/kimi-k2.7-code",
       "moonshot/kimi-k2.7-code": "kimi-code/kimi-k2.7-code",
@@ -1040,6 +987,7 @@
     },
     "health_url": "http://100.104.229.62:18100/admin/status",
     "latest_receipt_path": "/Users/enterprise/.citadel/fleet-sync/latest.json",
+    "proxy_api_key_env": "CITADEL_PROXY_API_KEY",
     "proxy_base_url": "http://100.104.229.62:18100/v1",
     "targets": [
       {
@@ -1081,6 +1029,7 @@
       }
     ]
   },
+  "http_failover_active_enabled": true,
   "max_body_bytes": 16777216,
   "model_aliases": {
     "citadel/agents-a1": {
@@ -1088,6 +1037,13 @@
       "expose": false,
       "fail_closed": true,
       "target": "/Users/enterprise/models/Agents-A1-4bit"
+    },
+    "citadel/bonsai2-27b-mlx": {
+      "description": "Bonsai 2 27B MLX 2-bit ternary (prism-ml/Ternary-Bonsai-2-27B-mlx-2bit, 8.6GB pack with FP16 vision tower; Hadamard-aware loader served via bonsai2-mlx-server.py, lease-wrapped rapidmlx pattern, venv with pinned mlx 0.32/mlx-lm 0.31.3/transformers 5.5.0) on Enterprise port 18092; wired 2026-09-18.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 1,
+      "target": "bonsai2-mlx/bonsai2-27b-mlx"
     },
     "citadel/code": {
       "description": "Code-specialized lane; prefers Kimi K2.7 Code via the kimi-code endpoint while older Kimi models remain in the catalog.",
@@ -1098,18 +1054,18 @@
       "expose": true,
       "fail_closed": false,
       "failover": {
-        "mode": "active",
-        "local_only": true,
-        "max_attempts": 2,
-        "overall_deadline_ms": 120000,
         "candidates": [
           {
-            "target": "dflash2-qwen38/Qwen3.8-27B-4bit",
             "apis": [
               "chat_completions"
-            ]
+            ],
+            "target": "dflash2-qwen38/Qwen3.8-27B-4bit"
           }
-        ]
+        ],
+        "local_only": true,
+        "max_attempts": 2,
+        "mode": "active",
+        "overall_deadline_ms": 120000
       },
       "max_concurrent_requests": 6,
       "target": "daystrom-dspark-ablit/deepseek-v4-flash-vision-exp-ablit"
@@ -1205,6 +1161,10 @@
       "max_concurrent_requests": 2,
       "target": "openrouter/stealth/ox-alpha"
     },
+    "citadel/qwen38-27b-splash": {
+      "description": "Qwen3.8-27B served by Inco Splash (fused Metal kernels, DFlash2 speculative drafts, 8-bit KV), local lane on Enterprise :8000; wired 2026-09-19; Apache-2.0 engine; ~44 tok/s decode measured, 256K context.",
+      "target": "splash-qwen38-27b/incoai/Qwen3.8-27B-Splash"
+    },
     "citadel/reviewer": {
       "description": "Strict review lane with trace receipts",
       "target": "azure-openai-responses/gpt-5.5"
@@ -1276,6 +1236,7 @@
       "target": "daystrom-dspark/Qwen3.8-Flash-Next-NVFP4"
     },
     "gemini-transcribe": "google/gemini-3.5-transcribe",
+    "gemini38flash": "google/gemini-3.8-flash",
     "glm5.2": "zai/glm-5.2",
     "glm5.3": "zai/glm-5.3",
     "glm52": "zai/glm-5.2",
@@ -1344,24 +1305,32 @@
       "fail_closed": true,
       "max_concurrent_requests": 1,
       "target": "rapid-mlx-qwen38-uncensored/qwen38-27b-uncensored-mlx-4bit"
-    },
-    "gemini38flash": "google/gemini-3.8-flash",
-    "citadel/bonsai2-27b-mlx": {
-      "description": "Bonsai 2 27B MLX 2-bit ternary (prism-ml/Ternary-Bonsai-2-27B-mlx-2bit, 8.6GB pack with FP16 vision tower; Hadamard-aware loader served via bonsai2-mlx-server.py, lease-wrapped rapidmlx pattern, venv with pinned mlx 0.32/mlx-lm 0.31.3/transformers 5.5.0) on Enterprise port 18092; wired 2026-09-18.",
-      "expose": true,
-      "fail_closed": true,
-      "max_concurrent_requests": 1,
-      "target": "bonsai2-mlx/bonsai2-27b-mlx"
-    },
-    "citadel/qwen38-27b-splash": {
-      "target": "splash-qwen38-27b/incoai/Qwen3.8-27B-Splash",
-      "description": "Qwen3.8-27B served by Inco Splash (fused Metal kernels, DFlash2 speculative drafts, 8-bit KV), local lane on Enterprise :8000; wired 2026-09-19; Apache-2.0 engine; ~44 tok/s decode measured, 256K context."
     }
   },
   "model_roots": [
     "/Users/enterprise/models",
     "/Users/enterprise/omlx-models"
   ],
+  "models": {
+    "openai-codex/gpt-5.6-luna": {
+      "account_pool": "henry-codex",
+      "failure_domain": "openai-codex-service",
+      "provider": "openai-codex",
+      "upstream_model": "gpt-5.6-luna"
+    },
+    "openai-codex/gpt-5.6-sol": {
+      "account_pool": "henry-codex",
+      "failure_domain": "openai-codex-service",
+      "provider": "openai-codex",
+      "upstream_model": "gpt-5.6-sol"
+    },
+    "openai-codex/gpt-6-astra": {
+      "account_pool": "henry-codex",
+      "failure_domain": "openai-codex-service",
+      "provider": "openai-codex",
+      "upstream_model": "gpt-6-astra"
+    }
+  },
   "policies": {
     "anthropic": {
       "benchmark_eligible": false,
@@ -1460,6 +1429,47 @@
       "keep_resident": true,
       "max_concurrent_requests": 10,
       "max_output_tokens": 128000,
+      "warmup_timeout_seconds": 120
+    },
+    "bonsai2-mlx": {
+      "benchmark_eligible": true,
+      "context_window": 40000,
+      "default_max_tokens": 16000,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1800,
+      "keep_resident": false,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.bonsai2-27b-mlx",
+        "--endpoint",
+        "http://127.0.0.1:18092/v1",
+        "--model",
+        "bonsai2-27b-mlx",
+        "--port",
+        "18092",
+        "--timeout",
+        "180"
+      ],
+      "load_timeout_seconds": 240,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 32000,
+      "min_free_ram_gb": 16,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.bonsai2-27b-mlx",
+        "--endpoint",
+        "http://127.0.0.1:18092/v1",
+        "--model",
+        "bonsai2-27b-mlx",
+        "--port",
+        "18092"
+      ],
+      "unload_timeout_seconds": 60,
       "warmup_timeout_seconds": 120
     },
     "daystrom": {
@@ -1563,6 +1573,53 @@
       "unload_timeout_seconds": 1800,
       "warmup_prompt": "Reply exactly: VISIONEXP_ABLIT_OK",
       "warmup_timeout_seconds": 300
+    },
+    "daystrom-dspark/GLM-5.3-Flash-EXL3": {
+      "benchmark_eligible": true,
+      "context_window": 1000000,
+      "default_max_tokens": 16000,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 60,
+      "idle_ttl_seconds": 7200,
+      "keep_resident": true,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "ai.enterprise.citadel.daystrom-dspark-tunnel",
+        "--endpoint",
+        "http://127.0.0.1:18888/v1",
+        "--model",
+        "GLM-5.3-Flash-EXL3",
+        "--port",
+        "18888",
+        "--timeout",
+        "3600"
+      ],
+      "load_timeout_seconds": 3900,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 16000,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 0,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "ai.enterprise.citadel.daystrom-dspark-tunnel",
+        "--endpoint",
+        "http://127.0.0.1:18888/v1",
+        "--model",
+        "GLM-5.3-Flash-EXL3",
+        "--port",
+        "18888",
+        "--timeout",
+        "45",
+        "--allow-orphan-port-kill"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Reply exactly: GLM53_EXL3_DAYSTROM_OK",
+      "warmup_timeout_seconds": 3600
     },
     "daystrom-dspark/Qwen3.8-Flash-Next-NVFP4": {
       "benchmark_eligible": true,
@@ -1810,6 +1867,18 @@
       "max_output_tokens": 65536,
       "warmup_timeout_seconds": 120
     },
+    "google-omni": {
+      "benchmark_eligible": false,
+      "context_window": 131072,
+      "expose_to_openclaw": false,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 57920
+    },
+    "google-veo": {
+      "benchmark_eligible": false,
+      "expose_to_openclaw": false,
+      "max_concurrent_requests": 1
+    },
     "groq": {
       "benchmark_eligible": false,
       "context_window": 131042,
@@ -2003,6 +2072,21 @@
       "unload_timeout_seconds": 120,
       "warmup_prompt": "Reply exactly: MC1306_CITADEL_WARMUP_OK",
       "warmup_timeout_seconds": 600
+    },
+    "meta/muse-spark-1.2": {
+      "context_window": 1048576,
+      "expose_to_openclaw": false,
+      "max_output_tokens": 131072
+    },
+    "meta/muse-spark-1.3": {
+      "context_window": 1048576,
+      "expose_to_openclaw": false,
+      "max_output_tokens": 131072
+    },
+    "meta/muse-spark-1.3-contributor": {
+      "context_window": 1048576,
+      "expose_to_openclaw": false,
+      "max_output_tokens": 131072
     },
     "minimax": {
       "benchmark_eligible": false,
@@ -2296,6 +2380,24 @@
       "warmup_prompt": "Return exactly WARMUP_OK",
       "warmup_timeout_seconds": 180
     },
+    "modelbest/MiniCPM5-2B-0822": {
+      "benchmark_eligible": false,
+      "context_window": 32768,
+      "default_max_tokens": 8192,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 30,
+      "load_command": [],
+      "load_timeout_seconds": 120,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 8192,
+      "min_reasoning_max_tokens": {
+        "xai_thought_level": 4096
+      },
+      "unload_command": [],
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Return OK",
+      "warmup_timeout_seconds": 120
+    },
     "mtplx-qwen38/qwen3.8-27b-mtp-fast": {
       "benchmark_eligible": false,
       "context_window": 262144,
@@ -2419,9 +2521,31 @@
       "max_output_tokens": 131072,
       "warmup_timeout_seconds": 120
     },
+    "openrouter/meta/muse-spark-1.3-contributor": {
+      "benchmark_eligible": false,
+      "context_window": 1048576,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 45,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "max_output_tokens": 131072,
+      "warmup_timeout_seconds": 120
+    },
     "openrouter/stealth/ox-alpha": {
       "benchmark_eligible": false,
       "context_window": 1048576,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 45,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 2,
+      "max_output_tokens": 131072,
+      "warmup_timeout_seconds": 120
+    },
+    "openrouter/stealth/union-alpha": {
+      "benchmark_eligible": false,
+      "context_window": 262144,
       "expose_to_openclaw": true,
       "health_timeout_seconds": 45,
       "idle_ttl_seconds": 1200,
@@ -2726,6 +2850,65 @@
       "warmup_prompt": "Return exactly WARMUP_OK",
       "warmup_timeout_seconds": 120
     },
+    "rapid-mlx-qwen38-uncensored": {
+      "benchmark_eligible": false,
+      "context_window": 262144,
+      "expose_to_openclaw": false,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 600,
+      "keep_resident": false,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "com.enterprise.rapidmlx.qwen38-uncensored",
+        "--endpoint",
+        "http://127.0.0.1:8027/v1",
+        "--model",
+        "qwen38-27b-uncensored-mlx-4bit",
+        "--port",
+        "8027",
+        "--timeout",
+        "600",
+        "--exclusive-label",
+        "com.enterprise.rapidmlx.ornith15.9b",
+        "--exclusive-label",
+        "com.enterprise.rapidmlx.ornith15.9b-abliterated",
+        "--exclusive-label",
+        "com.enterprise.rapidmlx.ornith15.35b"
+      ],
+      "load_timeout_seconds": 600,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 16000,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 24,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "com.enterprise.rapidmlx.qwen38-uncensored",
+        "--endpoint",
+        "http://127.0.0.1:8027/v1",
+        "--model",
+        "qwen38-27b-uncensored-mlx-4bit",
+        "--port",
+        "8027",
+        "--timeout",
+        "45",
+        "--allow-orphan-port-kill"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Return exactly WARMUP_OK",
+      "warmup_timeout_seconds": 600
+    },
+    "splash-qwen38-27b": {
+      "context_window": 262144,
+      "idle_ttl_seconds": 1800,
+      "max_concurrent_requests": 2,
+      "max_output_tokens": 32000,
+      "min_free_ram_gb": 16
+    },
     "vmlx": {
       "benchmark_eligible": false,
       "expose_to_openclaw": false,
@@ -2817,222 +3000,63 @@
       "max_concurrent_requests": 10,
       "max_output_tokens": 131072,
       "warmup_timeout_seconds": 120
-    },
-    "daystrom-dspark/GLM-5.3-Flash-EXL3": {
-      "benchmark_eligible": true,
-      "context_window": 1000000,
-      "default_max_tokens": 16000,
-      "expose_to_openclaw": false,
-      "health_timeout_seconds": 60,
-      "idle_ttl_seconds": 7200,
-      "keep_resident": true,
-      "load_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "load",
-        "--label",
-        "ai.enterprise.citadel.daystrom-dspark-tunnel",
-        "--endpoint",
-        "http://127.0.0.1:18888/v1",
-        "--model",
-        "GLM-5.3-Flash-EXL3",
-        "--port",
-        "18888",
-        "--timeout",
-        "3600"
-      ],
-      "load_timeout_seconds": 3900,
-      "max_concurrent_requests": 1,
-      "max_output_tokens": 16000,
-      "max_resident_models": 1,
-      "min_free_ram_gb": 0,
-      "unload_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "unload",
-        "--label",
-        "ai.enterprise.citadel.daystrom-dspark-tunnel",
-        "--endpoint",
-        "http://127.0.0.1:18888/v1",
-        "--model",
-        "GLM-5.3-Flash-EXL3",
-        "--port",
-        "18888",
-        "--timeout",
-        "45",
-        "--allow-orphan-port-kill"
-      ],
-      "unload_scope": "endpoint",
-      "unload_timeout_seconds": 120,
-      "warmup_prompt": "Reply exactly: GLM53_EXL3_DAYSTROM_OK",
-      "warmup_timeout_seconds": 3600
-    },
-    "rapid-mlx-qwen38-uncensored": {
-      "benchmark_eligible": false,
-      "context_window": 262144,
-      "expose_to_openclaw": false,
-      "health_timeout_seconds": 30,
-      "idle_ttl_seconds": 600,
-      "keep_resident": false,
-      "load_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "load",
-        "--label",
-        "com.enterprise.rapidmlx.qwen38-uncensored",
-        "--endpoint",
-        "http://127.0.0.1:8027/v1",
-        "--model",
-        "qwen38-27b-uncensored-mlx-4bit",
-        "--port",
-        "8027",
-        "--timeout",
-        "600",
-        "--exclusive-label",
-        "com.enterprise.rapidmlx.ornith15.9b",
-        "--exclusive-label",
-        "com.enterprise.rapidmlx.ornith15.9b-abliterated",
-        "--exclusive-label",
-        "com.enterprise.rapidmlx.ornith15.35b"
-      ],
-      "load_timeout_seconds": 600,
-      "max_concurrent_requests": 1,
-      "max_output_tokens": 16000,
-      "max_resident_models": 1,
-      "min_free_ram_gb": 24,
-      "unload_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "unload",
-        "--label",
-        "com.enterprise.rapidmlx.qwen38-uncensored",
-        "--endpoint",
-        "http://127.0.0.1:8027/v1",
-        "--model",
-        "qwen38-27b-uncensored-mlx-4bit",
-        "--port",
-        "8027",
-        "--timeout",
-        "45",
-        "--allow-orphan-port-kill"
-      ],
-      "unload_scope": "endpoint",
-      "unload_timeout_seconds": 120,
-      "warmup_prompt": "Return exactly WARMUP_OK",
-      "warmup_timeout_seconds": 600
-    },
-    "modelbest/MiniCPM5-2B-0822": {
-      "context_window": 32768,
-      "max_output_tokens": 8192,
-      "default_max_tokens": 8192,
-      "warmup_prompt": "Return OK",
-      "health_timeout_seconds": 30,
-      "warmup_timeout_seconds": 120,
-      "load_timeout_seconds": 120,
-      "unload_timeout_seconds": 120,
-      "max_concurrent_requests": 1,
-      "min_reasoning_max_tokens": {
-        "xai_thought_level": 4096
-      },
-      "benchmark_eligible": false,
-      "expose_to_openclaw": false,
-      "load_command": [],
-      "unload_command": []
-    },
-    "google-omni": {
-      "benchmark_eligible": false,
-      "context_window": 131072,
-      "expose_to_openclaw": false,
-      "max_concurrent_requests": 1,
-      "max_output_tokens": 57920
-    },
-    "google-veo": {
-      "benchmark_eligible": false,
-      "expose_to_openclaw": false,
-      "max_concurrent_requests": 1
-    },
-    "meta/muse-spark-1.3": {
-      "context_window": 1048576,
-      "max_output_tokens": 131072,
-      "expose_to_openclaw": false
-    },
-    "meta/muse-spark-1.3-contributor": {
-      "context_window": 1048576,
-      "max_output_tokens": 131072,
-      "expose_to_openclaw": false
-    },
-    "meta/muse-spark-1.2": {
-      "context_window": 1048576,
-      "max_output_tokens": 131072,
-      "expose_to_openclaw": false
-    },
-    "openrouter/meta/muse-spark-1.3-contributor": {
-      "benchmark_eligible": false,
-      "context_window": 1048576,
-      "expose_to_openclaw": true,
-      "health_timeout_seconds": 45,
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
-      "max_output_tokens": 131072,
-      "warmup_timeout_seconds": 120
-    },
-    "openrouter/stealth/union-alpha": {
-      "benchmark_eligible": false,
-      "context_window": 262144,
-      "expose_to_openclaw": true,
-      "health_timeout_seconds": 45,
-      "idle_ttl_seconds": 1200,
-      "keep_resident": true,
-      "max_concurrent_requests": 2,
-      "max_output_tokens": 131072,
-      "warmup_timeout_seconds": 120
-    },
-    "bonsai2-mlx": {
-      "benchmark_eligible": true,
-      "context_window": 40000,
-      "default_max_tokens": 16000,
-      "expose_to_openclaw": true,
-      "health_timeout_seconds": 30,
-      "idle_ttl_seconds": 1800,
-      "keep_resident": false,
-      "load_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "load",
-        "--label",
-        "com.enterprise.bonsai2-27b-mlx",
-        "--endpoint",
-        "http://127.0.0.1:18092/v1",
-        "--model",
-        "bonsai2-27b-mlx",
-        "--port",
-        "18092",
-        "--timeout",
-        "180"
-      ],
-      "load_timeout_seconds": 240,
-      "max_concurrent_requests": 1,
-      "max_output_tokens": 32000,
-      "min_free_ram_gb": 16,
-      "unload_command": [
-        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
-        "unload",
-        "--label",
-        "com.enterprise.bonsai2-27b-mlx",
-        "--endpoint",
-        "http://127.0.0.1:18092/v1",
-        "--model",
-        "bonsai2-27b-mlx",
-        "--port",
-        "18092"
-      ],
-      "unload_timeout_seconds": 60,
-      "warmup_timeout_seconds": 120
-    },
-    "splash-qwen38-27b": {
-      "min_free_ram_gb": 16,
-      "max_output_tokens": 32000,
-      "context_window": 262144,
-      "idle_ttl_seconds": 1800,
-      "max_concurrent_requests": 2
     }
   },
+  "providers": {
+    "bonsai2-mlx": {},
+    "openai-codex": {
+      "account_pools": {
+        "henry-codex": {
+          "affinity_ttl_seconds": 86400,
+          "authorization_group": "henry-codex",
+          "enabled": true,
+          "profiles": [
+            "personal",
+            "herald"
+          ],
+          "rebind_on_preoutput_quota": true
+        }
+      },
+      "enabled": true,
+      "kind": "codex_app_server",
+      "profiles": {
+        "herald": {
+          "auth_home": "/Users/enterprise/.citadel/codex-accounts/herald",
+          "authorization_group": "henry-codex",
+          "containment_verified": true,
+          "enabled": true,
+          "max_concurrent_turns": 1,
+          "priority": 200,
+          "transport": {
+            "argv": [
+              "/Users/enterprise/.local/bin/codex",
+              "app-server"
+            ],
+            "cwd": "/Users/enterprise/.citadel/codex-runtime/herald",
+            "kind": "stdio"
+          }
+        },
+        "personal": {
+          "auth_home": "/Users/enterprise/.citadel/codex-accounts/luna",
+          "authorization_group": "henry-codex",
+          "containment_verified": true,
+          "enabled": true,
+          "max_concurrent_turns": 1,
+          "priority": 100,
+          "transport": {
+            "argv": [
+              "/Users/enterprise/.local/bin/codex",
+              "app-server"
+            ],
+            "cwd": "/Users/enterprise/.citadel/codex-runtime/personal",
+            "kind": "stdio"
+          }
+        }
+      }
+    },
+    "splash-qwen38-27b": {}
+  },
+  "proxy_api_key_env": "CITADEL_PROXY_API_KEY",
   "ram_gate": {
     "min_free_gb": 5,
     "warn_free_gb": 12
@@ -3045,26 +3069,5 @@
   "trace_enabled": true,
   "trace_payload_hashes": true,
   "trace_retention_limit": 10000,
-  "upstream_timeout_seconds": 3900,
-  "_onboard_meta": [
-    {
-      "model_id": "MiniCPM5-2B-0822",
-      "endpoint": "modelbest",
-      "endpoint_base_url": "https://api.modelbest.cn/v1",
-      "endpoint_kind": "openai",
-      "synthesised_by": "citadel model onboard",
-      "phase_summary": {
-        "A_reachability": "ok",
-        "B_reasoning": "ok",
-        "C_window": "skipped",
-        "D_modalities": "partial",
-        "E_pricing": "skipped"
-      },
-      "recommended_reasoning_dials": [
-        "openai_chat_reasoning_effort",
-        "xai_thought_level"
-      ],
-      "vendor_pricing_url": null
-    }
-  ]
+  "upstream_timeout_seconds": 3900
 }
