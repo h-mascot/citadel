@@ -682,7 +682,8 @@
     },
     {
       "allowed_models": [
-        "deepseek-v4-flash-vision-exp-ablit"
+        "deepseek-v4-flash-vision-exp-ablit",
+        "DeepSeek-v4.1-Flash-EXL3"
       ],
       "auth_header": false,
       "base_url": "http://127.0.0.1:18888/v1",
@@ -695,7 +696,8 @@
       "capability_profile": "exact_passthrough",
       "requires_auth": false,
       "static_models": [
-        "deepseek-v4-flash-vision-exp-ablit"
+        "deepseek-v4-flash-vision-exp-ablit",
+        "DeepSeek-v4.1-Flash-EXL3"
       ],
       "static_only": false
     },
@@ -960,22 +962,6 @@
         "muse-spark-1.2"
       ],
       "static_only": true
-    },
-    {
-      "allowed_models": [
-        "bonsai2-27b-pq20"
-      ],
-      "auth_header": false,
-      "base_url": "http://127.0.0.1:18091/v1",
-      "enabled": true,
-      "kind": "openai",
-      "name": "bonsai2-prism",
-      "local_inference": true,
-      "failure_domain": "local-enterprise",
-      "requires_auth": false,
-      "static_models": [
-        "bonsai2-27b-pq20"
-      ]
     },
     {
       "allowed_models": [
@@ -1341,13 +1327,6 @@
       "target": "rapid-mlx-qwen38-uncensored/qwen38-27b-uncensored-mlx-4bit"
     },
     "gemini38flash": "google/gemini-3.8-flash",
-    "citadel/bonsai2-27b": {
-      "description": "Ternary Bonsai 2 27B (PQ2_0 ternary g128, Prism llama.cpp fork b10685) local lane on Enterprise port 18091; wired 2026-09-18; Apache-2.0; Qwen3.8-27B derivative at ~7.2GB.",
-      "expose": true,
-      "fail_closed": true,
-      "max_concurrent_requests": 1,
-      "target": "bonsai2-prism/bonsai2-27b-pq20"
-    },
     "citadel/bonsai2-27b-mlx": {
       "description": "Bonsai 2 27B MLX 2-bit ternary (prism-ml/Ternary-Bonsai-2-27B-mlx-2bit, 8.6GB pack with FP16 vision tower; Hadamard-aware loader served via bonsai2-mlx-server.py, lease-wrapped rapidmlx pattern, venv with pinned mlx 0.32/mlx-lm 0.31.3/transformers 5.5.0) on Enterprise port 18092; wired 2026-09-18.",
       "expose": true,
