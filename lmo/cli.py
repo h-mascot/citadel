@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import sys
 import time
+from typing import Any
 import urllib.request
 
 from .auth import AuthCache
@@ -452,6 +453,126 @@ def cmd_sync_fleet(args: argparse.Namespace) -> int:
     return 0 if receipt.get("ok") else 2
 
 
+def _pool_registry(cfg: Any):
+    from .credential_pool import CredentialPoolRegistry
+
+    return CredentialPoolRegistry(cfg.credential_pools)
+
+
+def _pool_account(cfg: Any, pool_id: str, account_id: str):
+    registry = _pool_registry(cfg)
+    pool = registry.get(pool_id)
+    if pool is None:
+        raise SystemExit(f"unknown or disabled credential pool: {pool_id!r} (configured: {sorted(cfg.credential_pools)})")
+    account = pool.get(account_id)
+    if account is None:
+        raise SystemExit(f"unknown account {account_id!r} in pool {pool_id!r} (configured: {[a.account_id for a in pool.accounts]})")
+    return pool, account
+
+
+def cmd_pool_status(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    registry = _pool_registry(cfg)
+    snapshot = registry.snapshot()
+    if args.pool_id:
+        if args.pool_id not in snapshot:
+            raise SystemExit(f"unknown or disabled credential pool: {args.pool_id!r}")
+        snapshot = {args.pool_id: snapshot[args.pool_id]}
+    endpoints = {
+        pool_id: [e.name for e in cfg.endpoints if e.credential_pool == pool_id]
+        for pool_id in snapshot
+    }
+    print(json.dumps({"ok": True, "pools": snapshot, "endpoints": endpoints}, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_pool_login(args: argparse.Namespace) -> int:
+    from .credential_pool import CredentialError, OAuth2RefreshResolver
+
+    cfg = load_config(args.config)
+    pool, account = _pool_account(cfg, args.pool_id, args.account_id)
+    resolver = account.resolver
+    if not isinstance(resolver, OAuth2RefreshResolver):
+        raise SystemExit(f"account {args.account_id!r} uses source kind {account.config.source.kind!r}; only oauth2_refresh_token accounts can log in")
+
+    def prompt(url: str, code: str, interval: float) -> None:
+        print(f"Open {url}", file=sys.stderr)
+        print(f"Enter code: {code}", file=sys.stderr)
+        print(f"Waiting for authorization (polling every {interval:.0f}s)...", file=sys.stderr)
+
+    try:
+        resolver.device_login(prompt=prompt, deadline_seconds=args.timeout)
+    except CredentialError as exc:
+        print(json.dumps({"ok": False, "pool": pool.pool_id, "account": account.account_id, "error": str(exc)}))
+        return 2
+    print(json.dumps({"ok": True, "pool": pool.pool_id, "account": account.account_id, "store": str(resolver.store_path), **resolver.describe()}, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_pool_import(args: argparse.Namespace) -> int:
+    """Import an existing token set into a pool account's store.
+
+    Accepts either a Citadel-shaped JSON file (``access_token``,
+    ``refresh_token``, ``expires_at``) or a pi-grok-cli ``accounts.json``
+    (``--pi-label`` selects the account). The source file is never modified.
+    Note that a refresh token shared with another client will stop working
+    for one of them if the provider rotates refresh tokens; prefer
+    ``pool login`` for a dedicated Citadel enrolment.
+    """
+    from .credential_pool import CredentialError, OAuth2RefreshResolver
+
+    cfg = load_config(args.config)
+    pool, account = _pool_account(cfg, args.pool_id, args.account_id)
+    resolver = account.resolver
+    if not isinstance(resolver, OAuth2RefreshResolver):
+        raise SystemExit(f"account {args.account_id!r} uses source kind {account.config.source.kind!r}; only oauth2_refresh_token accounts have a token store")
+    source = Path(args.source).expanduser()
+    payload = json.loads(source.read_text(encoding="utf-8"))
+    if args.pi_label:
+        accounts = payload.get("accounts") if isinstance(payload, dict) else None
+        match = next((a for a in accounts or [] if isinstance(a, dict) and a.get("label") == args.pi_label), None)
+        if match is None or not isinstance(match.get("credential"), dict):
+            raise SystemExit(f"no logged-in account labelled {args.pi_label!r} in {source}")
+        credential = match["credential"]
+        record = {
+            "access_token": credential.get("access"),
+            "refresh_token": credential.get("refresh"),
+            # pi stores milliseconds since epoch.
+            "expires_at": float(credential.get("expires") or 0) / 1000.0,
+            "token_type": credential.get("tokenType") or "Bearer",
+        }
+    else:
+        record = payload
+    try:
+        resolver.write(record)
+    except (CredentialError, TypeError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 2
+    print(json.dumps({"ok": True, "pool": pool.pool_id, "account": account.account_id, **resolver.describe()}, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_pool_check(args: argparse.Namespace) -> int:
+    """Resolve every account credential once (refreshing OAuth tokens when
+    expired) without contacting the model endpoint."""
+    cfg = load_config(args.config)
+    registry = _pool_registry(cfg)
+    pool = registry.get(args.pool_id)
+    if pool is None:
+        raise SystemExit(f"unknown or disabled credential pool: {args.pool_id!r}")
+    results = {}
+    ok = True
+    for account in pool.accounts:
+        try:
+            token = pool.credential(account)
+            results[account.account_id] = {"ok": True, "token_length": len(token), **account.resolver.describe()}
+        except Exception as exc:
+            ok = False
+            results[account.account_id] = {"ok": False, "error": f"{type(exc).__name__}: {exc}", **account.resolver.describe()}
+    print(json.dumps({"ok": ok, "pool": pool.pool_id, "accounts": results}, indent=2, sort_keys=True))
+    return 0 if ok else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="citadel")
     p.add_argument("--config", default="config/enterprise.example.json")
@@ -527,6 +648,25 @@ def build_parser() -> argparse.ArgumentParser:
     fleet.add_argument("--proxy-base-url")
     fleet.add_argument("--receipt-out")
     fleet.set_defaults(func=cmd_sync_fleet)
+    pool = sub.add_parser("pool", help="Manage HTTP credential pools (multi-account rotation).")
+    psub = pool.add_subparsers(dest="pool_cmd", required=True)
+    pstatus = psub.add_parser("status", help="Show configured pools, accounts, and token-store health.")
+    pstatus.add_argument("pool_id", nargs="?")
+    pstatus.set_defaults(func=cmd_pool_status)
+    plogin = psub.add_parser("login", help="Enrol an oauth2_refresh_token account via RFC 8628 device code.")
+    plogin.add_argument("pool_id")
+    plogin.add_argument("account_id")
+    plogin.add_argument("--timeout", type=float, default=600.0, help="Seconds to wait for authorization (default: 600).")
+    plogin.set_defaults(func=cmd_pool_login)
+    pimport = psub.add_parser("import", help="Import tokens into an account store from a JSON file (or pi-grok-cli accounts.json with --pi-label).")
+    pimport.add_argument("pool_id")
+    pimport.add_argument("account_id")
+    pimport.add_argument("--source", required=True, help="Path to the JSON file to import from.")
+    pimport.add_argument("--pi-label", help="Account label inside a pi-grok-cli accounts.json.")
+    pimport.set_defaults(func=cmd_pool_import)
+    pcheck = psub.add_parser("check", help="Resolve every account credential once (refreshes expired OAuth tokens).")
+    pcheck.add_argument("pool_id")
+    pcheck.set_defaults(func=cmd_pool_check)
     return p
 
 

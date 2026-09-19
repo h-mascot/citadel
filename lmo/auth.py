@@ -78,18 +78,47 @@ class AuthCache:
     benchmark accounting. They are process-local and reset on process restart.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, pools: Any = None) -> None:
         self._lock = threading.RLock()
         self._keys: dict[tuple[str, str | None, str | None, str | None], tuple[float, str | None]] = {}
         self._key_locks: dict[tuple[str, str | None, str | None, str | None], threading.Lock] = {}
         self._hits = 0
         self._misses = 0
         self._invalidations = 0
+        # Optional CredentialPoolRegistry. Pooled endpoints resolve through
+        # the pool's preferred account here (no rotation); the proxy's
+        # request path rotates explicitly via LMOHandler._open_upstream.
+        self.pools = pools
 
     def _cache_key(self, endpoint: EndpointConfig) -> tuple[str, str | None, str | None, str | None]:
         return (endpoint.name, endpoint.api_key_env, endpoint.api_key_command, endpoint.api_key_json_key)
 
+    def pool_for(self, endpoint: EndpointConfig) -> Any | None:
+        pool_id = getattr(endpoint, "credential_pool", None)
+        if not pool_id or self.pools is None:
+            return None
+        return self.pools.get(pool_id)
+
+    def _pooled_key(self, endpoint: EndpointConfig) -> str | None:
+        pool = self.pool_for(endpoint)
+        if pool is None:
+            return None
+        account = pool.select()
+        if account is None:
+            return None
+        try:
+            key = pool.credential(account)
+        except Exception:
+            pool.report(account, "unavailable", error="credential_unresolved")
+            return None
+        # A peek is not an upstream attempt: release the active slot without
+        # changing account health.
+        pool.report(account, "other")
+        return key
+
     def resolve_api_key(self, endpoint: EndpointConfig) -> str | None:
+        if getattr(endpoint, "credential_pool", None):
+            return self._pooled_key(endpoint)
         ttl = float(endpoint.auth_cache_ttl_seconds or 0)
         if ttl <= 0:
             key = resolve_api_key(endpoint)

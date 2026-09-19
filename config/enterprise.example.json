@@ -28,6 +28,20 @@
       "max_concurrent_requests": 2,
       "target": "openai-codex/gpt-6-astra"
     },
+    "citadel/grok": {
+      "description": "Grok 4.6 through the xAI Grok CLI subscription proxy, rotating across the grok-subscriptions credential pool (SuperGrok / X Premium+ accounts) on quota or rate-limit exhaustion.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 4,
+      "target": "grok-cli/grok-4.6"
+    },
+    "citadel/grok-fast": {
+      "description": "Grok Composer 2.5 Fast (agentic coding, no reasoning) through the grok-subscriptions credential pool.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 4,
+      "target": "grok-cli/grok-composer-2.5-fast"
+    },
     "citadel/luna": {
       "description": "GPT-5.6 Luna through the isolated Citadel Codex account pool.",
       "expose": true,
@@ -101,6 +115,61 @@
     "henry-codex"
   ],
   "concurrency_floor": 1,
+  "credential_pools": {
+    "grok-subscriptions": {
+      "auth_error_cooldown_seconds": 900,
+      "accounts": {
+        "et": {
+          "priority": 400,
+          "source": {
+            "client_id": "b1a00492-073a-47ea-816f-4c329264a828",
+            "device_authorization_endpoint": "https://auth.x.ai/oauth2/device/code",
+            "kind": "oauth2_refresh_token",
+            "scope": "openid profile email offline_access grok-cli:access api:access",
+            "store": "/Users/enterprise/.citadel/secrets/pools/grok-subscriptions/et.json",
+            "token_endpoint": "https://auth.x.ai/oauth2/token"
+          }
+        },
+        "him": {
+          "priority": 100,
+          "source": {
+            "client_id": "b1a00492-073a-47ea-816f-4c329264a828",
+            "device_authorization_endpoint": "https://auth.x.ai/oauth2/device/code",
+            "kind": "oauth2_refresh_token",
+            "scope": "openid profile email offline_access grok-cli:access api:access",
+            "store": "/Users/enterprise/.citadel/secrets/pools/grok-subscriptions/him.json",
+            "token_endpoint": "https://auth.x.ai/oauth2/token"
+          }
+        },
+        "sa": {
+          "priority": 200,
+          "source": {
+            "client_id": "b1a00492-073a-47ea-816f-4c329264a828",
+            "device_authorization_endpoint": "https://auth.x.ai/oauth2/device/code",
+            "kind": "oauth2_refresh_token",
+            "scope": "openid profile email offline_access grok-cli:access api:access",
+            "store": "/Users/enterprise/.citadel/secrets/pools/grok-subscriptions/sa.json",
+            "token_endpoint": "https://auth.x.ai/oauth2/token"
+          }
+        },
+        "wc": {
+          "priority": 300,
+          "source": {
+            "client_id": "b1a00492-073a-47ea-816f-4c329264a828",
+            "device_authorization_endpoint": "https://auth.x.ai/oauth2/device/code",
+            "kind": "oauth2_refresh_token",
+            "scope": "openid profile email offline_access grok-cli:access api:access",
+            "store": "/Users/enterprise/.citadel/secrets/pools/grok-subscriptions/wc.json",
+            "token_endpoint": "https://auth.x.ai/oauth2/token"
+          }
+        }
+      },
+      "enabled": true,
+      "quota_cooldown_seconds": 3600,
+      "rate_limit_cooldown_seconds": 300,
+      "selection": "priority"
+    }
+  },
   "endpoints": [
     {
       "allowed_models": [
@@ -378,6 +447,33 @@
       "static_models": [
         "grok-3",
         "grok-3-fast"
+      ],
+      "static_only": true
+    },
+    {
+      "auth_header": true,
+      "base_url": "https://cli-chat-proxy.grok.com/v1",
+      "compat": {
+        "system_as_instructions": true
+      },
+      "credential_pool": "grok-subscriptions",
+      "enabled": true,
+      "failure_domain": "grok-cli-proxy",
+      "headers": {
+        "User-Agent": "grok-pager/0.2.91 grok-shell/0.2.91 (macos; aarch64)",
+        "x-grok-client-identifier": "grok-pager",
+        "x-grok-client-version": "0.2.91",
+        "x-grok-model-override": "{model}",
+        "x-xai-token-auth": "xai-grok-cli"
+      },
+      "kind": "openai-responses",
+      "name": "grok-cli",
+      "static_models": [
+        "grok-4.6",
+        "grok-4.5",
+        "grok-4.3",
+        "grok-build",
+        "grok-composer-2.5-fast"
       ],
       "static_only": true
     },
@@ -1878,6 +1974,17 @@
       "benchmark_eligible": false,
       "expose_to_openclaw": false,
       "max_concurrent_requests": 1
+    },
+    "grok-cli": {
+      "benchmark_eligible": false,
+      "context_window": 500000,
+      "expose_to_openclaw": true,
+      "health_timeout_seconds": 30,
+      "idle_ttl_seconds": 1200,
+      "keep_resident": true,
+      "max_concurrent_requests": 4,
+      "max_output_tokens": 131072,
+      "warmup_timeout_seconds": 120
     },
     "groq": {
       "benchmark_eligible": false,

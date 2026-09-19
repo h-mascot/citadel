@@ -41,10 +41,24 @@ class EndpointConfig:
     capability_profile: str | None = None
     # Operator attestation: a loopback proxy alone does not establish locality.
     local_inference: bool = False
+    # Name of a top-level `credential_pools` entry. When set, the proxy
+    # rotates the auth header across the pool's accounts on account-scoped
+    # upstream failures (see lmo/credential_pool.py). Mutually exclusive with
+    # api_key_env / api_key_command.
+    credential_pool: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.local_inference, bool):
             raise ValueError("local_inference must be a boolean")
+        if self.credential_pool is not None:
+            if not isinstance(self.credential_pool, str) or not self.credential_pool:
+                raise ValueError("credential_pool must be a non-empty string")
+            if self.api_key_env or self.api_key_command:
+                raise ValueError(
+                    f"endpoint {self.name!r}: credential_pool is mutually exclusive with api_key_env/api_key_command"
+                )
+            if not self.auth_header:
+                raise ValueError(f"endpoint {self.name!r}: credential_pool requires auth_header: true")
         if self.failure_domain is not None and (
             not isinstance(self.failure_domain, str)
             or _FAILURE_DOMAIN_PATTERN.fullmatch(self.failure_domain) is None
@@ -76,6 +90,10 @@ class Compat:
     requires_string_content: bool = False
     strict_message_keys: bool = False
     drop_params: tuple[str, ...] = ()
+    # Responses-API upstreams that reject `role: system` items in `input`
+    # (xAI's Grok CLI proxy does) and expect the text in top-level
+    # `instructions` instead.
+    system_as_instructions: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "Compat":
@@ -112,6 +130,9 @@ class Compat:
                 "strictMessageKeys", "strict_message_keys", default=False
             ),
             drop_params=_string_tuple("dropParams", "drop_params", "unsupportedParams", "unsupported_params"),
+            system_as_instructions=_get(
+                "systemAsInstructions", "system_as_instructions", default=False
+            ),
         )
 
 
@@ -302,6 +323,8 @@ class LMOConfig:
     # strictly typed production configuration opts in.
     http_failover_active_enabled: bool = False
     codex_authorization_groups: tuple[str, ...] = ()
+    # Provider-agnostic HTTP credential pools (lmo/credential_pool.py).
+    credential_pools: dict[str, Any] = field(default_factory=dict)
 
     @property
     def codex(self) -> CodexProviderConfig | None:
@@ -1020,6 +1043,14 @@ def load_config(path: str | Path | None) -> LMOConfig:
         data.get("codex_authorization_groups", []),
         "codex_authorization_groups",
     )
+    from .credential_pool import parse_credential_pools
+
+    credential_pools = parse_credential_pools(data.get("credential_pools"))
+    for endpoint in endpoints:
+        if endpoint.credential_pool is not None and endpoint.credential_pool not in credential_pools:
+            raise ValueError(
+                f"endpoint {endpoint.name!r} references unknown credential_pool {endpoint.credential_pool!r}"
+            )
     return LMOConfig(
         state_path=_expand_path(data.get("state_path"), "~/.citadel/state.sqlite"),
         receipt_dir=_expand_path(data.get("receipt_dir"), "~/.citadel/receipts"),
@@ -1048,4 +1079,5 @@ def load_config(path: str | Path | None) -> LMOConfig:
         openai_codex=openai_codex,
         http_failover_active_enabled=http_failover_active_enabled,
         codex_authorization_groups=codex_authorization_groups,
+        credential_pools=credential_pools,
     )

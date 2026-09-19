@@ -3,6 +3,7 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import hmac
+import io
 import json
 import os
 import sys
@@ -17,6 +18,7 @@ from urllib.parse import urlencode, urlparse
 from .catalog import ModelRecord, discover_catalog
 from .auth import AuthCache
 from .config import CanaryConfig, Compat, EndpointConfig, LMOConfig, ModelAlias, Policy, is_local_inference_endpoint
+from .credential_pool import CredentialOutcome, CredentialPoolRegistry, classify_http_failure
 from .failover import FailureClass, FailureReason, FailureScope, RoutePlanner, classify_status_failure, derive_capability_requirements
 from .failover_circuit import CircuitRegistry
 from .failover_policy import PrincipalContext, evaluate_transition, resolve_trusted_principal
@@ -943,6 +945,15 @@ def _compat(endpoint: "EndpointConfig | None") -> "Compat":
 # `X-Citadel-Retry-After-Ms`, and `X-Citadel-Upstream-Status` headers so
 # agents can self-tune backoff, distinguish content-filter (400) from
 # upstream-overload (429) from timeout (504), and know when to fall back.
+class _CredentialPoolExhausted(RuntimeError):
+    """Every account in a credential pool is cooling down or unresolvable."""
+
+    def __init__(self, pool_id: str, recovery_at: float | None) -> None:
+        super().__init__(f"credential pool {pool_id} exhausted")
+        self.pool_id = pool_id
+        self.recovery_at = recovery_at
+
+
 def _classify_upstream_exception(
     exc: BaseException,
     *,
@@ -958,6 +969,13 @@ def _classify_upstream_exception(
     # TimeoutError on 3.10+, so we test for the bases explicitly.
     from .codex_provider import UnsupportedCapability
     from .codex_runtime import CodexAccountUnavailable
+    if isinstance(exc, _CredentialPoolExhausted):
+        wait = max(2.0, (exc.recovery_at or 0.0) - time.time())
+        return {
+            "status": 429, "error_type": "credential_pool_exhausted", "retryable": True,
+            "retry_after_ms": int(min(86400.0, wait) * 1000), "upstream_status": 0,
+            "hint": f"every account in credential pool {exc.pool_id!r} is rate-limited, out of quota, or unauthenticated; retry after the indicated delay or check `python -m lmo pool status`",
+        }
     if isinstance(exc, CodexAccountUnavailable):
         return {
             "status": exc.status.status_code, "error_type": exc.status.reason,
@@ -1480,6 +1498,126 @@ class LMOHandler(BaseHTTPRequestHandler):
         provider = record.get("provider")
         return next((e for e in self.server.config.endpoints if e.name == provider), None)
 
+    def _endpoint_headers(self, endpoint: EndpointConfig | None, *, model: str | None = None) -> dict[str, str]:
+        """Static endpoint headers with ``{model}`` templating applied.
+
+        Some upstreams (xAI's Grok CLI proxy) route on a per-model header in
+        addition to the body's ``model`` field; ``"x-grok-model-override":
+        "{model}"`` in the endpoint config expands to the upstream route id.
+        """
+        if endpoint is None:
+            return {}
+        headers = dict(endpoint.headers)
+        if model:
+            headers = {
+                key: value.replace("{model}", str(model)) if isinstance(value, str) else value
+                for key, value in headers.items()
+            }
+        return headers
+
+    def _open_upstream(
+        self,
+        endpoint: EndpointConfig | None,
+        make_request: Any,
+        *,
+        model: str | None = None,
+        timeout: float | None = None,
+        trace: dict[str, Any] | None = None,
+        opener: Any = None,
+    ) -> Any:
+        """Open one upstream request, rotating credential-pool accounts.
+
+        ``make_request(headers)`` must build a fresh ``urllib.request.Request``
+        from the supplied auth headers. For endpoints without a credential
+        pool this is a single ``urlopen``. For pooled endpoints, each attempt
+        leases an account; when the upstream answers with an account-scoped
+        failure (402/429 quota or rate limit, 401/403 credential) the account
+        is cooled down and the request is retried with the next eligible
+        account. Nothing has been written to the client at this point, so the
+        retry is always safe; any other failure propagates unchanged.
+        """
+        open_request = opener or urllib.request.urlopen
+        timeout = self.server.proxy_timeout if timeout is None else timeout
+        registry = getattr(self.server, "credential_pools", None)
+        pool = registry.for_endpoint(endpoint) if (registry is not None and endpoint is not None) else None
+        if pool is None:
+            headers: dict[str, str] = {}
+            if endpoint is not None:
+                headers.update(self.server.auth_cache.auth_headers(endpoint))
+                # Re-apply static headers with `{model}` expanded; same keys,
+                # so the resolved auth header survives.
+                headers.update(self._endpoint_headers(endpoint, model=model))
+            return open_request(make_request(headers), timeout=timeout)
+
+        assert endpoint is not None
+        tried: list[str] = []
+        outcomes: list[str] = []
+        last_error: Exception | None = None
+        for _ in range(pool.attempt_limit):
+            account = pool.select(exclude=tried)
+            if account is None:
+                break
+            tried.append(account.account_id)
+            try:
+                token = pool.credential(account)
+            except Exception as exc:
+                pool.report(account, CredentialOutcome.UNAVAILABLE, error=f"credential:{type(exc).__name__}")
+                outcomes.append("credential_unresolved")
+                last_error = exc
+                continue
+            headers = self._endpoint_headers(endpoint, model=model)
+            headers[endpoint.auth_header_name] = f"{endpoint.auth_header_prefix}{token}"
+            try:
+                response = open_request(make_request(headers), timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                body = exc.read()
+                outcome = classify_http_failure(int(exc.code), body)
+                retry_after = None
+                try:
+                    raw_retry = exc.headers.get("retry-after") if exc.headers else None
+                    retry_after = float(raw_retry) if raw_retry else None
+                except (TypeError, ValueError):
+                    retry_after = None
+                pool.report(account, outcome, retry_after_seconds=retry_after, error=f"http_{exc.code}")
+                outcomes.append(f"{account.account_id}:{outcome.value}")
+                # Re-attach the consumed body so downstream handlers can still
+                # read the upstream error envelope if this is the final attempt.
+                exc.fp = io.BytesIO(body)
+                exc.read = exc.fp.read  # type: ignore[method-assign]
+                if not outcome.rotates:
+                    self._trace_pool(trace, pool, tried, outcomes)
+                    raise
+                last_error = exc
+                continue
+            except Exception as exc:
+                pool.report(account, CredentialOutcome.OTHER)
+                self._trace_pool(trace, pool, tried, outcomes)
+                raise
+            pool.report(account, CredentialOutcome.SUCCESS)
+            self._trace_pool(trace, pool, tried, outcomes, account_id=account.account_id)
+            return response
+        self._trace_pool(trace, pool, tried, outcomes)
+        if last_error is not None:
+            raise last_error
+        raise _CredentialPoolExhausted(pool.pool_id, pool.earliest_recovery())
+
+    def _credential_pool_snapshot(self) -> dict[str, Any]:
+        registry = getattr(self.server, "credential_pools", None)
+        if registry is None:
+            return {}
+        return registry.snapshot()
+
+    @staticmethod
+    def _trace_pool(trace: dict[str, Any] | None, pool: Any, tried: list[str], outcomes: list[str], *, account_id: str | None = None) -> None:
+        if trace is None:
+            return
+        trace["credential_pool"] = pool.pool_id
+        trace["credential_pool_attempts"] = len(tried)
+        if outcomes:
+            trace["credential_pool_rotations"] = list(outcomes)
+        if account_id is not None:
+            trace["credential_account"] = account_id
+
     def _prepare_upstream_body(self, body: dict[str, Any], record: dict[str, Any], endpoint: EndpointConfig | None) -> dict[str, Any]:
         upstream_body = dict(body)
         if endpoint and endpoint.params:
@@ -1562,7 +1700,13 @@ class LMOHandler(BaseHTTPRequestHandler):
                     "latest_receipt_path": str(fleet.latest_receipt_path),
                     "latest": read_latest_fleet_receipt(fleet.latest_receipt_path),
                 },
+                "credential_pools": self._credential_pool_snapshot(),
             })
+            return
+        if path == "/admin/credential-pools":
+            if not self._require_admin_auth():
+                return
+            _json_response(self, 200, {"ok": True, "pools": self._credential_pool_snapshot()})
             return
         if path == "/admin/fleet-sync":
             if not self._require_admin_auth():
@@ -2636,9 +2780,27 @@ class LMOHandler(BaseHTTPRequestHandler):
             if record.get("id") in self.server.codex_adapters:
                 kind = "codex_app_server"
             compat = _compat(endpoint)
+            # Auth headers are resolved per upstream attempt inside
+            # `_open_upstream` (credential pools may rotate accounts); the
+            # dispatch branches below only add request-specific headers.
             headers = {"Content-Type": "application/json"}
-            if endpoint and kind not in {"google-generative-ai", "google-interactions", "google-veo-predict"}:
-                headers.update(self.server.auth_cache.auth_headers(endpoint))
+            route_model = str(record.get("route_model") or "")
+
+            def _request_for(url: str, payload: dict[str, Any], extra: dict[str, str] | None = None) -> Any:
+                # Precedence (lowest → highest): Content-Type, endpoint static
+                # + auth headers, request-specific extras — identical to the
+                # pre-pool ordering.
+                data = json.dumps(payload).encode()
+
+                def make(auth_headers: dict[str, str]) -> urllib.request.Request:
+                    merged = dict(headers)
+                    merged.update(auth_headers)
+                    if extra:
+                        merged.update(extra)
+                    return urllib.request.Request(url, data=data, headers=merged, method="POST")
+
+                return make
+
             if kind == "codex_app_server" and inbound == "chat":
                 authorization_group = self.server.codex_route_groups.get(record["id"])
                 if not isinstance(authorization_group, str) or not authorization_group.strip():
@@ -2727,16 +2889,14 @@ class LMOHandler(BaseHTTPRequestHandler):
                 upstream_body = dict(body)
                 upstream_body["model"] = record["route_model"]
                 client_beta = self.headers.get("anthropic-beta")
-                if client_beta:
-                    headers["anthropic-beta"] = client_beta
+                extra_headers = {"anthropic-beta": client_beta} if client_beta else None
                 url_base = record["endpoint"].rstrip("/")
                 url = url_base + ("/messages" if url_base.endswith("/v1") else "/v1/messages")
-                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
                 response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                 if token_warnings:
                     response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
                 try:
-                    with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                    with self._open_upstream(endpoint, _request_for(url, upstream_body, extra_headers), model=route_model, trace=trace) as r:
                         if body.get("stream") is True:
                             trace.update({"status": r.status, "stream": True})
                             _relay_stream_response(self, r, headers=response_headers)
@@ -2784,9 +2944,28 @@ class LMOHandler(BaseHTTPRequestHandler):
                     self.wfile.write(response)
             elif kind in {"openai-responses", "azure-openai-responses"}:
                 input_items = _responses_input_items(body.get("messages") or [])
+                instructions: str | None = None
+                if compat.system_as_instructions:
+                    # Upstreams like xAI's Grok CLI proxy reject system items
+                    # in `input`; lift them into top-level `instructions`.
+                    system_texts = [
+                        part.get("text", "")
+                        for item in input_items
+                        if item.get("type") == "message" and item.get("role") == "system"
+                        for part in item.get("content") or []
+                        if isinstance(part, dict) and part.get("text")
+                    ]
+                    input_items = [
+                        item for item in input_items
+                        if not (item.get("type") == "message" and item.get("role") == "system")
+                    ]
+                    if system_texts:
+                        instructions = "\n\n".join(system_texts)
                 if not input_items:
                     input_items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": _chat_text(body)}]}]
                 upstream_body: dict[str, Any] = {"model": record["route_model"], "input": input_items}
+                if instructions:
+                    upstream_body["instructions"] = instructions
                 if body.get("max_tokens") is not None:
                     upstream_body["max_output_tokens"] = body.get("max_tokens")
                 if body.get("temperature") is not None and compat.supports_temperature:
@@ -2808,8 +2987,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 if endpoint and endpoint.params:
                     upstream_body = {**endpoint.params, **upstream_body}
                 url = record["endpoint"].rstrip("/") + "/responses"
-                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                with self._open_upstream(endpoint, _request_for(url, upstream_body), model=route_model, trace=trace) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 content, tool_calls = _extract_responses_result(payload)
                 usage = _normalize_responses_usage(payload.get("usage") or {})
@@ -3066,8 +3244,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 upstream_body.update(_anthropic_reasoning_fields_from_chat_body(body))
                 url_base = record["endpoint"].rstrip("/")
                 url = url_base + ("/messages" if url_base.endswith("/v1") else "/v1/messages")
-                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                with self._open_upstream(endpoint, _request_for(url, upstream_body), model=route_model, trace=trace) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 ok = True
                 content, tool_calls, finish_reason = _extract_anthropic_result(payload)
@@ -3125,8 +3302,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             else:
                 upstream_body = self._prepare_upstream_body(body, record, endpoint)
                 url = record["endpoint"].rstrip("/") + "/" + upstream_path
-                req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                with self._open_upstream(endpoint, _request_for(url, upstream_body), model=route_model, trace=trace) as r:
                     response = r.read()
                     ok = 200 <= r.status < 300
                     trace.update({"status": r.status, **self._trace_response_hash(response)})
@@ -3467,10 +3643,8 @@ class LMOHandler(BaseHTTPRequestHandler):
         endpoint: EndpointConfig | None = None
         try:
             endpoint = self._endpoint_for(record)
-            kind = (endpoint.kind if endpoint else "openai").lower()
-            headers = {"Content-Type": "application/json"}
-            if endpoint and kind not in {"google-generative-ai", "google-interactions", "google-veo-predict"}:
-                headers.update(self.server.auth_cache.auth_headers(endpoint))
+            # Auth/static endpoint headers are attached per attempt by
+            # `_open_upstream` so credential pools can rotate accounts.
             # Passthrough: client and upstream both speak the OpenAI
             # Responses dialect. Forward the body verbatim (model rewritten
             # to the upstream route id) so input items, tools, tool_choice,
@@ -3488,12 +3662,18 @@ class LMOHandler(BaseHTTPRequestHandler):
             if endpoint and endpoint.params:
                 upstream_body = {**endpoint.params, **upstream_body}
             url = record["endpoint"].rstrip("/") + "/responses"
-            req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers=headers, method="POST")
+            upstream_data = json.dumps(upstream_body).encode()
+
+            def _make_request(auth_headers: dict[str, str]) -> urllib.request.Request:
+                merged = {"Content-Type": "application/json"}
+                merged.update(auth_headers)
+                return urllib.request.Request(url, data=upstream_data, headers=merged, method="POST")
+
             response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
             if token_warnings:
                 response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
             try:
-                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                with self._open_upstream(endpoint, _make_request, model=str(record.get("route_model") or ""), trace=trace) as r:
                     if body.get("stream") is True:
                         trace.update({"status": r.status, "stream": True})
                         _relay_stream_response(self, r, headers=response_headers)
@@ -3572,6 +3752,12 @@ class LMOHTTPServer(ThreadingHTTPServer):
         self.verbose = verbose
         self.proxy_timeout = proxy_timeout
         self.auth_cache = auth_cache or AuthCache()
+        # Provider-agnostic HTTP credential pools. The registry is shared by
+        # the auth cache (catalog discovery, non-rotating peeks) and by the
+        # request path, which rotates accounts via LMOHandler._open_upstream.
+        if getattr(self.auth_cache, "pools", None) is None:
+            self.auth_cache.pools = CredentialPoolRegistry(getattr(config, "credential_pools", {}) or {})
+        self.credential_pools = self.auth_cache.pools
         # Adapters are injected by the process supervisor so this HTTP layer
         # never discovers auth homes or constructs OAuth credentials.
         self.codex_adapters = dict(codex_adapters or {})
@@ -3776,7 +3962,7 @@ def _append_runtime_catalog_records(records: list[ModelRecord], runtime: Any) ->
 
 
 def create_server(host: str, port: int, config: LMOConfig, store: StateStore, *, verbose: bool = False, codex_adapters: Any = None, codex_runtime: Any = None, codex_runtime_factory: Any = None, codex_route_groups: Any = None, principal_resolver: Any = None, http_failover: Any = None) -> LMOHTTPServer:
-    auth_cache = AuthCache()
+    auth_cache = AuthCache(pools=CredentialPoolRegistry(getattr(config, "credential_pools", {}) or {}))
     if http_failover is None:
         # The CLI reaches this factory. Keep the default fail-closed, while
         # allowing an operator to deliberately activate through the strict
