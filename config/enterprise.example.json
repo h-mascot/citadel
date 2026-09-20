@@ -1382,11 +1382,11 @@
       "target": "llama-qwen38/qwen38-27b-ad-iq3s"
     },
     "qwen38/mtp-fast": {
-      "description": "DEFAULT since 2026-08-19: DFlash 2 (block-diffusion speculative decoding) on signed oMLX 0.6.2-dflash2; stock 4-bit target + 4-bit drafter, block 5. Beats MTPLX on low/no-reasoning burst workloads (+27.6% cold); MTPLX preferred for sustained xhigh reasoning. On-demand launchd.",
+      "description": "DEFAULT since 2026-09-20: Inco Splash (fused Metal kernels, DFlash2 speculative drafts, 8-bit KV) local lane Enterprise :8000; ~44 tok/s decode measured, 3.8x oMLX in SPEED-Bench replication 2026-09-19. Prior DFlash2 default preserved as qwen38/dflash2-parked (LaunchAgent booted out, on-demand).",
       "expose": true,
       "fail_closed": true,
       "max_concurrent_requests": 1,
-      "target": "dflash2-qwen38/Qwen3.8-27B-4bit"
+      "target": "splash-qwen38-27b/incoai/Qwen3.8-27B-Splash"
     },
     "qwen38/mtp-rollback": {
       "description": "Rollback lane: previous MTPLX qwen3.8-27b-mtp-fast route (Youssofal Bare-Speed quant, 60.2 tok/s decode). Sustained-reasoning and fallback option.",
@@ -1401,6 +1401,13 @@
       "fail_closed": true,
       "max_concurrent_requests": 1,
       "target": "rapid-mlx-qwen38-uncensored/qwen38-27b-uncensored-mlx-4bit"
+    },
+    "qwen38/dflash2-parked": {
+      "description": "Parked fallback lane: DFlash 2 block-diffusion speculative decoding on signed oMLX 0.6.2-dflash2 (was default 2026-08-19..2026-09-20, 60.2 tok/s MTPLX-era, dflash2 ~24 tok/s). LaunchAgent booted out at swap; on-demand cold load ~250s via policy load_command.",
+      "target": "dflash2-qwen38/Qwen3.8-27B-4bit",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 1
     }
   },
   "model_roots": [
@@ -1899,7 +1906,7 @@
       "expose_to_openclaw": true,
       "health_timeout_seconds": 30,
       "idle_ttl_seconds": 600,
-      "keep_resident": true,
+      "keep_resident": false,
       "load_command": [
         "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
         "load",
