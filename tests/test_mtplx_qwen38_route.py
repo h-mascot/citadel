@@ -90,11 +90,13 @@ class MtplxRouteContractCase(unittest.TestCase):
         self.assertFalse(endpoint["static_only"])
         self.assertFalse(endpoint["requires_auth"])
         default_alias = config["model_aliases"]["qwen38/mtp-fast"]
-        self.assertEqual(default_alias["target"], "dflash2-qwen38/Qwen3.8-27B-4bit")
+        # Repointed to the Splash lane by 891f65f (2026-09-20, SPEED-Bench evidence);
+        # the dflash2 default is preserved as qwen38/dflash2-parked (on-demand).
+        self.assertEqual(default_alias["target"], "splash-qwen38-27b/incoai/Qwen3.8-27B-Splash")
         self.assertTrue(default_alias["fail_closed"])
         self.assertTrue(default_alias["expose"])
         self.assertEqual(default_alias["max_concurrent_requests"], 1)
-        self.assertIn("DFlash 2", default_alias["description"])
+        self.assertIn("Splash", default_alias["description"])
 
         rollback_alias = config["model_aliases"]["qwen38/mtp-rollback"]
         self.assertEqual(rollback_alias["target"], "mtplx-qwen38/qwen3.8-27b-mtp-fast")
