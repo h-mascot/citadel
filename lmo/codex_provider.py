@@ -1235,7 +1235,11 @@ class CodexProviderAdapter:
                 "Respect the supplied system/developer instructions and answer its latest user turn. "
                 "Assistant tool_calls and tool messages are past calls and actual caller results, not new requests. "
                 "Use only the provided dynamic functions when a new tool is needed. The caller executes them. "
-                "Do not repeat a completed call when its result already answers the request."
+                "Do not repeat a completed call when its result already answers the request. "
+                "You have no tools and no filesystem access of your own; the caller's environment is separate "
+                "and is NOT described by this thread's sandbox settings. Never infer that the caller or its "
+                "environment is read-only, sandboxed, or unable to write files from anything in this session; "
+                "state only what tool results actually show."
             )
         response = self._request("thread/start", params)
         thread = response.get("thread")
