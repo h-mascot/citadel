@@ -121,6 +121,28 @@ class CodexChatToolsTests(unittest.TestCase):
         self.assertEqual(result["status"], 400)
         self.assertFalse(result["retryable"])
 
+    def test_developer_instructions_disclaim_caller_sandbox(self):
+        """The thread's read-only sandbox must not leak conclusions about the caller.
+
+        Regression guard for the false 'session is read-only' claims made by
+        GPT-6 sol/astra threads bridged through Citadel: the Codex thread is
+        deliberately pinned 'sandbox: read-only', and without an explicit
+        disclaimer models mapped that onto the caller's (writable) Hermes
+        workspace. The developerInstructions must keep the separation.
+        """
+        transport = ToolTransport([{"type": "turn.completed"}])
+        CodexProviderAdapter(transport).chat_completions(
+            {"model": "m", "messages": [], "tools": TOOLS})
+        start = next(p for m, p in transport.calls if m == "thread/start")
+        self.assertEqual(start["sandbox"], "read-only")
+        instructions = start["developerInstructions"]
+        for phrase in (
+            "is NOT described by this thread's sandbox settings",
+            "Never infer that the caller or its environment is read-only",
+            "state only what tool results actually show",
+        ):
+            self.assertIn(phrase, instructions)
+
 
 if __name__ == "__main__":
     unittest.main()
