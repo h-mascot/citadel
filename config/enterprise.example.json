@@ -68,6 +68,20 @@
       "fail_closed": true,
       "max_concurrent_requests": 1,
       "target": "daystrom-dspark/GLM-5.3-Flash-EXL3"
+    },
+    "citadel/gpt6-luna": {
+      "description": "GPT-6 Luna through the isolated Citadel Codex account pool.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 2,
+      "target": "openai-codex/gpt-6-luna"
+    },
+    "citadel/gpt6-sol": {
+      "description": "GPT-6 Sol through the isolated Citadel Codex account pool.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 2,
+      "target": "openai-codex/gpt-6-sol"
     }
   },
   "canaries": [
@@ -724,6 +738,25 @@
         "GLM-5.3-Flash-EXL3"
       ],
       "static_only": false
+    },
+    {
+      "name": "daystrom-mimo",
+      "kind": "openai",
+      "base_url": "http://127.0.0.1:18889/v1",
+      "allowed_models": [
+        "mimo-v2.6-flash"
+      ],
+      "static_models": [
+        "mimo-v2.6-flash"
+      ],
+      "static_only": false,
+      "auth_header": false,
+      "requires_auth": false,
+      "enabled": true,
+      "local_inference": true,
+      "capability_profile": "exact_passthrough",
+      "failure_domain": "local-daystrom",
+      "max_concurrent_requests": 8
     },
     {
       "allowed_models": [
@@ -1432,6 +1465,18 @@
       "failure_domain": "openai-codex-service",
       "provider": "openai-codex",
       "upstream_model": "gpt-6-astra"
+    },
+    "openai-codex/gpt-6-luna": {
+      "account_pool": "henry-codex",
+      "failure_domain": "openai-codex-service",
+      "provider": "openai-codex",
+      "upstream_model": "gpt-6-luna"
+    },
+    "openai-codex/gpt-6-sol": {
+      "account_pool": "henry-codex",
+      "failure_domain": "openai-codex-service",
+      "provider": "openai-codex",
+      "upstream_model": "gpt-6-sol"
     }
   },
   "policies": {
@@ -3151,7 +3196,7 @@
           }
         },
         "personal": {
-          "auth_home": "/Users/enterprise/.citadel/codex-accounts/luna",
+          "auth_home": "/Users/enterprise/.citadel/codex-accounts/personal",
           "authorization_group": "henry-codex",
           "containment_verified": true,
           "enabled": true,
