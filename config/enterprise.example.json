@@ -3218,7 +3218,7 @@
           "authorization_group": "henry-codex",
           "containment_verified": true,
           "enabled": true,
-          "max_concurrent_turns": 1,
+          "max_concurrent_turns": 2,
           "priority": 200,
           "transport": {
             "argv": [
@@ -3234,7 +3234,7 @@
           "authorization_group": "henry-codex",
           "containment_verified": true,
           "enabled": true,
-          "max_concurrent_turns": 1,
+          "max_concurrent_turns": 2,
           "priority": 100,
           "transport": {
             "argv": [
