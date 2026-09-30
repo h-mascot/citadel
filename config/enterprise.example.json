@@ -80,7 +80,7 @@
       "description": "GPT-6.1 Sol through the isolated Citadel Codex account pool.",
       "expose": true,
       "fail_closed": true,
-      "max_concurrent_requests": 6,
+      "max_concurrent_requests": 3,
       "target": "openai-codex/gpt-6.1-sol"
     },
     "citadel/gpt6-sol": {
@@ -3219,7 +3219,6 @@
           "authorization_group": "henry-codex",
           "containment_verified": true,
           "enabled": true,
-          "max_concurrent_turns": 2,
           "priority": 200,
           "transport": {
             "argv": [
@@ -3235,7 +3234,6 @@
           "authorization_group": "henry-codex",
           "containment_verified": true,
           "enabled": true,
-          "max_concurrent_turns": 2,
           "priority": 100,
           "transport": {
             "argv": [
@@ -3251,7 +3249,6 @@
           "authorization_group": "henry-codex",
           "containment_verified": true,
           "enabled": true,
-          "max_concurrent_turns": 2,
           "priority": 300,
           "transport": {
             "argv": [
