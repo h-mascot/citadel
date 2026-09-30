@@ -80,7 +80,7 @@
       "description": "GPT-6.1 Sol through the isolated Citadel Codex account pool.",
       "expose": true,
       "fail_closed": true,
-      "max_concurrent_requests": 2,
+      "max_concurrent_requests": 4,
       "target": "openai-codex/gpt-6.1-sol"
     },
     "citadel/gpt6-sol": {
