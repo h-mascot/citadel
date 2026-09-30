@@ -76,6 +76,13 @@
       "max_concurrent_requests": 2,
       "target": "openai-codex/gpt-6-luna"
     },
+    "citadel/gpt61-sol": {
+      "description": "GPT-6.1 Sol through the isolated Citadel Codex account pool.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 2,
+      "target": "openai-codex/gpt-6.1-sol"
+    },
     "citadel/gpt6-sol": {
       "description": "GPT-6 Sol through the isolated Citadel Codex account pool.",
       "expose": true,
@@ -1179,7 +1186,7 @@
       "target": "kimi-code/kimi-k2.7-code"
     },
     "citadel/deepseek": {
-      "description": "REPOINT 2026-09-19: target moved to resident DeepSeek-v4.1-Flash-EXL3 (vLLM, tool-capable, verified). Prior target deepseek-v4-flash-vision-exp-ablit is not loaded on dspark (404s on tool requests; chat-only recovery). DEFAULT 2026-09-01: DeepSeek V4 Flash Vision-Exp ABLITERATED local lane (Keys rev 48095b34, MTP k=6, vision-capable) on dual DGX Spark via daystrom-dspark-ablit. Previously official 0731 text lane (st",
+      "description": "REPOINT 2026-09-25: target moved to resident deepseek-v4-flash-vision-exp-ablit (Keys 48095b34, MTP k=6, vision-capable, tools OK) on dual DGX Spark via daystrom-dspark-ablit 127.0.0.1:18888 -> U1:8888. Prior: DeepSeek-v4.1-Flash-EXL3 (head died ~35h before switch; chat-only). Fallback dflash2-qwen38 unchanged.",
       "expose": true,
       "fail_closed": false,
       "failover": {
@@ -1197,7 +1204,28 @@
         "overall_deadline_ms": 120000
       },
       "max_concurrent_requests": 6,
-      "target": "daystrom-dspark-ablit/DeepSeek-v4.1-Flash-EXL3"
+      "target": "daystrom-dspark-ablit/deepseek-v4-flash-vision-exp-ablit"
+    },
+    "citadel/dgx": {
+      "description": "Stable DGX lane for daily crew work; maps to whatever model is promoted on the dual DGX Spark via daystrom-dspark-ablit 127.0.0.1:18888 -> U1:8888. Current: deepseek-v4-flash-vision-exp-ablit (Keys 48095b34, MTP k=6, vision-capable). Promotion contract: start new model, direct probe, repoint ONLY this target, routed nonce probe. citadel/deepseek remains the explicit DeepSeek route. Local fallback dflash2-qwen38. Wired 2026-09-30.",
+      "expose": true,
+      "fail_closed": false,
+      "failover": {
+        "candidates": [
+          {
+            "apis": [
+              "chat_completions"
+            ],
+            "target": "dflash2-qwen38/Qwen3.8-27B-4bit"
+          }
+        ],
+        "local_only": true,
+        "max_attempts": 2,
+        "mode": "active",
+        "overall_deadline_ms": 120000
+      },
+      "max_concurrent_requests": 6,
+      "target": "daystrom-dspark-ablit/deepseek-v4-flash-vision-exp-ablit"
     },
     "citadel/deepseek-vision": {
       "description": "DeepSeek V4 Flash Vision Exp via OpenRouter; experimental hosted image-in/text-out route, not local Daystrom residency.",
@@ -1471,6 +1499,12 @@
       "failure_domain": "openai-codex-service",
       "provider": "openai-codex",
       "upstream_model": "gpt-6-luna"
+    },
+    "openai-codex/gpt-6.1-sol": {
+      "account_pool": "henry-codex",
+      "failure_domain": "openai-codex-service",
+      "provider": "openai-codex",
+      "upstream_model": "gpt-6.1-sol"
     },
     "openai-codex/gpt-6-sol": {
       "account_pool": "henry-codex",
@@ -3188,7 +3222,7 @@
           "priority": 200,
           "transport": {
             "argv": [
-              "/Users/enterprise/.local/bin/codex",
+              "/Users/enterprise/.citadel/codex-cli-0.159.2/node_modules/.bin/codex",
               "app-server"
             ],
             "cwd": "/Users/enterprise/.citadel/codex-runtime/herald",
@@ -3204,7 +3238,7 @@
           "priority": 100,
           "transport": {
             "argv": [
-              "/Users/enterprise/.local/bin/codex",
+              "/Users/enterprise/.citadel/codex-cli-0.159.2/node_modules/.bin/codex",
               "app-server"
             ],
             "cwd": "/Users/enterprise/.citadel/codex-runtime/personal",
