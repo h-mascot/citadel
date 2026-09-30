@@ -3205,7 +3205,8 @@
           "enabled": true,
           "profiles": [
             "personal",
-            "herald"
+            "herald",
+            "curacel"
           ],
           "rebind_on_preoutput_quota": true
         }
@@ -3242,6 +3243,22 @@
               "app-server"
             ],
             "cwd": "/Users/enterprise/.citadel/codex-runtime/personal",
+            "kind": "stdio"
+          }
+        },
+        "curacel": {
+          "auth_home": "/Users/enterprise/.citadel/codex-accounts/curacel",
+          "authorization_group": "henry-codex",
+          "containment_verified": true,
+          "enabled": true,
+          "max_concurrent_turns": 2,
+          "priority": 300,
+          "transport": {
+            "argv": [
+              "/Users/enterprise/.citadel/codex-cli-0.159.2/node_modules/.bin/codex",
+              "app-server"
+            ],
+            "cwd": "/Users/enterprise/.citadel/codex-runtime/curacel",
             "kind": "stdio"
           }
         }
