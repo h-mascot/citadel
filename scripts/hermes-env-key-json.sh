@@ -2,20 +2,5 @@
 set -euo pipefail
 key_name="${1:?environment key required}"
 env_path="${2:-/Users/enterprise/.hermes/.env}"
-python3 - "$key_name" "$env_path" <<'PY'
-import json, pathlib, sys
-key_name = sys.argv[1]
-env_path = pathlib.Path(sys.argv[2]).expanduser()
-value = None
-for line in env_path.read_text(errors='ignore').splitlines():
-    stripped = line.strip()
-    if not stripped or stripped.startswith('#') or '=' not in stripped:
-        continue
-    key, raw = stripped.split('=', 1)
-    if key.strip() == key_name:
-        value = raw.strip().strip('"').strip("'")
-        break
-if not value:
-    raise SystemExit(f'missing {key_name} in {env_path}')
-print(json.dumps({'values': {key_name: value}}))
-PY
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 "$script_dir/hermes_env_key_json.py" "$key_name" "$env_path"
