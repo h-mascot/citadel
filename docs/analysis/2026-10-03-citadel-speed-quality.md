@@ -110,6 +110,12 @@ The benchmark exercises the gateway path with a fresh temporary SQLite store and
 - Spock's Tailscale SSH remains policy-denied. No alternate route was used, so that cross-host follow-up remains open.
 - During investigation, an overbroad config/process-environment diagnostic exposed credential values in private tool output. No values are included in this report or its linked artifacts, and no credential rotation was performed.
 
+## Incident addendum: credential-helper recovery
+
+- Causal evidence separates two incidents. Before the production rollout, the GLM helper timed out at `10:39Z` when invoked through Homebrew Bash; the same helper resolved through `/bin/bash`. After the rollout, the Azure helper began failing at `14:30:26Z` because Ada no longer had any of the retired OpenClaw candidate files; there were 54 such failures by `15:00Z`.
+- The local main helper paths were activated by a clean fast-forward to `4905db6` at `2026-10-03T15:08:04Z`. The Azure helper now reads the current Hermes provider key first and retains the old OpenClaw fallback; the core Citadel release remains `94ab84501ea52417bbbd2fb58a07b655c4d35125`.
+- Read-only checks of the absolute main-path helpers succeeded with output suppressed: Azure `exit=0` in 1.088 seconds and Hermes `exit=0` in 0.039 seconds. No service restart, release-symlink change, runtime-config edit, credential edit, or secret output was involved. These helper checks do not establish that all upstream routes are healthy; HTTP acceptance and broader route health remain separate evidence.
+
 ## Implemented changes
 
 - `StateStore.try_begin_request` reconciles one model's active count and persists the admission writes in one StateStore transaction, skips active-row JSON decoding when fairness is disabled, and writes `request_started` in the same transaction; this is not a cross-connection snapshot guarantee.
