@@ -2,10 +2,10 @@
 
 ## Scope and guardrails
 
-- Checkout: `/Users/enterprise/.codex/worktrees/526c/citadel`, base `8f60b3c`.
-- Local main `/Users/enterprise/Code/citadel` is clean at the same commit.
-- Production Python files are byte-identical to local main; the deployed symlink marker is `33c747e5c03780535ddae23115f82590ccfd1667`.
-- This worker used hermetic loopback benchmarks. The final CLI status smoke opened the configured production SQLite through normal `StateStore` initialization and idempotently created `idx_model_snapshots_route_model`; no application rows or configuration files were intentionally rewritten. The root task separately performed authenticated read-only status/models/pool GETs and one minimal live `gpt-6.1-sol` generation smoke; that smoke returned `429 accounts_busy` after 30.1028 seconds and is recorded at `/Users/enterprise/.agents/geordi/ledgers/citadel-speed-quality-20261003-live-smoke.json`.
+- Historical benchmark source: checkout `/Users/enterprise/.codex/worktrees/526c/citadel`, base `8f60b3c`.
+- The final production code is the immutable release `94ab84501ea52417bbbd2fb58a07b655c4d35125`, with `/Users/enterprise/Services/Citadel/app` pointing to that release and `DEPLOYED_SHA` matching it. The documentation update is source-only and is not deployed.
+- Production runtime configuration is external to the release at `/Users/enterprise/Services/Citadel/runtime/enterprise.example.json`, mode `0600`, SHA-256 `d402ba17f995b3072faecf5fa37700aaf70006d1de1819abc1c386da59a3b535`. The source example config and this external runtime config intentionally remain separate.
+- This worker used hermetic loopback benchmarks. An earlier CLI status diagnostic opened the configured production SQLite through normal `StateStore` initialization and idempotently created `idx_model_snapshots_route_model`; no application rows or configuration files were intentionally rewritten. The final deployment gate used temporary state instead of production state.
 - The implementation target is the local gateway admission/accounting path; upstream model latency and account capacity are separate.
 
 ## Baseline evidence (before code changes)
@@ -75,7 +75,7 @@ At 10:37:51Z, the live past-hour sample was 331 requests, 318 successful, 10 `ac
 
 ## System map and production identity
 
-The production entry is launchd `ai.enterprise.citadel` (PID 49636 when checked read-only), running Python 3.14.7 as `python -m lmo --config /Users/enterprise/Services/Citadel/app/config/enterprise.example.json serve --host 100.104.229.62 --port 18100`, with working directory `/Users/enterprise/Services/Citadel/app` and release symlink marker `33c747e5c03780535ddae23115f82590ccfd1667`. The request path is:
+The production entry is launchd `ai.enterprise.citadel` (PID `96972` when checked read-only), running Python 3.14.7 with `--config /Users/enterprise/Services/Citadel/runtime/enterprise.example.json`, working directory `/Users/enterprise/Services/Citadel/app`, and release symlink marker `94ab84501ea52417bbbd2fb58a07b655c4d35125`. The fleet-sync process was PID `5582`; its launchd `WatchPaths` points to the same external runtime config. The request path is:
 
 ```text
 ThreadingHTTPServer → auth/alias/model lookup → StateStore admission/fairness
@@ -87,6 +87,29 @@ admin/status and the status UI are separate read/status paths.
 
 The benchmark exercises the gateway path with a fresh temporary SQLite store and fake loopback upstream; it does not replay the live 1,580,363-event database. No startup, UI-rendering, accessibility, or browser-navigation improvement was measured.
 
+## Final rollout and production verification
+
+- Release `94ab84501ea52417bbbd2fb58a07b655c4d35125` was promoted after the full pre-deploy gate. The staged release contained 145 tracked Git paths, all exact matches for the immutable release blob set. Both launchd plists use the external runtime config; the service plist has no `WatchPaths`, while fleet-sync watches the external config.
+- The protected rollback material is under `/Users/enterprise/Services/Citadel/backups/rollout-20261003T120327Z` (directory mode `0700`, manifest mode `0600`). The rollback entry point is:
+
+  ```text
+  CITADEL_RUNTIME_CONFIG=/Users/enterprise/Services/Citadel/runtime/enterprise.example.json \
+  bash scripts/deploy-to-services.sh rollback \
+    --service-root /Users/enterprise/Services/Citadel \
+    --runtime-config /Users/enterprise/Services/Citadel/runtime/enterprise.example.json
+  ```
+
+- Direct `/admin/status` and Caddy `/admin/status` returned HTTP 200. Caddy `/v1/models` returned HTTP 200 with 145 models, while unauthenticated `/v1/models` returned HTTP 401.
+- `citadel/sol` streamed successfully and resolved to `openai-codex/gpt-5.6-sol`; `citadel/gpt61-sol` completed non-streaming successfully and resolved to `openai-codex/gpt-6.1-sol`. The sanitized live traces and process evidence are recorded in the [code verification](/Users/enterprise/.agents/geordi/ledgers/citadel-rollout-20261003-code-verification.json), [HTTP verification](/Users/enterprise/.agents/geordi/ledgers/citadel-rollout-20261003-http-verification.json), [process verification](/Users/enterprise/.agents/geordi/ledgers/citadel-rollout-20261003-process-verification.json), and [live acceptance](/Users/enterprise/.agents/geordi/ledgers/citadel-rollout-20261003-live-acceptance.json) records.
+- The bounded post-restart acceptance window completed 20 requests: 18 successes and 2 finite-window Azure `gpt-5.6-luna` upstream rate limits (`429`). No new lock-error occurrences were observed; stale leases were gone, and the one active request observed at capture time was current work.
+- The final focused correction set passed 20 tests. The full pre-deploy pytest gate passed 696 tests, 2 skips, and 275 subtests. `scripts/gate.sh` now uses temporary state and authenticated live checks; the final deployment used the already-passed full gate before promotion.
+
+### Cross-host status and diagnostic hygiene
+
+- On Scotty's `castlemascot-r1`, the cancelled Kimi fallback was removed and the fallback hot reload completed. Both the default and main-agent fallback lists are now `[openai/gpt-5.5, citadel-frontier/zai/glm-5.2]`; the retained backup and health evidence are separate from this report.
+- Spock's Tailscale SSH remains policy-denied. No alternate route was used, so that cross-host follow-up remains open.
+- During investigation, an overbroad config/process-environment diagnostic exposed credential values in private tool output. No values are included in this report or its linked artifacts, and no credential rotation was performed.
+
 ## Implemented changes
 
 - `StateStore.try_begin_request` reconciles one model's active count and persists the admission writes in one StateStore transaction, skips active-row JSON decoding when fairness is disabled, and writes `request_started` in the same transaction; this is not a cross-connection snapshot guarantee.
@@ -97,16 +120,15 @@ The benchmark exercises the gateway path with a fresh temporary SQLite store and
 
 ## Verification
 
-- Combined focused command passed: `python3 -m unittest tests.test_codex_provider tests.test_state_performance tests.test_workflow tests.test_citadel_2026_07_02_hardening -q` — 135 tests, 66.482 seconds, `OK`.
-- `python3 -m compileall -q lmo scripts tests/test_state_performance.py` passed, and `git diff --check` passed.
-- The same-input before/after state and HTTP captures above passed. State coverage includes fairness-disabled row skipping, lexical collision precedence, admission atomicity, and observer-verified cleanup after both SQLite `RAISE(FAIL)` and `RAISE(ROLLBACK)` completion-event failures.
-- The full `bash scripts/gate.sh` was attempted. Its unittest phase hung in `tests.test_deploy_to_services.DeployToServicesCliTests.test_check_launch_agents_rejects_checkout_paths` (the test has no timeout); it was interrupted after roughly two minutes. The full gate is therefore not claimed green, and this run does not establish that the hang predated the patch.
-- Independent `codex-review --mode local --full-access` completed with `No actionable regressions were found`; its focused state/provider/integration checks and benchmark smoke runs passed. The final patch keeps completion cleanup durable before optional event insertion and explicitly closes provider event iterators on terminal/error/buffered paths, logging rare close failures without replacing the original classification.
+- Historical focused baseline: `python3 -m unittest tests.test_codex_provider tests.test_state_performance tests.test_workflow tests.test_citadel_2026_07_02_hardening -q` passed 135 tests, and the same-input before/after state and HTTP captures above passed.
+- The final focused correction set passed 20 tests in 14.310 seconds. The full pre-deploy pytest gate passed 696 tests, 2 skips, and 275 subtests in 184.29 seconds.
+- The earlier gate hang was diagnosed and corrected: the deployment archive path used a file-backed macOS-safe extraction flow, and the deployment test coverage gained bounded synchronization for the response-body-before-finally race. The final gate completed before promotion; the stale “full gate not green” result above is historical and no longer describes the release.
+- Independent review found no actionable deployment-diff regressions. The final patch keeps completion cleanup durable before optional event insertion and explicitly closes provider event iterators on terminal/error/buffered paths, logging rare close failures without replacing the original classification.
 
-This worker did not deploy, restart, push, or merge. The CLI smoke did perform the documented idempotent schema-index creation in production; no application rows or configuration files were intentionally changed. The live account-capacity failure remains a separate operational issue until separately fixed and deployed; the gateway savings measured here are local loopback savings and do not explain the observed account wait.
+Deployment and restart were completed for the production release; no push was made. This report update is documentation-only and is not deployed. The CLI diagnostic's idempotent schema-index creation remains disclosed above; the final gate used temporary state. The live Azure account-capacity rate limits remain a separate operational issue, and the gateway savings measured here are local loopback savings rather than an attribution of upstream latency.
 
 ## Ranked follow-ups
 
-1. Roll out and rehearse recovery/account-capacity checks separately; the live `accounts_busy` wait remains the dominant observed latency.
-2. Capture and verify the reproducible production release/config marker during the next deployment and rerun direct/Caddy status plus a minimal generation smoke.
-3. Resolve stale cancelled Kimi callers and the fleet Spock sync failure before treating cross-host adoption as complete.
+1. Monitor upstream provider quota and account capacity, especially the finite-window Azure `gpt-5.6-luna` `429`s; these remain outside the local gateway patch.
+2. Preserve and rehearse the external-config rollback path using `/Users/enterprise/Services/Citadel/backups/rollout-20261003T120327Z` and the command recorded above.
+3. Treat cross-host adoption as only partially complete: Scotty's Kimi cleanup and fallback hot reload are complete, while Spock's SSH route remains policy-denied.
