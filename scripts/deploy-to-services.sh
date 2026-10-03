@@ -3,7 +3,7 @@
 set +x
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 SOURCE_ROOT="${CITADEL_SOURCE_ROOT:-$(cd -- "$SCRIPT_DIR/.." && pwd)}"
 SERVICE_ROOT="${CITADEL_SERVICE_ROOT:-$HOME/Services/Citadel}"
 APP_DIR="$SERVICE_ROOT/app"
@@ -19,6 +19,7 @@ HOST="${CITADEL_HOST:-100.104.229.62}"
 PORT="${CITADEL_PORT:-18100}"
 BASE_URL="${CITADEL_BASE_URL:-http://${HOST}:${PORT}}"
 WAIT_SECONDS="${CITADEL_DEPLOY_WAIT_SECONDS:-30}"
+RUNTIME_CONFIG="${CITADEL_RUNTIME_CONFIG:-}"
 
 REF="HEAD"
 SMOKE_MODEL=""
@@ -33,39 +34,41 @@ PROXY_AUTH_ENABLED=0
 source "$SCRIPT_DIR/proxy-secret.sh"
 
 usage() {
-  cat <<'USAGE'
-Usage: scripts/deploy-to-services.sh <command> [options]
-
-Commands:
-  check       Validate the clean source checkout without changing Services.
-  check-launch-agents  Validate installed service and fleet-sync runtime paths.
-  promote     Test, archive, install, restart, and smoke the selected commit.
-  rollback    Switch back to PREVIOUS_APP, or to a supplied release SHA.
-  status      Show source/deployment identity and live listener health.
-
-Options for check/promote:
-  --ref REF             Git ref to promote (default: HEAD).
-  --service-root DIR    Runtime root (default: ~/Services/Citadel).
-  --smoke-model MODEL   Also send a small real chat request after restart.
-  --skip-tests          Skip pytest; compile and config validation still run.
-  -h, --help            Show this help.
-
-Options for rollback:
-  [SHA]                 Release SHA under ~/Services/Citadel/releases.
-  --service-root DIR    Runtime root (default: ~/Services/Citadel).
-  -h, --help            Show this help.
-
-Promotion contract:
-  1. Source must have no staged, unstaged, or untracked changes.
-  2. Tests, Python compilation, and config loading must pass.
-  3. A git archive is installed under releases/<full-sha>.
-  4. app is a stable symlink to the selected immutable release.
-  5. LaunchAgent ai.enterprise.citadel is restarted and /v1/models is non-empty.
-  6. On failure after the switch, the previous app target is restored.
-
-State lives outside releases at ~/.citadel/state.sqlite. The source checkout
-remains editable; only committed, verified archives reach Services.
-USAGE
+  printf '%s\n' \
+    'Usage: scripts/deploy-to-services.sh <command> [options]' \
+    '' \
+    'Commands:' \
+    '  check       Validate the clean source checkout without changing Services.' \
+    '  check-launch-agents  Validate installed service and fleet-sync runtime paths.' \
+    '  promote     Test, archive, install, restart, and smoke the selected commit.' \
+    '  rollback    Switch back to PREVIOUS_APP, or to a supplied release SHA.' \
+    '  status      Show source/deployment identity and live listener health.' \
+    '' \
+    'Options for check/promote:' \
+    '  --ref REF             Git ref to promote (default: HEAD).' \
+    '  --service-root DIR    Runtime root (default: ~/Services/Citadel).' \
+    '  --runtime-config PATH Absolute runtime config (default: app/config/enterprise.example.json).' \
+    '                        Also accepts absolute CITADEL_RUNTIME_CONFIG.' \
+    '  --smoke-model MODEL   Also send a small real chat request after restart.' \
+    '  --skip-tests          Skip pytest; compile and config validation still run.' \
+    '  -h, --help            Show this help.' \
+    '' \
+    'Options for rollback:' \
+    '  [SHA]                 Release SHA under ~/Services/Citadel/releases.' \
+    '  --service-root DIR    Runtime root (default: ~/Services/Citadel).' \
+    '  --runtime-config PATH Absolute runtime config (also accepts CITADEL_RUNTIME_CONFIG).' \
+    '  -h, --help            Show this help.' \
+    '' \
+    'Promotion contract:' \
+    '  1. Source must have no staged, unstaged, or untracked changes.' \
+    '  2. Tests, Python compilation, and config loading must pass.' \
+    '  3. A git archive is installed under releases/<full-sha>.' \
+    '  4. app is a stable symlink to the selected immutable release.' \
+    '  5. LaunchAgent ai.enterprise.citadel is restarted and /v1/models is non-empty.' \
+    '  6. On failure after the switch, the previous app target is restored.' \
+    '' \
+    'State lives outside releases at ~/.citadel/state.sqlite. The source checkout' \
+    'remains editable; only committed, verified archives reach Services.'
 }
 
 die() {
@@ -99,6 +102,13 @@ parse_common_options() {
         PREVIOUS_SHA_FILE="$SERVICE_ROOT/PREVIOUS_SHA"
         shift 2
         ;;
+      --runtime-config)
+        (($# >= 2)) || die "--runtime-config requires a value"
+        [[ -n "$2" ]] || die "--runtime-config requires a non-empty path"
+        RUNTIME_CONFIG="$2"
+        validate_runtime_config_path
+        shift 2
+        ;;
       --smoke-model)
         (($# >= 2)) || die "--smoke-model requires a value"
         SMOKE_MODEL="$2"
@@ -127,6 +137,21 @@ source_sha() {
   source_git rev-parse --verify "$REF^{commit}"
 }
 
+validate_runtime_config_path() {
+  if [[ -n "$RUNTIME_CONFIG" && "$RUNTIME_CONFIG" != /* ]]; then
+    die "runtime config path must be absolute: $RUNTIME_CONFIG"
+  fi
+}
+
+runtime_config_for_tree() {
+  local tree="$1"
+  if [[ -n "$RUNTIME_CONFIG" ]]; then
+    printf '%s\n' "$RUNTIME_CONFIG"
+  else
+    printf '%s/config/enterprise.example.json\n' "$tree"
+  fi
+}
+
 assert_source_checkout() {
   [[ -d "$SOURCE_ROOT/.git" || -f "$SOURCE_ROOT/.git" ]] || die "not a Git checkout: $SOURCE_ROOT"
   source_git diff --quiet || die "source has unstaged changes; commit or stash them first"
@@ -136,7 +161,7 @@ assert_source_checkout() {
 
 validate_tree() {
   local tree="$1"
-  local config="$tree/config/enterprise.example.json"
+  local config="${2:-$(runtime_config_for_tree "$tree")}"
   [[ -f "$config" ]] || die "missing deployment config: $config"
   [[ -x "$PYTHON_BIN" ]] || die "Python runtime is not executable: $PYTHON_BIN"
 
@@ -161,78 +186,29 @@ validate_source() {
   info "source is clean: $sha"
   if (( SKIP_TESTS == 0 )); then
     info "running full pytest suite"
-    (cd "$SOURCE_ROOT" && "$PYTHON_BIN" -m pytest tests/ -q)
+    # The runtime config is a deploy-script input, not test-suite ambient
+    # state. Keep external-config promotion hermetic for subprocess fixtures.
+    (cd "$SOURCE_ROOT" && env -u CITADEL_RUNTIME_CONFIG "$PYTHON_BIN" -m pytest tests/ -q)
   else
     info "pytest skipped by explicit flag"
   fi
-  validate_tree "$SOURCE_ROOT"
+  validate_tree "$SOURCE_ROOT" "$(runtime_config_for_tree "$SOURCE_ROOT")"
 }
 
 validate_installed_launch_agents() {
   local launcher="$APP_DIR/scripts/run-with-proxy-secret.sh"
-  local config="$APP_DIR/config/enterprise.example.json"
-  "$PYTHON_BIN" - "$PLIST" "$FLEET_PLIST" "$APP_DIR" "$launcher" "$config" <<'PY'
-import plistlib
-import sys
-from pathlib import Path
-
-service_plist, fleet_plist, app_dir, launcher, config = sys.argv[1:]
-expected = {
-    service_plist: "ai.enterprise.citadel",
-    fleet_plist: "ai.enterprise.citadel.fleet-sync",
-}
-for raw_path, label in expected.items():
-    path = Path(raw_path)
-    if not path.is_file():
-        raise SystemExit(f"installed LaunchAgent is missing: {path}")
-    with path.open("rb") as handle:
-        data = plistlib.load(handle)
-    args = data.get("ProgramArguments") or []
-    if data.get("Label") != label:
-        raise SystemExit(f"installed LaunchAgent has wrong label: {path}")
-    if not args or args[0] != launcher or config not in args:
-        raise SystemExit(f"installed LaunchAgent does not target immutable app paths: {path}")
-    if data.get("WorkingDirectory") != app_dir:
-        raise SystemExit(f"installed LaunchAgent has wrong working directory: {path}")
-    if "CITADEL_PROXY_API_KEY" in (data.get("EnvironmentVariables") or {}):
-        raise SystemExit(f"installed LaunchAgent must not embed proxy credentials: {path}")
-PY
+  local config="$(runtime_config_for_tree "$APP_DIR")"
+  "$PYTHON_BIN" "$SCRIPT_DIR/deploy_to_services.py" validate-launch-agents \
+    "$PLIST" "$FLEET_PLIST" "$APP_DIR" "$launcher" "$config"
   info "installed service and fleet-sync LaunchAgent paths OK"
 }
 
 configure_proxy_auth() {
-  local config="$APP_DIR/config/enterprise.example.json"
+  local config="$(runtime_config_for_tree "$APP_DIR")"
   local env_name
   PROXY_AUTH_ENABLED=0
   [[ -f "$config" ]] || return 0
-  env_name="$($PYTHON_BIN - "$config" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as handle:
-    data = json.load(handle)
-
-def env_name(value):
-    return value.strip() if isinstance(value, str) else ""
-
-fleet_sync = data.get("fleet_sync")
-if fleet_sync is None:
-    fleet_sync = {}
-if not isinstance(fleet_sync, dict):
-    raise SystemExit("fleet_sync must be an object")
-server_env = env_name(data.get("proxy_api_key_env"))
-fleet_env = env_name(fleet_sync.get("proxy_api_key_env"))
-if server_env != fleet_env:
-    raise SystemExit(
-        "server and fleet proxy_api_key_env must both equal CITADEL_PROXY_API_KEY"
-    )
-if server_env and server_env != "CITADEL_PROXY_API_KEY":
-    raise SystemExit(
-        "server and fleet proxy_api_key_env must both equal CITADEL_PROXY_API_KEY"
-    )
-print(server_env)
-PY
-)"
+  env_name="$($PYTHON_BIN "$SCRIPT_DIR/deploy_to_services.py" proxy-auth-env "$config")"
   [[ -n "$env_name" ]] || return 0
   citadel_load_proxy_secret || exit 1
   PROXY_AUTH_ENABLED=1
@@ -254,14 +230,31 @@ make_release() {
 
   if [[ -d "$release_dir" ]]; then
     info "release already present: $release_dir"
-    validate_tree "$release_dir"
+    validate_tree "$release_dir" "$(runtime_config_for_tree "$release_dir")"
     return 0
   fi
 
   STAGE_DIR="$(mktemp -d "$RELEASES_DIR/.staging.XXXXXX")"
   info "archiving $sha into $STAGE_DIR"
-  source_git archive --format=tar "$sha" | tar -xf - -C "$STAGE_DIR"
-  validate_tree "$STAGE_DIR"
+  # Keep git archive and tar separate.  macOS tar may close a pipe after
+  # extracting the complete payload, which makes a correct archive look like
+  # a failed promotion under pipefail.
+  local archive_path archive_rc tar_rc
+  archive_path="$(mktemp "${TMPDIR:-/tmp}/citadel-release.XXXXXX.tar")"
+  set +e
+  source_git archive --format=tar --output="$archive_path" "$sha"
+  archive_rc=$?
+  if (( archive_rc == 0 )); then
+    tar -xf "$archive_path" -C "$STAGE_DIR"
+    tar_rc=$?
+  else
+    tar_rc=0
+  fi
+  rm -f "$archive_path"
+  set -e
+  (( archive_rc == 0 )) || die "git archive failed (status $archive_rc)"
+  (( tar_rc == 0 )) || die "failed to extract release archive (tar status $tar_rc)"
+  validate_tree "$STAGE_DIR" "$(runtime_config_for_tree "$STAGE_DIR")"
   mv "$STAGE_DIR" "$release_dir"
   STAGE_DIR=""
   info "immutable release installed: $release_dir"
@@ -410,7 +403,7 @@ print(f"chat smoke OK: {content!r}")
 }
 
 ensure_codex_runtime_dirs() {
-  local config="$APP_DIR/config/enterprise.example.json"
+  local config="$(runtime_config_for_tree "$APP_DIR")"
   "$PYTHON_BIN" "$SCRIPT_DIR/ensure_codex_runtime_dirs.py" "$config"
 }
 
@@ -467,7 +460,10 @@ rollback() {
     target_sha="$(tr -d '[:space:]' < "$PREVIOUS_SHA_FILE" 2>/dev/null || true)"
   fi
   [[ -d "$target" ]] || die "rollback target is not a directory: $target"
-  validate_tree "$target"
+  validate_tree "$target" "$(runtime_config_for_tree "$target")"
+  if [[ -n "$RUNTIME_CONFIG" ]]; then
+    validate_installed_launch_agents
+  fi
 
   if [[ -L "$APP_DIR" ]]; then
     current_target="$(readlink "$APP_DIR")"
@@ -525,6 +521,7 @@ status() {
 }
 
 main() {
+  validate_runtime_config_path
   if (($# == 0)); then
     usage
     exit 2
@@ -565,6 +562,13 @@ main() {
             PREVIOUS_SHA_FILE="$SERVICE_ROOT/PREVIOUS_SHA"
             shift 2
             ;;
+          --runtime-config)
+            (($# >= 2)) || die "--runtime-config requires a value"
+            [[ -n "$2" ]] || die "--runtime-config requires a non-empty path"
+            RUNTIME_CONFIG="$2"
+            validate_runtime_config_path
+            shift 2
+            ;;
           -h|--help)
             usage
             exit 0
@@ -593,6 +597,13 @@ main() {
             DEPLOYED_SHA_FILE="$SERVICE_ROOT/DEPLOYED_SHA"
             PREVIOUS_APP_FILE="$SERVICE_ROOT/PREVIOUS_APP"
             PREVIOUS_SHA_FILE="$SERVICE_ROOT/PREVIOUS_SHA"
+            shift 2
+            ;;
+          --runtime-config)
+            (($# >= 2)) || die "--runtime-config requires a value"
+            [[ -n "$2" ]] || die "--runtime-config requires a non-empty path"
+            RUNTIME_CONFIG="$2"
+            validate_runtime_config_path
             shift 2
             ;;
           -h|--help)

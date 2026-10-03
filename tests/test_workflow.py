@@ -2544,6 +2544,18 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
                 state="cold",
                 error="stale_catalog_record",
             )
+            request_finished = threading.Event()
+            original_end_request = store.end_request
+
+            def observe_end_request(*args, **kwargs):
+                result = original_end_request(*args, **kwargs)
+                request_finished.set()
+                return result
+
+            # The handler writes the HTTP body before its finally block updates
+            # the model snapshot. Wait for that actual completion hook rather
+            # than racing the handler with an immediate database read.
+            store.end_request = observe_end_request
             root = f"http://127.0.0.1:{srv.server_port}"
             req = urllib.request.Request(
                 root + "/v1/chat/completions",
@@ -2557,6 +2569,7 @@ print(json.dumps({'values': {'GOOGLE_API_KEY': 'test-token'}}))
             with urllib.request.urlopen(req) as response:
                 out = json.loads(response.read().decode())
             self.assertEqual(out["choices"][0]["message"]["content"], "ok:tiny-model")
+            self.assertTrue(request_finished.wait(timeout=2), "handler did not finish request cleanup")
             updated = store.get_model("fake/tiny-model")
             self.assertTrue(updated["healthy"])
             self.assertTrue(updated["loaded"])
