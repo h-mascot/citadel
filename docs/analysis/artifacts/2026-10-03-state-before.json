@@ -1,0 +1,43 @@
+{
+  "timestamp_utc": null,
+  "timestamp_note": "Captured before source edits in the worker turn; the original terminal output did not include a wall-clock timestamp.",
+  "environment": {
+    "python": "3.14.7",
+    "platform": "macOS-26.4-arm64-arm-64bit-Mach-O",
+    "models": 104,
+    "traces": 10008,
+    "trials": 600,
+    "target": "provider/model-050"
+  },
+  "legacy_full_catalog_lookup_ms": {
+    "p50": 0.5425,
+    "p95": 0.7649,
+    "p99": 0.8787,
+    "mean": 0.5512
+  },
+  "admit_finish_lifecycle_ms": {
+    "p50": 3.5011,
+    "p95": 4.5754,
+    "p99": 5.2161,
+    "mean": 3.5553
+  },
+  "single_admit_ms": 3.0495,
+  "single_end_ms": 2.6065,
+  "single_lifecycle_sql_count": 21,
+  "single_lifecycle_sql_categories": {
+    "select": 7,
+    "insert": 3,
+    "update": 2,
+    "delete": 1,
+    "begin": 4,
+    "commit": 4
+  },
+  "profile_top": {
+    "sqlite_commit_calls": 500,
+    "sqlite_commit_cumulative_seconds": 0.272,
+    "sqlite_execute_calls": 1300,
+    "sqlite_execute_cumulative_seconds": 0.171,
+    "profile_cycles": 100
+  },
+  "network": "none"
+}

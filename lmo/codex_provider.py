@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import json
+import logging
 import math
 import os
 import re
@@ -23,6 +24,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .codex_chat import dynamic_tools, messages_input
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class CodexProviderError(RuntimeError):
@@ -813,8 +817,23 @@ class _StreamingResponse:
         self._terminal_chunk_sent = False
         self._output_seen = False
         self._cancelled = False
+        self._events_closed = False
         self._release_turn = release_turn
         self._turn_released = False
+
+    def _close_events_once(self) -> None:
+        if self._events_closed:
+            return
+        self._events_closed = True
+        closer = getattr(self._events, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                # Closing the event iterator is cleanup and must not replace
+                # the terminal or provider error already being propagated.
+                LOGGER.warning("codex event iterator close failed")
+                return
 
     def _release_once(self) -> None:
         if self._turn_released:
@@ -855,6 +874,7 @@ class _StreamingResponse:
                 call = self.adapter._client_tool_call(event, self.thread_id, self.turn_id)
                 if call is not None:
                     self.adapter._stop_for_client_tool(self._events)
+                    self._close_events_once()
                     self._terminal = True
                     self._closed = True
                     self._release_once()
@@ -865,12 +885,14 @@ class _StreamingResponse:
                 if self.adapter._client_tool_started(event, self.thread_id, self.turn_id):
                     continue
                 if self.adapter._is_tool_event(event):
+                    self._close_events_once()
                     self._cancel_once()
                     self.adapter._close_transport()
                     self._closed = True
                     raise ToolExecutionError()
                 failure = _classify_turn_failure(event)
                 if failure is not None:
+                    self._close_events_once()
                     self._terminal = True
                     self._closed = True
                     self._release_once()
@@ -878,6 +900,7 @@ class _StreamingResponse:
                         raise AmbiguousProviderFailure()
                     raise failure
                 if self._is_terminal(event):
+                    self._close_events_once()
                     self._terminal = True
                     self._closed = True
                     self._release_once()
@@ -901,22 +924,27 @@ class _StreamingResponse:
                     }
         except StopIteration:
             self._closed = True
+            self._close_events_once()
             self._cancel_once()
             self._release_once()
             raise AmbiguousProviderFailure() from None
         except ToolExecutionError:
+            self._close_events_once()
             self._cancel_once()
             self.adapter._close_transport()
             self._release_once()
             raise
         except AmbiguousProviderFailure:
+            self._close_events_once()
             self._release_once()
             raise
         except (RateLimitedProviderFailure, UsageLimitProviderFailure):
+            self._close_events_once()
             self._release_once()
             raise
         except Exception:
             self._closed = True
+            self._close_events_once()
             self._cancel_once()
             self._release_once()
             raise AmbiguousProviderFailure() from None
@@ -925,6 +953,9 @@ class _StreamingResponse:
         if self._closed and (self._terminal or self._cancelled):
             return
         self._closed = True
+        # The transport iterator owns its RLock while suspended at a yield.
+        # Close it before cancellation or turn-release can run.
+        self._close_events_once()
         self._cancel_once()
         self._release_once()
 
@@ -1549,6 +1580,15 @@ class CodexProviderAdapter:
         except Exception:
             self._cancel_turn_safely(thread_id, turn_id)
             raise AmbiguousProviderFailure() from None
+        finally:
+            closer = getattr(events, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    # Preserve the response/failure classification; iterator
+                    # closure is only a transport cleanup obligation.
+                    LOGGER.warning("codex event iterator close failed")
         if not terminal:
             self._cancel_turn_safely(thread_id, turn_id)
             raise AmbiguousProviderFailure()

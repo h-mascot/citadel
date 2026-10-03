@@ -1424,7 +1424,19 @@ class LMOHandler(BaseHTTPRequestHandler):
         return payload
 
     def _find_record(self, model_id: str) -> dict[str, Any] | None:
-        return next((r for r in self.server.store.load_catalog() if r.get("id") == model_id or r.get("route_model") == model_id), None)
+        finder = getattr(self.server.store, "find_model", None)
+        if callable(finder):
+            return finder(model_id)
+        # Keep small test/double stores and older injected stores compatible;
+        # the production StateStore takes the indexed path above.
+        return next(
+            (
+                record
+                for record in self.server.store.load_catalog()
+                if record.get("id") == model_id or record.get("route_model") == model_id
+            ),
+            None,
+        )
 
     def _try_begin_request_guarded(
         self,

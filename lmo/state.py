@@ -19,6 +19,7 @@ create table if not exists model_snapshots (
   payload text not null,
   checked_at real not null
 );
+create index if not exists idx_model_snapshots_route_model on model_snapshots(route_model);
 create table if not exists events (
   id integer primary key autoincrement,
   ts real not null,
@@ -112,11 +113,15 @@ class StateStore:
 
     def record_event(self, kind: str, payload: dict[str, Any]) -> None:
         with self._lock:
-            self.conn.execute(
-                "insert into events (ts, kind, payload) values (?, ?, ?)",
-                (time.time(), kind, json.dumps(payload, sort_keys=True)),
-            )
+            self._insert_event(kind, payload)
             self.conn.commit()
+
+    def _insert_event(self, kind: str, payload: dict[str, Any]) -> None:
+        """Insert an event inside the caller's transaction."""
+        self.conn.execute(
+            "insert into events (ts, kind, payload) values (?, ?, ?)",
+            (time.time(), kind, json.dumps(payload, sort_keys=True)),
+        )
 
     def recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
@@ -362,6 +367,50 @@ class StateStore:
         with self._lock:
             return self._existing_payload(model_id)
 
+    def find_model(self, model_id_or_route_model: str) -> dict[str, Any] | None:
+        """Resolve one catalog record without decoding the whole catalog."""
+        with self._lock:
+            row = self.conn.execute(
+                "select payload from model_snapshots "
+                "where model_id=? or route_model=? order by model_id limit 1",
+                (model_id_or_route_model, model_id_or_route_model),
+            ).fetchone()
+            return json.loads(row["payload"]) if row else None
+
+    def _reconcile_active_count_locked(
+        self,
+        model_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Reconcile one model's counter without expiring live leases.
+
+        Admission already holds ``self._lock``. Keep the counter correction
+        and admission writes in the same StateStore transaction so this
+        connection does not deliberately split its own view of the lease
+        table and snapshot. This does not claim a cross-connection snapshot
+        guarantee; age-based cleanup remains the responsibility of the
+        explicit recovery sweep in :meth:`reconcile_active_requests`.
+        """
+        row = self.conn.execute(
+            "select count(*) as count from active_model_requests where model_id=?",
+            (model_id,),
+        ).fetchone()
+        actual = int(row["count"] if row else 0)
+        previous = int(payload.get("active_requests", 0) or 0)
+        if previous == actual:
+            return payload
+
+        now = time.time()
+        payload = dict(payload)
+        payload["active_requests"] = actual
+        if actual == 0 and payload.get("state") == "busy":
+            payload["state"] = "idle"
+        self.conn.execute(
+            "update model_snapshots set payload=?, checked_at=? where model_id=?",
+            (json.dumps(payload, sort_keys=True), now, model_id),
+        )
+        return payload
+
     def reconcile_active_requests(
         self,
         model_id: str | None = None,
@@ -484,7 +533,7 @@ class StateStore:
         request: dict[str, Any] | None = None,
         fairness: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self.conn:
             payload = self._existing_payload(model_id)
             if not payload:
                 return {"ok": False, "reason": "model_not_found"}
@@ -492,12 +541,10 @@ class StateStore:
             # they crossed the recovery TTL. Reconcile counters from the
             # lease table, but leave age-based cleanup to explicit recovery
             # sweeps so hot-gate concurrency remains fail-closed.
-            self.reconcile_active_requests(model_id, max_age_seconds=0)
-            payload = self._existing_payload(model_id)
-            if not payload:
-                return {"ok": False, "reason": "model_not_found"}
+            payload = self._reconcile_active_count_locked(model_id, payload)
             request_payload = dict(request or {})
-            active_rows = self._active_requests_for_model(model_id)
+            fairness_enabled = bool(fairness and fairness.get("enabled", True))
+            active_rows = self._active_requests_for_model(model_id) if fairness_enabled else []
             active_before = int(payload.get("active_requests", 0) or 0)
             fairness_block = self._fairness_block(
                 active_rows,
@@ -541,8 +588,7 @@ class StateStore:
                     json.dumps(request_payload, sort_keys=True),
                 ),
             )
-            self.conn.commit()
-            self.record_event("request_started", {"model_id": model_id, "active_requests": active, "caller": (request or {}).get("caller")})
+            self._insert_event("request_started", {"model_id": model_id, "active_requests": active, "caller": (request or {}).get("caller")})
             return {"ok": True, "payload": payload}
 
     def _active_requests_for_model(self, model_id: str) -> list[dict[str, Any]]:
@@ -749,7 +795,7 @@ class StateStore:
         error: str | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any] | None:
-        with self._lock:
+        with self._lock, self.conn:
             payload = self._existing_payload(model_id)
             if not payload:
                 return None
@@ -803,8 +849,12 @@ class StateStore:
                 fields.update({"state": "idle" if active == 0 else "busy", "last_error_at": now, "error": error})
             payload.update(fields)
             self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
+            # Persist lease deletion/counter cleanup before the optional
+            # completion event. If event recording fails, the completed
+            # request must not strand capacity; the event itself may be lost.
             self.conn.commit()
-            self.record_event("request_finished", {"model_id": model_id, "active_requests": active, "ok": ok, "error": error})
+            self._insert_event("request_finished", {"model_id": model_id, "active_requests": active, "ok": ok, "error": error})
+            self.conn.commit()
             return payload
 
     def idle_unload_candidates(self, policies: dict[str, Any], now: float | None = None) -> list[tuple[dict[str, Any], Any, float]]:

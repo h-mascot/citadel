@@ -5,12 +5,14 @@ import unittest
 from lmo.codex_provider import (
     AmbiguousProviderFailure,
     CodexProviderAdapter,
+    CodexSubprocessTransport,
     CodexProviderError,
     ProtocolError,
     RateLimitedProviderFailure,
     ToolExecutionError,
     UnsupportedCapability,
     UsageLimitProviderFailure,
+    _StreamingResponse,
 )
 
 
@@ -36,6 +38,152 @@ class FakeTransport:
 
 
 class CodexProviderTests(unittest.TestCase):
+    @staticmethod
+    def _actual_event_response(event, *, release_turn=None):
+        transport = CodexSubprocessTransport(["/bin/echo"])
+        transport._ensure_process = lambda: object()
+        transport._notifications.append(event)
+        adapter = CodexProviderAdapter(transport, containment_verified=True)
+        adapter._client_tool_call = lambda *_args: None
+        adapter._client_tool_started = lambda *_args: False
+        adapter._is_tool_event = lambda *_args: False
+        adapter.cancel_turn = lambda *_args: None
+        events = transport.iter_turn_events("thread", "turn")
+        response = _StreamingResponse(
+            adapter,
+            events,
+            model="m",
+            thread_id="thread",
+            turn_id="turn",
+            release_turn=release_turn,
+        )
+        return transport, adapter, events, response
+
+    def _assert_transport_lock_released(self, transport):
+        acquired: list[bool] = []
+
+        def acquire_from_other_thread():
+            locked = transport._lock.acquire(timeout=0.2)
+            acquired.append(locked)
+            if locked:
+                transport._lock.release()
+
+        thread = threading.Thread(target=acquire_from_other_thread, daemon=True)
+        thread.start()
+        thread.join(timeout=1.0)
+        self.assertEqual(acquired, [True])
+
+    def test_actual_event_iterator_closes_on_normal_terminal(self):
+        release_acquired: list[bool] = []
+
+        def release_turn():
+            def acquire_from_other_thread():
+                locked = transport._lock.acquire(timeout=0.2)
+                release_acquired.append(locked)
+                if locked:
+                    transport._lock.release()
+
+            thread = threading.Thread(target=acquire_from_other_thread, daemon=True)
+            thread.start()
+            thread.join(timeout=1.0)
+
+        transport, _adapter, _events, response = self._actual_event_response(
+            {"method": "turn/completed", "params": {"threadId": "thread", "turnId": "turn"}},
+            release_turn=release_turn,
+        )
+        chunk = next(response)
+        self.assertEqual(chunk["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(release_acquired, [True])
+        response.close()
+        self._assert_transport_lock_released(transport)
+
+    def test_actual_event_iterator_closes_on_typed_failure(self):
+        for codex_error_info, expected in (
+            ("serverOverloaded", RateLimitedProviderFailure),
+            ("usageLimitExceeded", UsageLimitProviderFailure),
+        ):
+            with self.subTest(codex_error_info=codex_error_info):
+                transport, _adapter, _events, response = self._actual_event_response(
+                    {
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thread",
+                            "turnId": "turn",
+                            "turn": {
+                                "id": "turn",
+                                "status": "failed",
+                                "error": {"codexErrorInfo": codex_error_info},
+                            },
+                        },
+                    }
+                )
+                with self.assertRaises(expected):
+                    next(response)
+                self._assert_transport_lock_released(transport)
+
+    def test_actual_event_iterator_closes_on_disconnect_cancel(self):
+        transport, _adapter, _events, response = self._actual_event_response(
+            {
+                "method": "item/agent_message/delta",
+                "params": {"threadId": "thread", "turnId": "turn", "delta": "partial"},
+            }
+        )
+        self.assertEqual(next(response)["choices"][0]["delta"]["content"], "partial")
+        response.client_disconnect()
+        self._assert_transport_lock_released(transport)
+
+    def test_actual_event_iterator_closes_on_buffered_failure(self):
+        transport, adapter, events, _response = self._actual_event_response(
+            {
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thread",
+                    "turnId": "turn",
+                    "turn": {"id": "turn", "status": "failed", "error": {"codexErrorInfo": "serverOverloaded"}},
+                },
+            }
+        )
+        with self.assertRaises(RateLimitedProviderFailure):
+            adapter._buffer_response(events, model="m", thread_id="thread", turn_id="turn")
+        self._assert_transport_lock_released(transport)
+
+    def test_actual_event_iterator_post_output_failure_is_ambiguous_and_released(self):
+        transport = CodexSubprocessTransport(["/bin/echo"])
+        transport._ensure_process = lambda: object()
+        transport._notifications.extend(
+            [
+                {
+                    "method": "item/agent_message/delta",
+                    "params": {"threadId": "thread", "turnId": "turn", "delta": "partial"},
+                },
+                {
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thread",
+                        "turnId": "turn",
+                        "turn": {"id": "turn", "status": "failed", "error": {"codexErrorInfo": "serverOverloaded"}},
+                    },
+                },
+            ]
+        )
+        adapter = CodexProviderAdapter(transport, containment_verified=True)
+        adapter._client_tool_call = lambda *_args: None
+        adapter._client_tool_started = lambda *_args: False
+        adapter._is_tool_event = lambda *_args: False
+        adapter.cancel_turn = lambda *_args: None
+        response = _StreamingResponse(
+            adapter,
+            transport.iter_turn_events("thread", "turn"),
+            model="m",
+            thread_id="thread",
+            turn_id="turn",
+        )
+        self.assertEqual(next(response)["choices"][0]["delta"]["content"], "partial")
+        with self.assertRaises(AmbiguousProviderFailure) as raised:
+            next(response)
+        self.assertTrue(raised.exception.accepted)
+        self._assert_transport_lock_released(transport)
+
     def test_turns_fail_closed_without_verified_tool_containment(self):
         transport = FakeTransport()
         adapter = CodexProviderAdapter(transport, containment_verified=False)
