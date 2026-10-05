@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from lmo.codex_accounts import (
     AccountFailure,
@@ -105,6 +106,46 @@ class AccountSelectionTests(unittest.TestCase):
         pool = AccountPool("pool", "henry-authorized", [account("a", entitled=())])
         self.assertEqual(pool.eligible("unknown-model"), ())
 
+    def test_expired_metadata_does_not_hide_an_occupied_eligible_account(self):
+        profile = account("a", active=1)
+        pool = AccountPool("pool", "henry-authorized", [profile])
+
+        with patch("lmo.codex_accounts.time.monotonic", return_value=1000.0):
+            for age in (299.0, 301.0):
+                with self.subTest(age=age):
+                    profile.last_refresh = 1000.0 - age
+                    status = pool.exhaustion_status("gpt-5.6-luna")
+                    self.assertEqual(status.status_code, 429)
+                    self.assertEqual(status.reason, "accounts_busy")
+
+    def test_metadata_refresh_never_runs_for_an_active_profile(self):
+        profile = account("a", active=1)
+        pool = AccountPool("pool", "henry-authorized", [profile])
+        calls = []
+
+        self.assertFalse(pool.refresh("a", lambda _profile: calls.append(1)))
+        self.assertEqual(calls, [])
+
+    def test_expired_metadata_busy_classification_keeps_other_restrictions(self):
+        cases = (
+            (AccountProfile("auth", "henry-authorized", entitled_models={"gpt-5.6-luna"}, state=AccountState.AUTH_ERROR, active_turns=1), "no_eligible_account"),
+            (AccountProfile("stale", "henry-authorized", entitled_models={"gpt-5.6-luna"}, active_turns=1, stale=True), "no_eligible_account"),
+            (account("quota", active=1, remaining=0.0), "all_accounts_rate_limited"),
+            (AccountProfile("tools", "henry-authorized", entitled_models={"gpt-5.6-luna"}, active_turns=1, tools_disabled=False), "no_eligible_account"),
+            (AccountProfile("model", "henry-authorized", entitled_models=(), active_turns=1), "no_eligible_account"),
+            (AccountProfile("authorization", "henry-authorized", entitled_models={"gpt-5.6-luna"}, active_turns=1), "no_eligible_account"),
+        )
+        pool = AccountPool("pool", "henry-authorized", [cases[0][0]])
+        for profile, expected_reason in cases:
+            with self.subTest(profile=profile.profile_id):
+                if profile.profile_id != cases[0][0].profile_id:
+                    pool = AccountPool("pool-" + profile.profile_id, "henry-authorized", [profile])
+                profile.last_refresh = 699.0
+                if profile.profile_id == "authorization":
+                    profile.authorization_group = "other-group"
+                with patch("lmo.codex_accounts.time.monotonic", return_value=1000.0):
+                    self.assertEqual(pool.exhaustion_status("gpt-5.6-luna").reason, expected_reason)
+
 
 class AffinityTests(unittest.TestCase):
     def test_conversation_remains_on_eligible_sticky_account(self):
@@ -186,6 +227,43 @@ class AffinityTests(unittest.TestCase):
         for thread in threads:
             thread.join(1)
         self.assertEqual(len(calls), 1)
+
+    def test_refresh_follower_and_late_owner_respect_deadline(self):
+        profile = account("a")
+        pool = AccountPool("pool", "henry-authorized", [profile])
+        clock = [100.0]
+
+        class WaitingEvent:
+            def __init__(self, clock):
+                self.clock = clock
+                self.timeout = None
+
+            def wait(self, timeout):
+                self.timeout = timeout
+                self.clock[0] = 100.5
+                return False
+
+        event = WaitingEvent(clock)
+        pool._refreshing["a"] = event
+        with patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]):
+            self.assertFalse(pool.refresh("a", lambda _profile: {}, deadline=100.5))
+        self.assertEqual(event.timeout, 0.5)
+        pool._refreshing.pop("a", None)
+
+        profile.last_refresh = 99.0
+        clock[0] = 100.0
+        calls = []
+
+        def late_refresh(_profile):
+            calls.append(1)
+            clock[0] = 101.0
+            return {"state": "healthy", "entitled_models": ["gpt-5.6-luna"]}
+
+        with patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]):
+            self.assertFalse(pool.refresh("a", late_refresh, deadline=100.5))
+        self.assertEqual(calls, [1])
+        self.assertEqual(profile.last_refresh, 99.0)
+        self.assertEqual(profile.entitled_models, frozenset({"gpt-5.6-luna"}))
 
     def test_max_entries_is_bounded(self):
         with self.assertRaises(ValueError):

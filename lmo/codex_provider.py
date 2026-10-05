@@ -10,8 +10,10 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import inspect
 import logging
 import math
 import os
@@ -63,6 +65,22 @@ class IrreversibleProviderFailure(ToolExecutionError):
 
 class ProtocolError(CodexProviderError):
     code = "protocol_error"
+
+
+@contextmanager
+def _lock_until(lock: Any, deadline: float | None):
+    """Acquire a protocol lock without exceeding an admission deadline."""
+    if deadline is None:
+        with lock:
+            yield
+        return
+    remaining = float(deadline) - time.monotonic()
+    if remaining <= 0 or not lock.acquire(timeout=remaining):
+        raise ProtocolError("provider operation timed out")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 class RateLimitedProviderFailure(CodexProviderError):
@@ -552,26 +570,38 @@ class CodexSubprocessTransport:
         finally:
             selector.close()
 
-    def request(self, method: str, params: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+    def request(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> Mapping[str, Any]:
         if not isinstance(method, str) or not method:
             raise ValueError("app-server method is required")
-        with self._lock:
+        request_deadline = None if deadline is None else float(deadline)
+        with _lock_until(self._lock, request_deadline):
+            if request_deadline is not None and time.monotonic() >= request_deadline:
+                raise ProtocolError("app-server response timed out")
             process = self._ensure_process()
             if process.stdin is None or process.stdout is None:
-                self._close_process()
+                self._close_process(deadline=request_deadline)
                 raise ProtocolError("app-server pipes unavailable")
             self._next_id += 1
             request_id = self._next_id
             request = {"jsonrpc": "2.0", "id": request_id, "method": method}
             if params is not None:
                 request["params"] = dict(params)
-            deadline = time.monotonic() + self.response_timeout
+            response_deadline = min(
+                time.monotonic() + self.response_timeout,
+                request_deadline,
+            ) if request_deadline is not None else time.monotonic() + self.response_timeout
             try:
                 encoded = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
                 process.stdin.write(encoded)
                 process.stdin.flush()
                 while True:
-                    frame = self._read_frame(process, deadline=deadline)
+                    frame = self._read_frame(process, deadline=response_deadline)
                     response = json.loads(frame.decode("utf-8"))
                     if not isinstance(response, Mapping):
                         raise ProtocolError("app-server response unavailable")
@@ -589,14 +619,14 @@ class CodexSubprocessTransport:
                         continue
                     break
             except ProtocolError:
-                self._close_process()
+                self._close_process(deadline=response_deadline)
                 raise
             except Exception:
-                self._close_process()
+                self._close_process(deadline=response_deadline)
                 raise ProtocolError("app-server response malformed") from None
             response_id = response.get("id")
             if type(response_id) is not int or response_id != request_id or response_id <= self._last_response_id:
-                self._close_process()
+                self._close_process(deadline=response_deadline)
                 raise ProtocolError("app-server response id mismatch")
             self._last_response_id = response_id
             # Accept both the compact adapter shape and JSON-RPC's
@@ -710,13 +740,19 @@ class CodexSubprocessTransport:
                 if method == "turn/completed":
                     return
 
-    def notify(self, method: str, params: Mapping[str, Any] | None = None) -> None:
+    def notify(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> None:
         if not isinstance(method, str) or not method:
             raise ValueError("app-server notification method is required")
-        with self._lock:
+        with _lock_until(self._lock, deadline):
             process = self._ensure_process()
             if process.stdin is None:
-                self._close_process()
+                self._close_process(deadline=deadline)
                 raise ProtocolError("app-server pipes unavailable")
             message = {"jsonrpc": "2.0", "method": method}
             if params is not None:
@@ -725,10 +761,10 @@ class CodexSubprocessTransport:
                 process.stdin.write((json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8"))
                 process.stdin.flush()
             except Exception:
-                self._close_process()
+                self._close_process(deadline=deadline)
                 raise ProtocolError("app-server notification write failed") from None
 
-    def _close_process(self) -> None:
+    def _close_process(self, *, deadline: float | None = None) -> None:
         process = self._process
         self._process = None
         self._read_buffer.clear()
@@ -741,17 +777,35 @@ class CodexSubprocessTransport:
                 process.terminate()
         except Exception:
             pass
-        try:
-            process.wait(timeout=1.0)
-        except Exception:
+        wait_timeout = 1.0
+        if deadline is not None:
+            wait_timeout = max(0.0, min(wait_timeout, deadline - time.monotonic()))
+        if wait_timeout > 0:
+            try:
+                process.wait(timeout=wait_timeout)
+            except Exception:
+                pass
+        if process.poll() is None:
             try:
                 process.kill()
             except Exception:
                 pass
-            try:
-                process.wait(timeout=1.0)
-            except Exception:
-                pass
+            if deadline is None:
+                try:
+                    process.wait(timeout=1.0)
+                except Exception:
+                    pass
+            else:
+                remaining = max(0.0, deadline - time.monotonic())
+                if remaining > 0:
+                    try:
+                        process.wait(timeout=remaining)
+                    except Exception:
+                        pass
+                else:
+                    # Do not extend the caller's deadline just to reap a
+                    # child whose kill has already been requested.
+                    process.poll()
         for stream in (process.stdin, process.stdout, process.stderr):
             try:
                 if stream is not None:
@@ -759,10 +813,10 @@ class CodexSubprocessTransport:
             except Exception:
                 pass
 
-    def close(self) -> None:
-        with self._lock:
+    def close(self, *, deadline: float | None = None) -> None:
+        with _lock_until(self._lock, deadline):
             had_process = self._process is not None
-            self._close_process()
+            self._close_process(deadline=deadline)
             if not had_process:
                 # An explicit close is also a recovery boundary when the
                 # failed child has already been reaped.
@@ -1030,7 +1084,13 @@ class CodexProviderAdapter:
             )
         return (transport_generation, *supervisor_token)
 
-    def _request(self, method: str, params: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+    def _request(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> Mapping[str, Any]:
         sender = getattr(self.transport, "request", None)
         if not callable(sender) and callable(self.transport):
             sender = self.transport
@@ -1040,14 +1100,28 @@ class CodexProviderAdapter:
             # JSON-RPC distinguishes an omitted params member from an empty
             # object. Official schema methods such as account/read reject the
             # latter, so preserve the caller's omission through the adapter.
-            response = sender(method, None if params is None else dict(params))
+            payload = None if params is None else dict(params)
+            if deadline is None:
+                response = sender(method, payload)
+            else:
+                try:
+                    parameters = inspect.signature(sender).parameters.values()
+                except (TypeError, ValueError):
+                    raise ProtocolError("provider deadline unavailable") from None
+                if not any(
+                    parameter.name == "deadline"
+                    or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters
+                ):
+                    raise ProtocolError("provider deadline unavailable")
+                response = sender(method, payload, deadline=deadline)
         except CodexProviderError:
             if self._initialized:
-                self._close_transport(reset_initialization=True)
+                self._close_transport(reset_initialization=True, deadline=deadline)
             raise
         except Exception as error:
             if self._initialized:
-                self._close_transport(reset_initialization=True)
+                self._close_transport(reset_initialization=True, deadline=deadline)
             raise CodexProviderError("provider operation failed") from None
         if not isinstance(response, Mapping):
             raise ProtocolError("app-server response unavailable")
@@ -1062,24 +1136,62 @@ class CodexProviderAdapter:
             raise CodexProviderError("provider operation failed")
         return response
 
-    def _notify(self, method: str, params: Mapping[str, Any] | None = None) -> None:
+    def _notify(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> None:
         sender = getattr(self.transport, "notify", None)
         if not callable(sender):
             raise ProtocolError("app-server notification transport unavailable")
         try:
             # Keep notifications such as initialized parameter-free; do not
             # synthesize a params object that the official schema disallows.
-            sender(method, None if params is None else dict(params))
+            payload = None if params is None else dict(params)
+            if deadline is None:
+                sender(method, payload)
+            else:
+                try:
+                    parameters = inspect.signature(sender).parameters.values()
+                except (TypeError, ValueError):
+                    raise ProtocolError("provider deadline unavailable") from None
+                if not any(
+                    parameter.name == "deadline"
+                    or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters
+                ):
+                    raise ProtocolError("provider deadline unavailable")
+                sender(method, payload, deadline=deadline)
         except CodexProviderError:
             raise
         except Exception:
             raise CodexProviderError("provider operation failed") from None
 
-    def _close_transport(self, *, reset_initialization: bool = False) -> None:
+    def _close_transport(
+        self,
+        *,
+        reset_initialization: bool = False,
+        deadline: float | None = None,
+    ) -> None:
         closer = getattr(self.transport, "close", None)
         if callable(closer):
             try:
-                closer()
+                if deadline is None:
+                    closer()
+                else:
+                    try:
+                        parameters = inspect.signature(closer).parameters.values()
+                    except (TypeError, ValueError):
+                        raise ProtocolError("provider deadline unavailable") from None
+                    if not any(
+                        parameter.name == "deadline"
+                        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters
+                    ):
+                        raise ProtocolError("provider deadline unavailable")
+                    closer(deadline=deadline)
             except Exception:
                 pass
         if reset_initialization:
@@ -1089,14 +1201,14 @@ class CodexProviderAdapter:
                 self._initialization_attempts = 0
                 self._initialization_recovery_token = self._recovery_token()
 
-    def _ensure_initialized(self) -> None:
+    def _ensure_initialized(self, *, deadline: float | None = None) -> None:
         if self._initialized:
             return
-        if not self.initialize():
+        if not self.initialize(deadline=deadline):
             raise ProtocolError("app-server initialization unavailable")
 
-    def initialize(self) -> bool:
-        with self._initialize_lock:
+    def initialize(self, *, deadline: float | None = None) -> bool:
+        with _lock_until(self._initialize_lock, deadline):
             if self._initialized:
                 return True
             if self._initialization_error is not None:
@@ -1114,8 +1226,12 @@ class CodexProviderAdapter:
             else:
                 owner = False
         if not owner:
-            event.wait(30.0)
-            with self._initialize_lock:
+            timeout = 30.0
+            if deadline is not None:
+                timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+            if timeout <= 0 or not event.wait(timeout):
+                raise ProtocolError("app-server initialization unavailable")
+            with _lock_until(self._initialize_lock, deadline):
                 if self._initialized:
                     return True
                 if self._initialization_error is not None:
@@ -1129,6 +1245,7 @@ class CodexProviderAdapter:
             result = self._request(
                 "initialize",
                 {"clientInfo": {"name": "citadel", "title": "Citadel", "version": self.client_version}, "capabilities": {"experimentalApi": True}},
+                deadline=deadline,
             )
             required = ("codexHome", "platformFamily", "platformOs", "userAgent")
             if any(not isinstance(result.get(key), str) or not result[key] for key in required):
@@ -1136,7 +1253,7 @@ class CodexProviderAdapter:
             returned_home = os.path.realpath(result["codexHome"])
             if self.auth_home is not None and returned_home != self.auth_home:
                 raise ProtocolError("app-server codexHome mismatch")
-            self._notify("initialized")
+            self._notify("initialized", deadline=deadline)
         except CodexProviderError as caught:
             error = caught
         except Exception:
@@ -1145,7 +1262,7 @@ class CodexProviderAdapter:
             # A failed handshake may have left a half-initialized child or
             # supervisor process behind. Close it before publishing the error
             # so the bounded retry always starts from a clean boundary.
-            self._close_transport()
+            self._close_transport(deadline=deadline)
         with self._initialize_lock:
             if error is None:
                 self._initialized = True
@@ -1163,35 +1280,46 @@ class CodexProviderAdapter:
             raise error
         return True
 
-    def read_profile_metadata(self, *, reset_transport: bool = False) -> tuple[ProviderState, tuple[str, ...], ProviderState]:
+    def read_profile_metadata(
+        self,
+        *,
+        reset_transport: bool = False,
+        deadline: float | None = None,
+    ) -> tuple[ProviderState, tuple[str, ...], ProviderState]:
         """Read account metadata without overlapping a turn in any shared pool."""
         if not self._active_turn_lock.acquire(blocking=False):
             raise ProtocolError("app-server metadata busy")
         try:
             if reset_transport:
-                self._close_transport(reset_initialization=True)
-            state = self.read_account_state()
+                self._close_transport(reset_initialization=True, deadline=deadline)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ProtocolError("app-server metadata deadline exceeded")
+            state = self.read_account_state(deadline=deadline)
             if not state.authenticated:
                 return state, (), state
-            return state, self.discover_entitlements(), self.read_limits()
+            return state, self.discover_entitlements(deadline=deadline), self.read_limits(deadline=deadline)
         finally:
             self._active_turn_lock.release()
 
-    def read_account_state(self) -> ProviderState:
-        self._ensure_initialized()
+    def read_account_state(self, *, deadline: float | None = None) -> ProviderState:
+        self._ensure_initialized(deadline=deadline)
         # account/read is a schema request whose params member is required
         # by the installed app-server, even though its object is empty.
-        response = self._request("account/read", {})
+        response = self._request("account/read", {}, deadline=deadline)
         authenticated = isinstance(response.get("account"), Mapping)
         return ProviderState(authenticated=authenticated)
 
-    def discover_entitlements(self) -> tuple[str, ...]:
-        self._ensure_initialized()
+    def discover_entitlements(self, *, deadline: float | None = None) -> tuple[str, ...]:
+        self._ensure_initialized(deadline=deadline)
         models: list[str] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
         for _ in range(16):
-            response = self._request("model/list", {"cursor": cursor, "limit": 100} if cursor else {"limit": 100})
+            response = self._request(
+                "model/list",
+                {"cursor": cursor, "limit": 100} if cursor else {"limit": 100},
+                deadline=deadline,
+            )
             raw = response.get("data", ())
             if not isinstance(raw, (list, tuple)):
                 raise ProtocolError("model list response malformed")
@@ -1223,9 +1351,9 @@ class CodexProviderAdapter:
             cursor = next_cursor
         raise ProtocolError("model list pagination exceeded")
 
-    def read_limits(self) -> ProviderState:
-        self._ensure_initialized()
-        response = self._request("account/rateLimits/read")
+    def read_limits(self, *, deadline: float | None = None) -> ProviderState:
+        self._ensure_initialized(deadline=deadline)
+        response = self._request("account/rateLimits/read", deadline=deadline)
         snapshot = response.get("rateLimits")
         primary = snapshot.get("primary") if isinstance(snapshot, Mapping) else None
         used_percent = primary.get("usedPercent") if isinstance(primary, Mapping) else None

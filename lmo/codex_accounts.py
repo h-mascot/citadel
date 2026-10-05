@@ -267,7 +267,14 @@ class AccountPool:
             return False
         return True
 
-    def _eligible_profile(self, profile: AccountProfile, now: float, *, ignore_capacity: bool = False) -> bool:
+    def _eligible_profile(
+        self,
+        profile: AccountProfile,
+        now: float,
+        *,
+        ignore_capacity: bool = False,
+        ignore_metadata_ttl: bool = False,
+    ) -> bool:
         """Check every model-independent eligibility invariant.
 
         Selection and reservation share this predicate under ``_lock``. The
@@ -288,7 +295,11 @@ class AccountPool:
             # A profile may be constructed with a fresh quota snapshot; an
             # explicit ``mark_stale`` is the only signal that state is stale.
             return True
-        return self.state_ttl_seconds <= 0 or now - profile.last_refresh <= self.state_ttl_seconds
+        return (
+            ignore_metadata_ttl
+            or self.state_ttl_seconds <= 0
+            or now - profile.last_refresh <= self.state_ttl_seconds
+        )
 
     def eligible(self, model: str, *, now: float | None = None) -> tuple[AccountProfile, ...]:
         current = time.monotonic() if now is None else float(now)
@@ -320,6 +331,7 @@ class AccountPool:
         *,
         now: float | None = None,
         refresh: Any = None,
+        refresh_deadline: float | None = None,
         exclude_profile_id: str | None = None,
     ) -> AccountSelection | None:
         if not isinstance(trace_id, str) or not trace_id:
@@ -337,7 +349,12 @@ class AccountPool:
                     and self._refresh_due(profile, current)
                 )
             for profile_id in stale:
-                self.refresh(profile_id, refresh, only_if_due=True)
+                self.refresh(
+                    profile_id,
+                    refresh,
+                    only_if_due=True,
+                    deadline=refresh_deadline,
+                )
         eligible = self.eligible(model, now=current)
         if exclude_profile_id is not None:
             eligible = tuple(profile for profile in eligible if profile.profile_id != exclude_profile_id)
@@ -443,7 +460,14 @@ class AccountPool:
             elif failure is AccountFailure.SUCCESS:
                 profile.state = AccountState.HEALTHY
 
-    def refresh(self, profile_id: str, callback: Any, *, only_if_due: bool = False) -> bool:
+    def refresh(
+        self,
+        profile_id: str,
+        callback: Any,
+        *,
+        only_if_due: bool = False,
+        deadline: float | None = None,
+    ) -> bool:
         if not callable(callback):
             raise TypeError("refresh callback must be callable")
         with self._lock:
@@ -451,6 +475,8 @@ class AccountPool:
                 return False
             profile = self._profiles[profile_id]
             if profile.active_turns:
+                return False
+            if deadline is not None and time.monotonic() >= deadline:
                 return False
             event = self._refreshing.get(profile_id)
             if event is None:
@@ -462,10 +488,25 @@ class AccountPool:
             else:
                 owner = False
         if not owner:
-            event.wait(30.0)
-            return self.get(profile_id) is not None and self.get(profile_id).state is AccountState.HEALTHY
+            timeout = 30.0
+            if deadline is not None:
+                timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+            event.wait(timeout)
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            profile = self.get(profile_id)
+            return profile is not None and profile.state is AccountState.HEALTHY
         try:
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
             result = callback(self.get(profile_id))
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            if result is None:
+                # A bounded caller can deliberately skip an adapter that has
+                # no deadline-capable metadata API. Do not turn that choice
+                # into an unavailable account state.
+                return False
             self._apply_refresh(profile_id, result)
             with self._lock:
                 self.refresh_count += 1
@@ -530,7 +571,12 @@ class AccountPool:
                 if profile.state is AccountState.RATE_LIMITED or profile.quota.limited
             )
             if any(
-                self._eligible_profile(profile, time.monotonic(), ignore_capacity=True)
+                self._eligible_profile(
+                    profile,
+                    time.monotonic(),
+                    ignore_capacity=True,
+                    ignore_metadata_ttl=True,
+                )
                 and profile.active_turns >= profile.max_concurrent_turns
                 for profile in candidates
             ):

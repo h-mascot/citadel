@@ -1161,8 +1161,7 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
         self.assertEqual(cfg.canaries[0].model, "citadel/code")
 
     def test_ada_openclaw_key_script_skips_present_but_missing_primary_config(self):
-        script = (Path(__file__).resolve().parents[1] / "scripts" / "ada-openclaw-key-json.sh").read_text()
-        py_code = script.split("<<'PY'\n", 1)[1].rsplit("\nPY\"", 1)[0]
+        py_script = Path(__file__).resolve().parents[1] / "scripts" / "ada_openclaw_key_json.py"
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             primary = home / ".openclaw" / "openclaw.json"
@@ -1172,7 +1171,7 @@ print(json.dumps({'values': {'API_KEY': 'test-token'}}))
             staging.parent.mkdir(parents=True)
             staging.write_text(json.dumps({"models": {"providers": {"wanted": {"apiKey": {"value": "secret-value"}}}}}))
             env = dict(os.environ, HOME=str(home))
-            proc = subprocess.run([sys.executable, "-c", py_code, "wanted", "WANTED_KEY"], text=True, capture_output=True, env=env, check=False)
+            proc = subprocess.run([sys.executable, str(py_script), "wanted", "WANTED_KEY"], text=True, capture_output=True, env=env, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(proc.stdout), {"values": {"WANTED_KEY": "secret-value"}})
 
@@ -3068,16 +3067,61 @@ class AdminStatusHTTPCase(unittest.TestCase):
                 idle_reaper_interval=0.0,
             )
             try:
-                client, handler_socket = socket.socketpair()
+                client = handler_socket = worker = None
+                worker_errors: list[BaseException] = []
+                response_data = bytearray()
+                response_error: BaseException | None = None
                 try:
+                    client, handler_socket = socket.socketpair()
                     client.settimeout(2)
+                    handler_socket.settimeout(2)
                     client.sendall(b"GET /admin/status HTTP/1.1\r\nHost: citadel\r\nConnection: close\r\n\r\n")
                     client.shutdown(socket.SHUT_WR)
-                    LMOHandler(handler_socket, ("local", 0), server)
-                    response = client.recv(65536)
+
+                    def run_handler():
+                        try:
+                            LMOHandler(handler_socket, ("local", 0), server)
+                        except BaseException as exc:
+                            worker_errors.append(exc)
+                        finally:
+                            try:
+                                handler_socket.close()
+                            except OSError:
+                                pass
+
+                    worker = threading.Thread(target=run_handler, daemon=False)
+                    worker.start()
+                    while True:
+                        try:
+                            chunk = client.recv(65536)
+                        except (socket.timeout, OSError) as exc:
+                            response_error = exc
+                            break
+                        if not chunk:
+                            break
+                        response_data.extend(chunk)
                 finally:
-                    client.close()
-                    handler_socket.close()
+                    for sock in (client, handler_socket):
+                        if sock is not None:
+                            try:
+                                sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                            try:
+                                sock.close()
+                            except OSError:
+                                pass
+                    if worker is not None:
+                        worker.join(timeout=2)
+
+                if worker is not None and worker.is_alive():
+                    self.fail("admin status handler worker did not terminate")
+                if worker_errors:
+                    error = worker_errors[0]
+                    self.fail(f"admin status handler failed in worker: {type(error).__name__}: {error}")
+                if response_error is not None:
+                    self.fail(f"timed out or failed reading admin status response: {response_error}")
+                response = bytes(response_data)
 
                 _, body = response.split(b"\r\n\r\n", 1)
                 models = {record["id"]: record for record in json.loads(body)["models"]}

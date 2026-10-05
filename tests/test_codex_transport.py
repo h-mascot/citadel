@@ -273,6 +273,21 @@ class CodexTransportSecurityTests(unittest.TestCase):
             self.assertIsNone(transport._process)
             transport.close()
 
+    def test_explicit_deadline_bounds_response_wait(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transport = self._transport(
+                root,
+                "import sys, time\n"
+                "sys.stdin.readline()\n"
+                "time.sleep(10)\n",
+            )
+            started = time.monotonic()
+            with self.assertRaises(ProtocolError):
+                transport.request("account/read", deadline=started + 0.1)
+            self.assertLess(time.monotonic() - started, 1.0)
+            transport.close()
+
     def test_giant_no_newline_frame_is_rejected_and_reaped(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

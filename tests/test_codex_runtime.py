@@ -5,7 +5,9 @@ import time
 import unittest
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import patch
 
+from lmo.codex_provider import CodexProviderAdapter, CodexProviderError
 from lmo.codex_runtime import (
     CodexProfileResources,
     CodexRuntime,
@@ -161,6 +163,471 @@ class PooledCodexAdapterTests(unittest.TestCase):
 
         self.assertEqual(response["choices"][0]["message"]["content"], "ok")
         self.assertEqual(provider.refresh_calls, 1)
+
+    def test_initial_snapshot_without_deadline_remains_compatible(self):
+        model = "gpt-6-astra"
+        account = AccountProfile(
+            profile_id="personal",
+            authorization_group="henry-authorized",
+            entitled_models=frozenset({model}),
+            last_refresh=0.0,
+        )
+        pool = AccountPool("pool", "henry-authorized", [account], state_ttl_seconds=1)
+
+        class SnapshotProvider:
+            def __init__(self):
+                self.calls = []
+                self.chat_calls = 0
+
+            def read_profile_metadata(self, *, reset_transport=False):
+                self.calls.append(reset_transport)
+                return (
+                    SimpleNamespace(authenticated=True),
+                    (model,),
+                    SimpleNamespace(remaining_fraction=1.0, reset_at=None),
+                )
+
+            def chat_completions(self, request, *, stream=False):
+                self.chat_calls += 1
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        fake = SnapshotProvider()
+        adapter = PooledCodexAdapter(
+            SimpleNamespace(upstream_model=model),
+            pool,
+            {"personal": SimpleNamespace(adapter=fake)},
+        )
+        clock = [301.0]
+        with (
+            patch("lmo.codex_runtime.time.monotonic", side_effect=lambda: clock[0]),
+            patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            response = adapter.chat_completions({"model": model})
+
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(fake.calls, [False])
+        self.assertEqual(fake.chat_calls, 1)
+
+    def test_initial_refresh_follower_uses_original_capacity_budget(self):
+        model = "gpt-6-astra"
+        account = AccountProfile(
+            profile_id="personal",
+            authorization_group="henry-authorized",
+            entitled_models=frozenset({model}),
+            last_refresh=0.0,
+        )
+        pool = AccountPool("pool", "henry-authorized", [account], state_ttl_seconds=1)
+        clock = [100.0]
+
+        class WaitingEvent:
+            def __init__(self):
+                self.timeout = None
+
+            def wait(self, timeout):
+                self.timeout = timeout
+                clock[0] += timeout
+                return False
+
+        event = WaitingEvent()
+        pool._refreshing[account.profile_id] = event
+
+        class FakeProvider:
+            def __init__(self):
+                self.chat_calls = 0
+
+            def chat_completions(self, request, *, stream=False):
+                self.chat_calls += 1
+                return {"choices": [{"message": {"content": "must-not-run"}}]}
+
+        fake = FakeProvider()
+        adapter = PooledCodexAdapter(
+            SimpleNamespace(upstream_model=model),
+            pool,
+            {"personal": SimpleNamespace(adapter=fake)},
+        )
+        adapter.CAPACITY_WAIT_SECONDS = 0.2
+        with (
+            patch("lmo.codex_runtime.time.monotonic", side_effect=lambda: clock[0]),
+            patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no_eligible_account"):
+                adapter.chat_completions({"model": model})
+
+        self.assertLessEqual(event.timeout, 0.2 + 1e-9)
+        self.assertEqual(clock[0], 100.2)
+        self.assertEqual(fake.chat_calls, 0)
+
+    def test_expired_initial_legacy_refresh_skips_callbacks_and_turn(self):
+        model = "gpt-6-astra"
+        account = AccountProfile(
+            profile_id="personal",
+            authorization_group="henry-authorized",
+            entitled_models=frozenset({model}),
+            last_refresh=0.0,
+        )
+        pool = AccountPool("pool", "henry-authorized", [account], state_ttl_seconds=1)
+
+        class LegacyProvider:
+            def __init__(self):
+                self.metadata_calls = []
+                self.chat_calls = 0
+
+            def read_account_state(self):
+                self.metadata_calls.append("account")
+                return SimpleNamespace(authenticated=True)
+
+            def discover_entitlements(self):
+                self.metadata_calls.append("models")
+                return (model,)
+
+            def read_limits(self):
+                self.metadata_calls.append("limits")
+                return SimpleNamespace(remaining_fraction=1.0, reset_at=None)
+
+            def chat_completions(self, request, *, stream=False):
+                self.chat_calls += 1
+                return {"choices": [{"message": {"content": "must-not-run"}}]}
+
+        fake = LegacyProvider()
+        adapter = PooledCodexAdapter(
+            SimpleNamespace(upstream_model=model),
+            pool,
+            {"personal": SimpleNamespace(adapter=fake)},
+        )
+        with (
+            patch("lmo.codex_runtime.time.monotonic", return_value=101.0),
+            patch("lmo.codex_accounts.time.monotonic", return_value=101.0),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no_eligible_account"):
+                adapter._open_stream({"model": model}, "trace", capacity_deadline=100.0)
+
+        self.assertEqual(fake.metadata_calls, [])
+        self.assertEqual(fake.chat_calls, 0)
+
+    def test_busy_expired_profile_refreshes_after_idle_within_admission_deadline(self):
+        model = "gpt-6-astra"
+        account = AccountProfile(
+            profile_id="personal",
+            authorization_group="henry-authorized",
+            entitled_models=frozenset({model}),
+            active_turns=1,
+            last_refresh=0.0,
+        )
+        pool = AccountPool("pool", "henry-authorized", [account], state_ttl_seconds=300)
+
+        class FakeProvider:
+            def __init__(self):
+                self.metadata_calls = []
+                self.chat_calls = 0
+
+            def read_profile_metadata(self, *, reset_transport=False, deadline=None):
+                self.metadata_calls.append((account.active_turns, deadline))
+                return (
+                    SimpleNamespace(authenticated=True),
+                    (model,),
+                    SimpleNamespace(remaining_fraction=1.0, reset_at=None),
+                )
+
+            def chat_completions(self, request, *, stream=False):
+                self.chat_calls += 1
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        fake = FakeProvider()
+        adapter = PooledCodexAdapter(
+            SimpleNamespace(upstream_model=model),
+            pool,
+            {"personal": SimpleNamespace(adapter=fake)},
+        )
+        clock = [301.0]
+
+        def release_on_poll(seconds):
+            account.active_turns = 0
+            clock[0] += seconds
+
+        with (
+            patch("lmo.codex_runtime.time.monotonic", side_effect=lambda: clock[0]),
+            patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]),
+            patch("lmo.codex_runtime.time.sleep", side_effect=release_on_poll),
+        ):
+            response = adapter.chat_completions({"model": model})
+
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(fake.chat_calls, 1)
+        self.assertEqual(fake.metadata_calls, [(0, 331.0)])
+
+    def test_legacy_metadata_is_not_polled_during_wait(self):
+        model = "gpt-6-astra"
+        account = AccountProfile(
+            profile_id="personal",
+            authorization_group="henry-authorized",
+            entitled_models=frozenset({model}),
+            active_turns=1,
+            last_refresh=0.0,
+        )
+        pool = AccountPool("pool", "henry-authorized", [account], state_ttl_seconds=300)
+
+        class LegacyProvider:
+            def __init__(self):
+                self.metadata_calls = []
+                self.chat_calls = 0
+
+            def read_account_state(self):
+                self.metadata_calls.append("account")
+                return SimpleNamespace(authenticated=True)
+
+            def discover_entitlements(self):
+                self.metadata_calls.append("models")
+                return (model,)
+
+            def read_limits(self):
+                self.metadata_calls.append("limits")
+                return SimpleNamespace(remaining_fraction=1.0, reset_at=None)
+
+            def chat_completions(self, request, *, stream=False):
+                self.chat_calls += 1
+                return {"choices": [{"message": {"content": "must-not-run"}}]}
+
+        fake = LegacyProvider()
+        adapter = PooledCodexAdapter(
+            SimpleNamespace(upstream_model=model),
+            pool,
+            {"personal": SimpleNamespace(adapter=fake)},
+        )
+        adapter.CAPACITY_WAIT_SECONDS = 0.2
+        clock = [301.0]
+
+        def release_on_poll(seconds):
+            account.active_turns = 0
+            clock[0] += seconds
+
+        with (
+            patch("lmo.codex_runtime.time.monotonic", side_effect=lambda: clock[0]),
+            patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]),
+            patch("lmo.codex_runtime.time.sleep", side_effect=release_on_poll),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no_eligible_account"):
+                adapter.chat_completions({"model": model})
+
+        self.assertEqual(fake.metadata_calls, [])
+        self.assertEqual(fake.chat_calls, 0)
+        self.assertEqual(account.state, AccountState.HEALTHY)
+
+    def test_late_initial_metadata_success_does_not_start_turn(self):
+        model = "gpt-6-astra"
+        account = AccountProfile(
+            profile_id="personal",
+            authorization_group="henry-authorized",
+            entitled_models=frozenset({model}),
+            last_refresh=0.0,
+        )
+        pool = AccountPool("pool", "henry-authorized", [account], state_ttl_seconds=1)
+        clock = [100.0]
+
+        class LateProvider:
+            def __init__(self):
+                self.deadlines = []
+                self.chat_calls = 0
+
+            def read_profile_metadata(self, *, reset_transport=False, deadline=None):
+                self.deadlines.append(deadline)
+                clock[0] = 110.001
+                return (
+                    SimpleNamespace(authenticated=True),
+                    (model,),
+                    SimpleNamespace(remaining_fraction=1.0, reset_at=None),
+                )
+
+            def chat_completions(self, request, *, stream=False):
+                self.chat_calls += 1
+                return {"choices": [{"message": {"content": "must-not-run"}}]}
+
+        fake = LateProvider()
+        adapter = PooledCodexAdapter(
+            SimpleNamespace(upstream_model=model),
+            pool,
+            {"personal": SimpleNamespace(adapter=fake)},
+        )
+        adapter.CAPACITY_WAIT_SECONDS = 10.0
+        with (
+            patch("lmo.codex_runtime.time.monotonic", side_effect=lambda: clock[0]),
+            patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no_eligible_account"):
+                adapter.chat_completions({"model": model})
+
+        self.assertEqual(fake.deadlines, [110.0])
+        self.assertEqual(fake.chat_calls, 0)
+        self.assertEqual(account.last_refresh, 0.0)
+
+    def test_zero_wait_uses_fresh_cached_profile_without_metadata(self):
+        model = "gpt-6-astra"
+        account = AccountProfile(
+            profile_id="personal",
+            authorization_group="henry-authorized",
+            entitled_models=frozenset({model}),
+            last_refresh=100.0,
+        )
+        pool = AccountPool("pool", "henry-authorized", [account], state_ttl_seconds=300)
+
+        class FreshProvider:
+            def __init__(self):
+                self.metadata_calls = 0
+                self.chat_calls = 0
+
+            def read_profile_metadata(self, **_kwargs):
+                self.metadata_calls += 1
+                raise AssertionError("fresh cached selection must not refresh metadata")
+
+            def chat_completions(self, request, *, stream=False):
+                self.chat_calls += 1
+                return {"choices": [{"message": {"content": "ok"}}]}
+
+        fake = FreshProvider()
+        adapter = PooledCodexAdapter(
+            SimpleNamespace(upstream_model=model),
+            pool,
+            {"personal": SimpleNamespace(adapter=fake)},
+        )
+        adapter.CAPACITY_WAIT_SECONDS = 0
+        with (
+            patch("lmo.codex_runtime.time.monotonic", return_value=100.0),
+            patch("lmo.codex_accounts.time.monotonic", return_value=100.0),
+        ):
+            response = adapter.chat_completions({"model": model})
+
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(fake.metadata_calls, 0)
+        self.assertEqual(fake.chat_calls, 1)
+
+    def test_lease_crossing_positive_deadline_releases_capacity_and_circuit(self):
+        from lmo.failover_circuit import CircuitKey, CircuitRegistry
+
+        model = "gpt-6-astra"
+        account = AccountProfile(
+            profile_id="personal",
+            authorization_group="henry-authorized",
+            entitled_models=frozenset({model}),
+            last_refresh=100.0,
+        )
+        clock = [100.0]
+        circuit = CircuitRegistry(monotonic=lambda: clock[0])
+        pool = AccountPool("pool", "henry-authorized", [account], circuit_registry=circuit)
+
+        class ChatProvider:
+            def __init__(self):
+                self.chat_calls = 0
+
+            def chat_completions(self, request, *, stream=False):
+                self.chat_calls += 1
+                return {"choices": [{"message": {"content": "must-not-run"}}]}
+
+        fake = ChatProvider()
+        adapter = PooledCodexAdapter(
+            SimpleNamespace(upstream_model=model),
+            pool,
+            {"personal": SimpleNamespace(adapter=fake)},
+        )
+        adapter.CAPACITY_WAIT_SECONDS = 10.0
+        original_lease = pool.lease
+
+        def lease_then_expire(selection):
+            lease = original_lease(selection)
+            clock[0] = 110.001
+            return lease
+
+        pool.lease = lease_then_expire
+        with (
+            patch("lmo.codex_runtime.time.monotonic", side_effect=lambda: clock[0]),
+            patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no_eligible_account"):
+                adapter.chat_completions({"model": model})
+
+        self.assertEqual(fake.chat_calls, 0)
+        self.assertEqual(account.active_turns, 0)
+        circuit_lease = circuit.try_acquire(CircuitKey.account("openai-codex", account.account_hash, model))
+        self.assertTrue(circuit_lease.allowed)
+        circuit.release(circuit_lease.lease)
+
+    def test_metadata_timeout_is_bounded_and_fails_closed_before_turn(self):
+        model = "gpt-6-astra"
+        account = AccountProfile(
+            profile_id="personal",
+            authorization_group="henry-authorized",
+            entitled_models=frozenset({model}),
+            last_refresh=0.0,
+        )
+        pool = AccountPool("pool", "henry-authorized", [account], state_ttl_seconds=1)
+        clock = [301.0]
+
+        class TimeoutProvider:
+            def __init__(self):
+                self.deadlines = []
+                self.chat_calls = 0
+
+            def read_profile_metadata(self, *, reset_transport=False, deadline=None):
+                self.deadlines.append(deadline)
+                clock[0] = deadline
+                raise CodexProviderError()
+
+            def chat_completions(self, request, *, stream=False):
+                self.chat_calls += 1
+                return {"choices": [{"message": {"content": "must-not-run"}}]}
+
+        fake = TimeoutProvider()
+        adapter = PooledCodexAdapter(
+            SimpleNamespace(upstream_model=model),
+            pool,
+            {"personal": SimpleNamespace(adapter=fake)},
+        )
+
+        with (
+            patch("lmo.codex_runtime.time.monotonic", side_effect=lambda: clock[0]),
+            patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no_eligible_account"):
+                adapter.chat_completions({"model": model})
+
+        self.assertEqual(fake.deadlines, [331.0])
+        self.assertEqual(fake.chat_calls, 0)
+        self.assertEqual(account.state, AccountState.UNAVAILABLE)
+
+
+class CodexMetadataDeadlineTests(unittest.TestCase):
+    def test_provider_passes_one_absolute_deadline_to_all_metadata_requests(self):
+        class DeadlineTransport:
+            def __init__(self):
+                self.calls = []
+                self.auth_home = "/tmp/citadel-test-codex-home"
+
+            def request(self, method, params, *, deadline=None):
+                self.calls.append((method, params, deadline))
+                if method == "initialize":
+                    return {
+                        "codexHome": self.auth_home,
+                        "platformFamily": "unix",
+                        "platformOs": "macos",
+                        "userAgent": "codex-test",
+                    }
+                if method == "account/read":
+                    return {"account": {"type": "chatgpt"}}
+                if method == "model/list":
+                    return {"data": [{"model": "gpt-6-astra"}], "nextCursor": None}
+                if method == "account/rateLimits/read":
+                    return {"rateLimits": {"primary": {"usedPercent": 25, "resetsAt": 1234}}}
+                return {"ok": True}
+
+            def notify(self, method, params, *, deadline=None):
+                self.calls.append((method, params, deadline))
+
+        transport = DeadlineTransport()
+        deadline = time.monotonic() + 10.0
+        state, entitled, limits = CodexProviderAdapter(transport).read_profile_metadata(deadline=deadline)
+
+        self.assertTrue(state.authenticated)
+        self.assertEqual(entitled, ("gpt-6-astra",))
+        self.assertEqual(limits.remaining_fraction, 0.75)
+        self.assertEqual([call[2] for call in transport.calls], [deadline] * 5)
 
 
 class CodexRuntimeTests(unittest.TestCase):

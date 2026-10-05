@@ -1,6 +1,9 @@
 import concurrent.futures
+import io
+import json
 import threading
 import unittest
+from unittest.mock import patch
 
 from lmo.codex_provider import (
     AmbiguousProviderFailure,
@@ -321,6 +324,103 @@ class CodexProviderTests(unittest.TestCase):
         transport = Paginated()
         self.assertEqual(CodexProviderAdapter(transport).discover_entitlements(), ("m1", "m2"))
         self.assertEqual(transport.calls[-1], ("model/list", {"cursor": "page-2", "limit": 100}))
+
+    def test_subprocess_metadata_uses_one_absolute_budget_across_pages(self):
+        class RecordingStream:
+            def __init__(self):
+                self.data = bytearray()
+
+            def write(self, value):
+                self.data.extend(value)
+                return len(value)
+
+            def flush(self):
+                return None
+
+            def close(self):
+                return None
+
+        class FakeProcess:
+            def __init__(self):
+                self.stdin = RecordingStream()
+                self.stdout = io.BytesIO()
+                self.stderr = io.BytesIO()
+                self.stopped = False
+
+            def poll(self):
+                return 0 if self.stopped else None
+
+            def terminate(self):
+                self.stopped = True
+
+            def kill(self):
+                self.stopped = True
+
+            def wait(self, timeout=None):
+                self.stopped = True
+                return 0
+
+        process = FakeProcess()
+        transport = CodexSubprocessTransport(["/bin/echo"], response_timeout=5.0)
+        transport._ensure_process = lambda: process
+        transport._process = process
+        frames = [
+            {"id": 1, "result": {"codexHome": "/tmp/citadel-test-codex-home", "platformFamily": "unix", "platformOs": "macos", "userAgent": "codex-test"}},
+            {"id": 2, "result": {"account": {"type": "chatgpt"}}},
+            {"id": 3, "result": {"data": [{"model": "gpt-6-astra"}], "nextCursor": "page-2"}},
+            {"id": 4, "result": {"data": [{"model": "gpt-6-orion"}], "nextCursor": None}},
+        ]
+        clock = [0.0]
+        response_deadlines = []
+
+        def read_frame(_process, *, deadline=None):
+            response_deadlines.append(deadline)
+            frame = frames.pop(0)
+            if frame["id"] == 2:
+                clock[0] = 104.0
+            elif frame["id"] == 3:
+                clock[0] = 108.0
+            elif frame["id"] == 4:
+                clock[0] = 110.0
+            return json.dumps(frame).encode()
+
+        transport._read_frame = read_frame
+        adapter = CodexProviderAdapter(transport)
+        with patch("lmo.codex_provider.time.monotonic", side_effect=lambda: clock[0]):
+            adapter.initialize(deadline=10.0)
+            process.stdin = RecordingStream()
+            response_deadlines.clear()
+            clock[0] = 100.0
+            with self.assertRaises(ProtocolError):
+                adapter.read_profile_metadata(deadline=110.0)
+
+        self.assertEqual(response_deadlines, [105.0, 109.0, 110.0])
+        messages = [json.loads(line) for line in process.stdin.data.splitlines()]
+        self.assertEqual(
+            [message["method"] for message in messages],
+            ["account/read", "model/list", "model/list"],
+        )
+        self.assertNotIn("account/rateLimits/read", [message["method"] for message in messages])
+        self.assertTrue(adapter._active_turn_lock.acquire(blocking=False))
+        adapter._active_turn_lock.release()
+
+    def test_metadata_lock_contention_fails_closed_without_starting_child(self):
+        transport = CodexSubprocessTransport(["/bin/echo"])
+        transport._lock = threading.Lock()
+        transport._lock.acquire()
+        started = []
+        transport._ensure_process = lambda: started.append(True)
+        adapter = CodexProviderAdapter(transport)
+        adapter._initialized = True
+
+        with patch("lmo.codex_provider.time.monotonic", return_value=100.0):
+            with self.assertRaises(ProtocolError):
+                adapter.read_profile_metadata(deadline=100.1)
+
+        self.assertEqual(started, [])
+        self.assertTrue(adapter._active_turn_lock.acquire(blocking=False))
+        adapter._active_turn_lock.release()
+        transport._lock.release()
 
     def test_nonstreaming_buffers_agent_message(self):
         adapter = CodexProviderAdapter(

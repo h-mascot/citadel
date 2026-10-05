@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import inspect
 from types import MappingProxyType
 from typing import Any, Callable
 import time
@@ -132,14 +133,40 @@ class PooledCodexAdapter:
         self.pool = pool
         self.resources = dict(resources)
 
-    def _refresh(self, profile: AccountProfile) -> dict[str, Any]:
+    @staticmethod
+    def _accepts_keyword(callback: Any, name: str) -> bool:
+        try:
+            parameters = inspect.signature(callback).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            parameter.name == name or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+
+    def _refresh(
+        self,
+        profile: AccountProfile,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any] | None:
         resource = self.resources.get(profile.profile_id)
         if resource is None:
             return {"state": AccountState.UNAVAILABLE}
         snapshot = getattr(resource.adapter, "read_profile_metadata", None)
         if callable(snapshot):
-            state, entitled, limits = snapshot(reset_transport=profile.state is AccountState.UNAVAILABLE)
+            kwargs = {"reset_transport": profile.state is AccountState.UNAVAILABLE}
+            if deadline is not None:
+                if not self._accepts_keyword(snapshot, "deadline"):
+                    return None
+                kwargs["deadline"] = deadline
+            state, entitled, limits = snapshot(**kwargs)
         else:
+            if deadline is not None:
+                # The legacy three-call contract remains valid for initial
+                # injected-adapter selection, but it cannot be used for a
+                # bounded wait without risking an unbounded RPC.
+                return None
             state = resource.adapter.read_account_state()
             entitled = resource.adapter.discover_entitlements()
             limits = resource.adapter.read_limits()
@@ -151,6 +178,32 @@ class PooledCodexAdapter:
             observed_at=time.monotonic(),
         )
         return {"state": AccountState.HEALTHY, "entitled_models": entitled, "quota": quota}
+
+    def _initial_refresh(self, deadline: float) -> Callable[[AccountProfile], dict[str, Any] | None]:
+        def refresh(profile: AccountProfile) -> dict[str, Any] | None:
+            if time.monotonic() >= deadline:
+                return None
+            resource = self.resources.get(profile.profile_id)
+            snapshot = getattr(resource.adapter, "read_profile_metadata", None) if resource is not None else None
+            if callable(snapshot) and self._accepts_keyword(snapshot, "deadline"):
+                result = self._refresh(profile, deadline=deadline)
+            else:
+                # Preserve the original injected-adapter behavior for legacy
+                # metadata methods and snapshots without a deadline keyword.
+                result = self._refresh(profile)
+            if time.monotonic() >= deadline:
+                return None
+            return result
+
+        return refresh
+
+    def _admission_refresh(self, deadline: float) -> Callable[[AccountProfile], dict[str, Any] | None]:
+        def refresh(profile: AccountProfile) -> dict[str, Any] | None:
+            if time.monotonic() >= deadline:
+                return None
+            return self._refresh(profile, deadline=deadline)
+
+        return refresh
 
     @staticmethod
     def _account_failure(error: CodexProviderError) -> AccountFailure:
@@ -193,11 +246,21 @@ class PooledCodexAdapter:
         exclude_profile_id: str | None = None,
         stream: bool = True,
     ) -> tuple[Any, Any, str]:
+        initial_refresh = self._initial_refresh(capacity_deadline)
+        admission_refresh: Callable[[AccountProfile], dict[str, Any] | None] | None = None
+        if any(
+            self._accepts_keyword(getattr(resource.adapter, "read_profile_metadata", None), "deadline")
+            for resource in self.resources.values()
+            if callable(getattr(resource.adapter, "read_profile_metadata", None))
+        ):
+            admission_refresh = self._admission_refresh(capacity_deadline)
+        positive_deadline = self.CAPACITY_WAIT_SECONDS > 0
         for _ in range(self._selection_attempt_limit()):
             selection = self.pool.select(
                 self.route.upstream_model,
                 trace_id,
-                refresh=self._refresh,
+                refresh=initial_refresh,
+                refresh_deadline=capacity_deadline,
                 exclude_profile_id=exclude_profile_id,
             )
             while selection is None:
@@ -211,14 +274,20 @@ class PooledCodexAdapter:
                 if time.monotonic() >= capacity_deadline:
                     raise CodexAccountUnavailable(status)
                 selection = self.pool.select(
-                    # Discovery can block on the active profile's transport.
-                    # Poll cached eligibility only; do not turn a bounded wait
-                    # into a synchronous metadata operation behind that turn.
+                    # Admission recovery may refresh only a profile that is
+                    # idle at the pool lock boundary. The callback carries the
+                    # same deadline into the provider metadata path.
                     self.route.upstream_model, trace_id,
+                    refresh=admission_refresh,
+                    refresh_deadline=capacity_deadline,
                     exclude_profile_id=exclude_profile_id,
                 )
                 if time.monotonic() >= capacity_deadline:
                     raise CodexAccountUnavailable(status)
+            if positive_deadline and time.monotonic() >= capacity_deadline:
+                raise CodexAccountUnavailable(
+                    self.pool.exhaustion_status(self.route.upstream_model)
+                )
             try:
                 lease = self.pool.lease(selection)
             except RuntimeError:
@@ -228,6 +297,11 @@ class PooledCodexAdapter:
                 # even if another concurrent turn releases its capacity.
                 exclude_profile_id = selection.profile_id
                 continue
+            if positive_deadline and time.monotonic() >= capacity_deadline:
+                lease.release()
+                raise CodexAccountUnavailable(
+                    self.pool.exhaustion_status(self.route.upstream_model)
+                )
             resource = self.resources.get(selection.profile_id)
             if resource is None:
                 lease.release()
