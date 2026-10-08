@@ -987,7 +987,7 @@ def _classify_upstream_exception(
         return {
             "status": 400, "error_type": "unsupported_capability", "retryable": False,
             "retry_after_ms": 0, "upstream_status": 0,
-            "hint": "Codex supports text messages and ordinary function tools with auto/none choice; strict/forced tools and non-text content are unsupported",
+            "hint": "Codex supports text and image_url messages plus ordinary function tools with auto/none choice; invalid image payloads, strict/forced tools, and other content types are unsupported",
         }
     if isinstance(exc, TimeoutError) or getattr(exc, "name", "") == "timeout":
         return {

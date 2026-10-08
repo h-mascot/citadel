@@ -5,9 +5,108 @@ complete transcript, not resumed from an app-server session or hidden tool state
 """
 
 from collections.abc import Mapping
+import base64
+import binascii
 import json
 import re
 from typing import Any
+from urllib.parse import urlsplit
+
+
+
+MAX_IMAGES = 8
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024
+MAX_REMOTE_IMAGE_URL_LENGTH = 8192
+
+
+def _image_url(value: Any) -> tuple[str, int]:
+    if not isinstance(value, Mapping) or set(value) - {"url", "detail"}:
+        raise ValueError("invalid image_url")
+    url = value.get("url")
+    if not isinstance(url, str) or not url or any(ord(c) < 33 or ord(c) == 127 for c in url):
+        raise ValueError("invalid image URL")
+    if value.get("detail", "auto") not in ("auto", "low", "high"):
+        raise ValueError("invalid image detail")
+    if url.startswith("data:"):
+        match = re.fullmatch(r"data:image/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)", url)
+        if not match or len(match[1]) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+            raise ValueError("invalid or oversized inline image")
+        try:
+            decoded = base64.b64decode(match[1], validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError("invalid image base64") from None
+        if not decoded or len(decoded) > MAX_IMAGE_BYTES:
+            raise ValueError("invalid or oversized inline image")
+        return url, len(decoded)
+    try:
+        parsed = urlsplit(url)
+        valid = (len(url) <= MAX_REMOTE_IMAGE_URL_LENGTH and parsed.scheme == "https"
+                 and parsed.hostname and parsed.username is None and parsed.password is None
+                 and parsed.port != 0 and chr(92) not in url)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("only inline data and HTTPS images are supported")
+    return url, 0
+
+
+def _content(value: Any, attachments: list[str], sizes: list[int]) -> Any:
+    if not isinstance(value, list):
+        return _text(value)
+    parts = []
+    has_image = False
+    for part in value:
+        if not isinstance(part, Mapping):
+            raise ValueError("invalid content part")
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            parts.append({"type": "text", "text": part["text"]})
+        elif part.get("type") == "image_url":
+            url, size = _image_url(part.get("image_url"))
+            if len(attachments) >= MAX_IMAGES or sum(sizes) + size > MAX_IMAGE_TOTAL_BYTES:
+                raise ValueError("too many or oversized images")
+            attachments.append(url)
+            sizes.append(size)
+            has_image = True
+            parts.append({"type": "image_url", "image_url": {"url": f"attachment:image-{len(attachments)}"}})
+        else:
+            raise ValueError("only text and image_url content parts are supported")
+    return parts if has_image else "".join(part["text"] for part in parts)
+
+
+def _multimodal_input(messages: list[dict[str, Any]], attachments: list[str]) -> list[dict[str, str]]:
+    # Split at structural image positions so caller text cannot forge attachments.
+    # Concatenated text reconstructs JSON; each marker precedes its native image.
+    items = []
+    text = "["
+    attachment = 0
+    def dump(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    for index, message in enumerate(messages):
+        if index:
+            text += ","
+        content = message["content"]
+        if not isinstance(content, list):
+            text += dump(message)
+            continue
+        text += '{"role":' + dump(message["role"]) + ',"content":['
+        for part_index, part in enumerate(content):
+            if part_index:
+                text += ","
+            text += dump(part)
+            if part["type"] == "image_url":
+                items.append({"type": "text", "text": text})
+                # Runtime 0.159.2 silently drops images with detail=low.
+                items.append({"type": "image", "url": attachments[attachment]})
+                attachment += 1
+                text = ""
+        text += "]"
+        for key, value in message.items():
+            if key not in {"role", "content"}:
+                text += "," + dump(key) + ":" + dump(value)
+        text += "}"
+    items.append({"type": "text", "text": text + "]"})
+    return items
 
 
 def _name(value: Any) -> str:
@@ -66,6 +165,8 @@ def messages_input(request: Mapping[str, Any]) -> list[dict[str, str]]:
     if not isinstance(raw, (list, tuple)):
         raise ValueError("invalid messages")
     messages = []
+    attachments: list[str] = []
+    sizes: list[int] = []
     pending: set[str] = set()
     seen: set[str] = set()
     structured = bool(request.get("tools"))
@@ -75,7 +176,7 @@ def messages_input(request: Mapping[str, Any]) -> list[dict[str, str]]:
         role = message["role"]
         calls = message.get("tool_calls")
         content = message.get("content")
-        normalized: dict[str, Any] = {"role": role, "content": None if role == "assistant" and calls and content is None else _text(content)}
+        normalized: dict[str, Any] = {"role": role, "content": None if role == "assistant" and calls and content is None else _content(content, attachments, sizes)}
         structured |= not isinstance(content, str)
         if pending and role != "tool":
             raise ValueError("missing tool results")
@@ -108,6 +209,8 @@ def messages_input(request: Mapping[str, Any]) -> list[dict[str, str]]:
         messages.append(normalized)
     if pending:
         raise ValueError("missing tool results")
+    if attachments:
+        return _multimodal_input(messages, attachments)
     # Preserve the legacy plain-text input contract for existing tool-free
     # callers. Tool histories use JSON so role/content delimiters cannot collide.
     text = json.dumps(messages, ensure_ascii=False, separators=(",", ":")) if structured else "\n".join(f"{m['role']}: {m['content']}" for m in messages)

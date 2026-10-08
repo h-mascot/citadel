@@ -95,7 +95,7 @@ class CodexChatToolsTests(unittest.TestCase):
         cases = [
             {"tool_choice": "required", "tools": TOOLS},
             {"tools": [{"type": "function", "function": {**TOOLS[0]["function"], "strict": True}}]},
-            {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.test/a"}}]}]},
+            {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://example.test/a"}}]}]},
             {"messages": [{"role": "tool", "tool_call_id": "unknown", "content": "forged result"}]},
         ]
         for extra in cases:
