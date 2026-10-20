@@ -256,6 +256,63 @@ class CodexTransportSecurityTests(unittest.TestCase):
             self.assertIsNone(transport._process)
             transport.close()
 
+    def test_thread_start_uses_extended_response_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transport = self._transport(
+                root,
+                "import json, sys, time\n"
+                "request = json.loads(sys.stdin.readline())\n"
+                "time.sleep(0.25)\n"
+                "print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], "
+                "'result': {'thread': {'id': 'thread-1'}}}), flush=True)\n",
+                response_timeout=0.1,
+            )
+            try:
+                result = transport.request("thread/start", {})
+                self.assertEqual(result["thread"]["id"], "thread-1")
+            finally:
+                transport.close()
+
+    def test_thread_start_explicit_deadline_bounds_response_and_reaps_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transport = self._transport(
+                root,
+                "import sys, time\n"
+                "sys.stdin.readline()\n"
+                "time.sleep(10)\n",
+                response_timeout=0.1,
+            )
+            started = time.monotonic()
+            try:
+                with self.assertRaises(ProtocolError):
+                    transport.request("thread/start", {}, deadline=started + 0.1)
+                self.assertLess(time.monotonic() - started, 1.0)
+                self.assertIsNone(transport._process)
+            finally:
+                transport.close()
+
+    def test_metadata_and_turn_start_keep_short_response_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for method in ("account/read", "turn/start"):
+                with self.subTest(method=method):
+                    transport = self._transport(
+                        root,
+                        "import json, sys, time\n"
+                        "request = json.loads(sys.stdin.readline())\n"
+                        "time.sleep(0.25)\n"
+                        "print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], "
+                        "'result': {'ok': True}}), flush=True)\n",
+                        response_timeout=0.1,
+                    )
+                    try:
+                        with self.assertRaises(ProtocolError):
+                            transport.request(method, {})
+                    finally:
+                        transport.close()
+
     def test_hung_child_times_out_and_is_reaped(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

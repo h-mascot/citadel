@@ -592,10 +592,12 @@ class CodexSubprocessTransport:
             request = {"jsonrpc": "2.0", "id": request_id, "method": method}
             if params is not None:
                 request["params"] = dict(params)
+            # Thread startup can exceed the normal RPC budget while the app server provisions it.
+            response_timeout = 30.0 if method == "thread/start" else self.response_timeout
             response_deadline = min(
-                time.monotonic() + self.response_timeout,
+                time.monotonic() + response_timeout,
                 request_deadline,
-            ) if request_deadline is not None else time.monotonic() + self.response_timeout
+            ) if request_deadline is not None else time.monotonic() + response_timeout
             try:
                 encoded = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
                 process.stdin.write(encoded)

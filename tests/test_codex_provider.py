@@ -41,6 +41,35 @@ class FakeTransport:
 
 
 class CodexProviderTests(unittest.TestCase):
+    def test_thread_start_protocol_error_closes_and_resets_transport(self):
+        class ThreadStartFailureTransport(FakeTransport):
+            def __init__(self):
+                super().__init__()
+                self.request_methods = []
+                self.close_count = 0
+
+            def request(self, method, params):
+                self.request_methods.append(method)
+                if method == "thread/start":
+                    self.calls.append((method, params))
+                    raise ProtocolError("thread/start failed")
+                return super().request(method, params)
+
+            def close(self, *args, **kwargs):
+                self.close_count += 1
+
+        transport = ThreadStartFailureTransport()
+        adapter = CodexProviderAdapter(transport)
+        with self.assertRaises(ProtocolError):
+            adapter.chat_completions(
+                {"messages": [{"role": "user", "content": "hello"}], "model": "m"},
+            )
+
+        self.assertEqual(transport.request_methods, ["initialize", "thread/start"])
+        self.assertEqual(transport.close_count, 1)
+        self.assertFalse(adapter._initialized)
+        self.assertFalse(adapter._active_turn_lock.locked())
+
     @staticmethod
     def _actual_event_response(event, *, release_turn=None):
         transport = CodexSubprocessTransport(["/bin/echo"])

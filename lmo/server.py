@@ -817,7 +817,7 @@ _GEMINI_THINKING_BUDGET_BY_EFFORT: dict[str, int] = {
     "xhigh": 16384,
     "max": 32768,
 }
-_GEMINI_THINKING_LEVEL_MODELS = {"gemini-3.7-flash", "gemini-3.8-flash"}
+_GEMINI_THINKING_LEVEL_MODELS = {"gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-argon"}
 _GEMINI_THINKING_LEVEL_BY_EFFORT = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
 
 
@@ -3127,7 +3127,35 @@ class LMOHandler(BaseHTTPRequestHandler):
                 response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                 if token_warnings:
                     response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
-                _json_response(self, 200, response_obj, headers=response_headers)
+                if body.get("stream"):
+                    # Google generateContent is driven non-streaming upstream, but
+                    # stream=true clients (Hermes) require a real SSE stream: a
+                    # buffered JSON body parses as zero events -> EmptyStreamError
+                    # -> caller-side model fallback. Shim via _sse_response, same
+                    # pattern as the openai-responses branch.
+                    stream_created = int(time.time())
+                    stream_id = response_obj.get("id") or "chatcmpl-%d" % stream_created
+                    chunks = [
+                        {
+                            "id": stream_id,
+                            "object": "chat.completion.chunk",
+                            "created": stream_created,
+                            "model": record["route_model"],
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": response_obj["choices"][0]["message"].get("content") or ""}}],
+                        },
+                        {
+                            "id": stream_id,
+                            "object": "chat.completion.chunk",
+                            "created": stream_created,
+                            "model": record["route_model"],
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        },
+                    ]
+                    if response_obj.get("usage"):
+                        chunks[-1]["usage"] = response_obj["usage"]
+                    _sse_response(self, chunks, headers=response_headers)
+                else:
+                    _json_response(self, 200, response_obj, headers=response_headers)
             elif kind == "google-interactions":
                 # Gemini Interactions API (e.g. gemini-omni-1.1-flash), which
                 # rejects generateContent ("This model only supports
