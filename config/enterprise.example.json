@@ -1081,6 +1081,52 @@
       "static_models": [
         "incoai/Qwen3.8-27B-Splash"
       ]
+    },
+    {
+      "allowed_models": [
+        "saluki-27b-1.0"
+      ],
+      "auth_header": false,
+      "base_url": "http://127.0.0.1:18210/v1",
+      "enabled": true,
+      "kind": "openai",
+      "name": "llama-saluki",
+      "requires_auth": false,
+      "static_models": [
+        "saluki-27b-1.0"
+      ],
+      "static_only": false,
+      "local_inference": true,
+      "failure_domain": "local-enterprise"
+    },
+    {
+      "name": "openrouter-basten",
+      "base_url": "https://openrouter.ai/api/v1",
+      "kind": "openai",
+      "enabled": true,
+      "auth_header": true,
+      "requires_auth": true,
+      "api_key_command": "/Users/enterprise/Code/citadel/scripts/hermes-env-key-json.sh OPENROUTER_API_KEY",
+      "api_key_json_key": "OPENROUTER_API_KEY",
+      "headers": {
+        "HTTP-Referer": "https://superada.ai",
+        "X-Title": "Citadel"
+      },
+      "allowed_models": [
+        "deepseek/deepseek-v4.1-flash-1017"
+      ],
+      "static_models": [
+        "deepseek/deepseek-v4.1-flash-1017"
+      ],
+      "static_only": true,
+      "params": {
+        "provider": {
+          "order": [
+            "baseten"
+          ],
+          "allow_fallbacks": false
+        }
+      }
     }
   ],
   "fairness": {
@@ -1175,7 +1221,7 @@
       "target": "/Users/enterprise/models/Agents-A1-4bit"
     },
     "citadel/bonsai2-27b-mlx": {
-      "description": "Bonsai 2 27B MLX 2-bit ternary (prism-ml/Ternary-Bonsai-2-27B-mlx-2bit, 8.6GB pack with FP16 vision tower; Hadamard-aware loader served via bonsai2-mlx-server.py, lease-wrapped rapidmlx pattern, venv with pinned mlx 0.32/mlx-lm 0.31.3/transformers 5.5.0) on Enterprise port 18092; wired 2026-09-18.",
+      "description": "Bonsai 2 27B MLX 2-bit ternary — MLX.fast Swift mlx-server (fork mlx-server target, engine 34e8cc91, Hadamard-aware prism_hadamard_qwen35 loader over transformed weights, no-think template serving copy at ~/Services/mlxfast-bonsai2-mlx/weights-nothink, LaunchAgent com.enterprise.mlxfast-bonsai2-mlx) on Enterprise port 18094; cutover from Python lane 18092 2026-10-05 (rollback: enterprise.example.json.bak-swiftcutover-20261005T235542Z).",
       "expose": true,
       "fail_closed": true,
       "max_concurrent_requests": 1,
@@ -1469,6 +1515,20 @@
       "expose": true,
       "fail_closed": true,
       "max_concurrent_requests": 1
+    },
+    "saluki/bench": {
+      "description": "Underdog Saluki 27B 1.0 (Qwen3.8-27B IQ2-mix GGUF, Apache-2.0) on llama-server 9810 Metal, Enterprise :18210; leased lane for Model Benchy campaign 2026-10-13 (MC #242); ctx 64k, seed -1, temp 0.7 default, --jinja, mmproj Q8_0 vision add-on; GGUF exception per MLX/DFlash2 rule (no MLX pack, documented 2026-10-12).",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 1,
+      "target": "llama-saluki/saluki-27b-1.0"
+    },
+    "citadel/basten-deepseek-ultrafast": {
+      "target": "openrouter-basten/deepseek/deepseek-v4.1-flash-1017",
+      "description": "DeepSeek V4.1 Flash 1017 (Oct 17 2026 snapshot) via OpenRouter pinned to BaseTen provider (order=baseten, no fallback); 1M context, up to 262k completion tokens on BaseTen. Added 2026-10-23.",
+      "expose": true,
+      "fail_closed": true,
+      "max_concurrent_requests": 2
     }
   },
   "model_roots": [
@@ -3193,6 +3253,66 @@
       "max_concurrent_requests": 10,
       "max_output_tokens": 131072,
       "warmup_timeout_seconds": 120
+    },
+    "llama-saluki/saluki-27b-1.0": {
+      "benchmark_eligible": true,
+      "context_window": 65536,
+      "default_max_tokens": 16000,
+      "expose_to_openclaw": false,
+      "load_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "load",
+        "--label",
+        "ai.enterprise.llama-saluki",
+        "--endpoint",
+        "http://127.0.0.1:18210/v1",
+        "--model",
+        "saluki-27b-1.0",
+        "--port",
+        "18210",
+        "--exclusive-label",
+        "ai.enterprise.llama-saluki",
+        "--timeout",
+        "900"
+      ],
+      "load_timeout_seconds": 900,
+      "max_concurrent_requests": 1,
+      "max_output_tokens": 16000,
+      "max_resident_models": 1,
+      "min_free_ram_gb": 17.377,
+      "health_timeout_seconds": 600,
+      "idle_ttl_seconds": 3600,
+      "keep_resident": true,
+      "unload_command": [
+        "/Users/enterprise/Code/citadel/scripts/launchd-model-service-control.py",
+        "unload",
+        "--label",
+        "ai.enterprise.llama-saluki",
+        "--endpoint",
+        "http://127.0.0.1:18210/v1",
+        "--model",
+        "saluki-27b-1.0",
+        "--port",
+        "18210",
+        "--timeout",
+        "60",
+        "--allow-orphan-port-kill"
+      ],
+      "unload_scope": "endpoint",
+      "unload_timeout_seconds": 120,
+      "warmup_prompt": "Reply exactly: SALUKI_LANE_WARMUP_OK",
+      "warmup_timeout_seconds": 900
+    },
+    "openrouter-basten/deepseek/deepseek-v4.1-flash-1017": {
+      "context_window": 1048576,
+      "max_output_tokens": 262144,
+      "expose_to_openclaw": true,
+      "keep_resident": true,
+      "benchmark_eligible": false,
+      "max_concurrent_requests": 2,
+      "health_timeout_seconds": 30,
+      "warmup_timeout_seconds": 120,
+      "idle_ttl_seconds": 1200
     }
   },
   "providers": {
