@@ -1,0 +1,213 @@
+from contextlib import contextmanager
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+
+from lmo.auth import AuthCache
+from lmo.config import ModelAlias, load_config
+from lmo.live_alias import discover_live_alias
+from lmo.server import LMOHTTPServer, LMOHandler, _effective_max_concurrent
+from lmo.state import StateStore
+
+
+class LiveAliasTests(unittest.TestCase):
+    @contextmanager
+    def fleet(self):
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                state = self.server.state
+                if state.get("truncate") == self.path:
+                    # Advertise more bytes than we send, then close.
+                    raw = json.dumps({"data": [{"id": "ghost"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw) + 64))
+                    self.end_headers()
+                    self.wfile.write(raw[:8])
+                    return
+                if self.path == "/v1/models":
+                    payload = state.get("listing", {"data": [{"id": m} for m in state["models"]]})
+                    status = state.get("models_status", 200)
+                elif self.path == "/health":
+                    status = state.get("health_status", 200)
+                    payload = state.get("health", {"status": "ok", "model": state["models"][0] if state["models"] else "",
+                                                  "max_batch_size": state.get("capacity", 4)})
+                else:
+                    status, payload = 404, {}
+                raw = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                self.server.calls.append(body)
+                payload = {"id": "test", "object": "chat.completion", "model": body["model"],
+                           "choices": [{"index": 0, "message": {"role": "assistant", "content": body["model"]},
+                                        "finish_reason": "stop"}]}
+                raw = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        servers = []
+        for models in (["ablit"], []):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+            server.state = {"models": models}
+            server.calls = []
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            servers.append(server)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps({
+                "state_path": str(root / "state.sqlite"), "idle_reaper_interval_seconds": 0,
+                "concurrency_floor": 20,
+                "endpoints": [{"name": f"lane{i}", "base_url": f"http://127.0.0.1:{s.server_port}/v1",
+                               "requires_auth": False, "local_inference": True}
+                              for i, s in enumerate(servers)],
+                "model_aliases": {"citadel/dgx": {"target": "live:unavailable", "live_endpoints": ["lane0", "lane1"],
+                                                 "fail_closed": True}},
+                "policies": {"default": {"max_concurrent_requests": 10, "min_free_ram_gb": 0}}
+            }))
+            config = load_config(config_path)
+            store = StateStore(config.state_path)
+            proxy = LMOHTTPServer(("127.0.0.1", 0), config, store, proxy_timeout=2)
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            try:
+                yield servers, config, store, proxy
+            finally:
+                proxy.shutdown()
+                proxy.server_close()
+                store.close()
+                for server in servers:
+                    server.shutdown()
+                    server.server_close()
+
+    def discover(self, config):
+        return discover_live_alias(config.model_aliases["citadel/dgx"], config, AuthCache())
+
+    def request(self, proxy, model="citadel/dgx", path="/v1/chat/completions"):
+        data = json.dumps({"model": model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{proxy.server_port}" + path,
+                                     data=None if path == "/v1/models" else data,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.load(exc)
+
+    def test_request_follows_model_and_lane_switch_without_restart(self):
+        with self.fleet() as (servers, config, store, proxy):
+            self.assertEqual(self.request(proxy)[1]["choices"][0]["message"]["content"], "ablit")
+            servers[0].state["models"] = []
+            servers[1].state.update(models=["replacement"], capacity=2)
+            status, payload = self.request(proxy)
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(payload["model"], "replacement")
+            status, listing = self.request(proxy, path="/v1/models")
+            alias = next(m for m in listing["data"] if m["id"] == "citadel/dgx")
+            self.assertEqual(alias["max_concurrent_requests"], 2)
+            self.assertEqual(alias["metadata"]["target"], "lane1/replacement")
+            self.assertEqual(alias["metadata"]["upstream_model"], "replacement")
+            self.assertEqual(self.request(proxy, "lane0/ablit")[0], 404)
+
+    def test_empty_ambiguous_and_recovered_routes(self):
+        with self.fleet() as (servers, config, store, proxy):
+            self.assertEqual(self.request(proxy)[0], 200)
+            servers[0].state["models"] = []
+            self.assertEqual(self.request(proxy)[0], 404)
+            servers[0].state["models"] = ["ablit"]
+            servers[1].state["models"] = ["staging"]
+            self.assertEqual(self.request(proxy)[0], 404)
+            servers[1].state["models"] = []
+            store.update_model_payload("lane0/ablit", healthy=False, loaded=False, state="failed")
+            self.assertEqual(self.request(proxy)[0], 200)
+            servers[0].state["models"] = ["ablit", "other"]
+            self.assertEqual(self.request(proxy)[0], 404)
+
+    def test_capacity_is_model_bound_and_not_widened_by_floor(self):
+        with self.fleet() as (servers, config, store, proxy):
+            record, alias = self.discover(config)
+            self.assertEqual(alias.max_concurrent_requests, 4)
+            self.assertEqual(_effective_max_concurrent(10, alias, 20), 4)
+            for health, expected in [
+                ({"status": "ok"}, 1),
+                ({"status": "ok", "max_batch_size": 99}, 1),
+                ({"status": "ok", "model": "ablit", "max_batch_size": True}, 1),
+                ({"status": "ok", "model": "ablit", "max_batch_size": 2}, 2),
+            ]:
+                servers[0].state["health"] = health
+                self.assertEqual(self.discover(config)[1].max_concurrent_requests, expected)
+            servers[0].state.pop("health")
+            servers[0].state["health_status"] = 404
+            self.assertEqual(self.discover(config)[1].max_concurrent_requests, 1)
+
+    def test_malformed_unready_and_disagreeing_metadata_fail_closed(self):
+        with self.fleet() as (servers, config, store, proxy):
+            for state in [
+                {"listing": {"data": [False]}},
+                {"listing": {"invalid": []}},
+                {"listing": []},
+                {"models_status": 503},
+                {"health": {"status": "ok", "model": "wrong"}},
+                {"health": {"status": "ok", "warming": True}},
+                {"health_status": 503},
+            ]:
+                servers[0].state = {"models": ["ablit"], **state}
+                self.assertIsNone(self.discover(config)[0], state)
+                self.assertEqual(self.request(proxy)[0], 404, state)
+
+    def test_discovery_preserves_leases_and_enforces_direct_request_cap(self):
+        with self.fleet() as (servers, config, store, proxy):
+            self.assertEqual(self.request(proxy)[0], 200)
+            record = store.get_model("lane0/ablit")
+            for i in range(4):
+                self.assertTrue(store.try_begin_request(record["id"], 99, {"trace_id": f"held{i}"})["ok"])
+            self.assertFalse(store.try_begin_request(record["id"], 99)["ok"])
+            # Refresh discovery while four requests remain in flight.
+            status, listing = self.request(proxy, path="/v1/models")
+            self.assertEqual(store.get_model(record["id"])["active_requests"], 4)
+            self.assertEqual(self.request(proxy, record["id"])[0], 429)
+            for i in range(4):
+                store.end_request(record["id"], ok=True, request_id=f"held{i}")
+            self.assertEqual(self.request(proxy)[0], 200)
+
+    def test_lane_reset_mid_body_skips_lane_not_route(self):
+        with self.fleet() as (servers, config, store, proxy):
+            servers[0].state["truncate"] = "/v1/models"
+            servers[1].state.update(models=["spare"], capacity=2)
+            record, alias = self.discover(config)
+            self.assertIsNotNone(record)
+            self.assertEqual(alias.target, "lane1/spare")
+            self.assertEqual(alias.max_concurrent_requests, 2)
+            status, payload = self.request(proxy)
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(payload["model"], "spare")
+            # A reset during the serving lane's health probe also skips it;
+            # with no other lane serving, discovery fails closed.
+            servers[0].state.pop("truncate")
+            servers[0].state["models"] = []
+            servers[1].state["truncate"] = "/health"
+            record, alias = self.discover(config)
+            self.assertIsNone(record)
+            self.assertEqual(alias.target, "live:unavailable")
+            self.assertEqual(self.request(proxy)[0], 404)
+
+    def test_config_rejects_unknown_or_unsafe_live_endpoints(self):
+        for kwargs in ({"live_endpoints": "lane"}, {"live_endpoints": ["a", "a"]},
+                       {"live_endpoints": ["a"], "fail_closed": False}):
+            with self.assertRaises(ValueError):
+                ModelAlias("dgx", "live:unavailable", **kwargs)

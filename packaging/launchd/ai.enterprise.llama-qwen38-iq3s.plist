@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/enterprise</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+  <key>KeepAlive</key>
+  <false/>
+  <key>Label</key>
+  <string>ai.enterprise.llama-qwen38-iq3s</string>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/enterprise/Code/citadel/scripts/llama-gguf-leased-server.py</string>
+    <string>--lease-name</string>
+    <string>qwen38-27b-atomic</string>
+    <string>--model-id</string>
+    <string>qwen38-27b-ad-iq3s</string>
+    <string>--model-path</string>
+    <string>/Users/enterprise/models/Qwen3.8-27B-AD-IQ3_S/Qwen3.8-27B-AD-IQ3_S.gguf</string>
+    <string>--expected-bytes</string>
+    <string>13838267872</string>
+    <string>--expected-sha256</string>
+    <string>3e30f93acafc11705a8e4891a0b2aa3c138ffcaf2ca832b1c6a11ea4b5b7b620</string>
+    <string>--min-free-gb</string>
+    <string>19.888</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>18090</string>
+    <string>--server-bin</string>
+    <string>/opt/homebrew/bin/llama-server</string>
+    <string>--state-dir</string>
+    <string>/Users/enterprise/.citadel/leases</string>
+    <string>--status-url</string>
+    <string>http://100.104.229.62:18100/admin/status</string>
+    <string>--draft-mtp</string>
+  </array>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardErrorPath</key>
+  <string>/Users/enterprise/Library/Logs/llama-qwen38-iq3s.err.log</string>
+  <key>StandardOutPath</key>
+  <string>/Users/enterprise/Library/Logs/llama-qwen38-iq3s.out.log</string>
+  <key>WorkingDirectory</key>
+  <string>/Users/enterprise</string>
+</dict>
+</plist>

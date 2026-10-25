@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.enterprise.citadel</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/enterprise/Services/Citadel/app/scripts/run-with-proxy-secret.sh</string>
+    <string>/opt/homebrew/bin/python3</string>
+    <string>-m</string>
+    <string>lmo</string>
+    <string>--config</string>
+    <string>/Users/enterprise/Services/Citadel/app/config/enterprise.example.json</string>
+    <string>serve</string>
+    <string>--host</string>
+    <string>100.104.229.62</string>
+    <string>--port</string>
+    <string>18100</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/enterprise/Services/Citadel/app</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>/Users/enterprise/.citadel/logs/launchd.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/enterprise/.citadel/logs/launchd.err.log</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+</dict>
+</plist>

@@ -1,0 +1,150 @@
+{
+  "timestamp_utc": "2026-10-03T10:45:22.422265+00:00",
+  "environment": {
+    "python": "3.14.7",
+    "platform": "macOS-26.4-arm64-arm-64bit-Mach-O",
+    "models": 104,
+    "traces": 10008,
+    "batches": 5,
+    "trials_per_batch": 400,
+    "target": "provider/model-050"
+  },
+  "batches": [
+    {
+      "batch": 0,
+      "legacy_full_catalog_lookup": {
+        "p50_ms": 0.555,
+        "p95_ms": 1.0145,
+        "p99_ms": 1.3834,
+        "mean_ms": 0.6231
+      },
+      "candidate_lookup": {
+        "implementation": "legacy_full_catalog",
+        "p50_ms": 0.5572,
+        "p95_ms": 0.9713,
+        "p99_ms": 1.6787,
+        "mean_ms": 0.6292
+      },
+      "admit_finish_lifecycle": {
+        "p50_ms": 4.1329,
+        "p95_ms": 8.1317,
+        "p99_ms": 25.9812,
+        "mean_ms": 5.0536
+      }
+    },
+    {
+      "batch": 1,
+      "legacy_full_catalog_lookup": {
+        "p50_ms": 0.6035,
+        "p95_ms": 1.1387,
+        "p99_ms": 1.4424,
+        "mean_ms": 0.6775
+      },
+      "candidate_lookup": {
+        "implementation": "legacy_full_catalog",
+        "p50_ms": 0.5949,
+        "p95_ms": 1.137,
+        "p99_ms": 1.7313,
+        "mean_ms": 0.6963
+      },
+      "admit_finish_lifecycle": {
+        "p50_ms": 4.2002,
+        "p95_ms": 6.5402,
+        "p99_ms": 8.4459,
+        "mean_ms": 4.4263
+      }
+    },
+    {
+      "batch": 2,
+      "legacy_full_catalog_lookup": {
+        "p50_ms": 0.5425,
+        "p95_ms": 0.8841,
+        "p99_ms": 1.1243,
+        "mean_ms": 0.5823
+      },
+      "candidate_lookup": {
+        "implementation": "legacy_full_catalog",
+        "p50_ms": 0.5594,
+        "p95_ms": 0.9177,
+        "p99_ms": 1.1286,
+        "mean_ms": 0.5958
+      },
+      "admit_finish_lifecycle": {
+        "p50_ms": 3.5054,
+        "p95_ms": 4.9499,
+        "p99_ms": 6.56,
+        "mean_ms": 3.5522
+      }
+    },
+    {
+      "batch": 3,
+      "legacy_full_catalog_lookup": {
+        "p50_ms": 0.5207,
+        "p95_ms": 0.8049,
+        "p99_ms": 0.9228,
+        "mean_ms": 0.554
+      },
+      "candidate_lookup": {
+        "implementation": "legacy_full_catalog",
+        "p50_ms": 0.5428,
+        "p95_ms": 0.8252,
+        "p99_ms": 0.9384,
+        "mean_ms": 0.5611
+      },
+      "admit_finish_lifecycle": {
+        "p50_ms": 3.7981,
+        "p95_ms": 5.341,
+        "p99_ms": 8.4956,
+        "mean_ms": 3.9667
+      }
+    },
+    {
+      "batch": 4,
+      "legacy_full_catalog_lookup": {
+        "p50_ms": 0.566,
+        "p95_ms": 0.8733,
+        "p99_ms": 1.0277,
+        "mean_ms": 0.6008
+      },
+      "candidate_lookup": {
+        "implementation": "legacy_full_catalog",
+        "p50_ms": 0.5646,
+        "p95_ms": 0.9586,
+        "p99_ms": 1.1489,
+        "mean_ms": 0.6149
+      },
+      "admit_finish_lifecycle": {
+        "p50_ms": 4.1452,
+        "p95_ms": 5.8335,
+        "p99_ms": 8.2526,
+        "mean_ms": 4.3107
+      }
+    }
+  ],
+  "sql_statement_count_one_lifecycle": 21,
+  "sql_statements_one_lifecycle": [
+    "select payload from model_snapshots where model_id='provider/model-050'",
+    "select model_id, count(*) as count from active_model_requests where model_id='provider/model-050' group by model_id",
+    "select model_id, payload from model_snapshots where model_id='provider/model-050'",
+    "select payload from model_snapshots where model_id='provider/model-050'",
+    "select payload from active_model_requests where model_id='provider/model-050' order by ts asc",
+    "BEGIN ",
+    "update model_snapshots set payload='{\"active_requests\": 1, \"benchmark_eligible\": false, \"checked_at\": 0.0, \"configured\": true, \"context_source\": null, \"context_window\": 131072, \"endpoint\": \"http://127.0.0.1:1/v1\", \"error\": null, \"expose_to_openclaw\": true, \"failure_domain\": \"synthetic\", \"healthy\": true, \"id\": \"provider/model-050\", \"last_request_started_at\": 1791024310.6735759, \"last_used_at\": 1791024310.036499, \"loaded\": true, \"max_output_source\": null, \"max_output_tokens\": 4096, \"provider\": \"provider\", \"request_count\": 1, \"route_model\": \"model-050\", \"routeable\": true, \"state\": \"busy\"}', checked_at=1791024310.67358 where model_id='provider/model-050'",
+    "insert or replace into active_model_requests (request_id, ts, model_id, caller, payload) values ('single-0', 1791024310.67358, 'provider/model-050', 'sanitized/client', '{\"caller\": \"sanitized/client\", \"model_id\": \"provider/model-050\", \"request_id\": \"single-0\", \"started_at\": 1791024310.6735759, \"trace_id\": \"single-0\"}')",
+    "COMMIT",
+    "BEGIN ",
+    "insert into events (ts, kind, payload) values (1791024310.67498, 'request_started', '{\"active_requests\": 1, \"caller\": \"sanitized/client\", \"model_id\": \"provider/model-050\"}')",
+    "COMMIT",
+    "select payload from model_snapshots where model_id='provider/model-050'",
+    "BEGIN ",
+    "delete from active_model_requests where request_id='single-0' and model_id='provider/model-050'",
+    "select count(*) as count from active_model_requests where model_id='provider/model-050'",
+    "update model_snapshots set payload='{\"active_requests\": 0, \"benchmark_eligible\": false, \"checked_at\": 0.0, \"configured\": true, \"context_source\": null, \"context_window\": 131072, \"endpoint\": \"http://127.0.0.1:1/v1\", \"error\": null, \"expose_to_openclaw\": true, \"failure_domain\": \"synthetic\", \"healthy\": true, \"id\": \"provider/model-050\", \"last_request_started_at\": 1791024310.6735759, \"last_used_at\": 1791024310.676206, \"loaded\": true, \"max_output_source\": null, \"max_output_tokens\": 4096, \"provider\": \"provider\", \"request_count\": 1, \"route_model\": \"model-050\", \"routeable\": true, \"state\": \"idle\"}', checked_at=1791024310.67621 where model_id='provider/model-050'",
+    "COMMIT",
+    "BEGIN ",
+    "insert into events (ts, kind, payload) values (1791024310.67752, 'request_finished', '{\"active_requests\": 0, \"error\": null, \"model_id\": \"provider/model-050\", \"ok\": true}')",
+    "COMMIT"
+  ],
+  "profile_top": "         14001 function calls in 0.488 seconds\n\n   Ordered by: cumulative time\n   List reduced from 31 to 18 due to restriction <18>\n\n   ncalls  tottime  percall  cumtime  percall filename:lineno(function)\n      500    0.272    0.001    0.272    0.001 {method 'commit' of 'sqlite3.Connection' objects}\n      100    0.004    0.000    0.244    0.002 /private/tmp/citadel-base-9r9fWI/lmo/state.py:480(try_begin_request)\n      100    0.003    0.000    0.244    0.002 /private/tmp/citadel-base-9r9fWI/lmo/state.py:744(end_request)\n      200    0.002    0.000    0.202    0.001 /private/tmp/citadel-base-9r9fWI/lmo/state.py:113(record_event)\n     1300    0.171    0.000    0.171    0.000 {method 'execute' of 'sqlite3.Connection' objects}\n      300    0.001    0.000    0.024    0.000 /private/tmp/citadel-base-9r9fWI/lmo/state.py:320(_existing_payload)\n      500    0.003    0.000    0.017    0.000 /opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py:185(dumps)\n      500    0.002    0.000    0.013    0.000 /opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/encoder.py:185(encode)\n      400    0.001    0.000    0.011    0.000 /opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py:304(loads)\n      500    0.010    0.000    0.010    0.000 /opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/encoder.py:207(iterencode)\n      100    0.001    0.000    0.009    0.000 /private/tmp/citadel-base-9r9fWI/lmo/state.py:365(reconcile_active_requests)\n      400    0.001    0.000    0.009    0.000 /opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py:340(decode)\n      400    0.006    0.000    0.006    0.000 /opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py:351(raw_decode)\n      400    0.002    0.000    0.002    0.000 {method 'fetchone' of 'sqlite3.Cursor' objects}\n      100    0.000    0.000    0.002    0.000 /private/tmp/citadel-base-9r9fWI/lmo/state.py:548(_active_requests_for_model)\n      800    0.001    0.000    0.001    0.000 {method 'match' of 're.Pattern' objects}\n     1400    0.001    0.000    0.001    0.000 {built-in method builtins.isinstance}\n      400    0.001    0.000    0.001    0.000 {method 'startswith' of 'str' objects}\n\n\n",
+  "network": "none"
+}
