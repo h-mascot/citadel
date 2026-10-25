@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from lmo.codex_provider import CodexSubprocessTransport, ProtocolError
 
@@ -386,6 +388,78 @@ class CodexTransportSecurityTests(unittest.TestCase):
                 self._transport(root, self._echo_source(), max_frame_bytes=32)
             with self.assertRaises(ValueError):
                 self._transport(root, self._echo_source(), turn_timeout=0.5)
+
+
+class CodexTransportProcessGroupTests(unittest.TestCase):
+    """A respawned child must be reaped as its own process group."""
+
+    class _FakeProcess:
+        def __init__(self, pid):
+            self.pid = pid
+            self.terminated = 0
+            self.killed = 0
+            self.stdin = self.stdout = self.stderr = None
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            self.terminated += 1
+
+        def kill(self):
+            self.killed += 1
+
+    def _transport_with(self, process):
+        transport = CodexSubprocessTransport(["/bin/echo"])
+        transport._process = process
+        return transport
+
+    def test_close_process_signals_separate_process_group(self):
+        process = self._FakeProcess(pid=4321)
+        transport = self._transport_with(process)
+        before = transport.recovery_generation
+        with patch("lmo.codex_provider.os.getpgid", return_value=4321), patch(
+            "lmo.codex_provider.os.getpgrp", return_value=1
+        ), patch("lmo.codex_provider.os.killpg") as killpg:
+            transport._close_process()
+
+        self.assertEqual(
+            [call.args for call in killpg.call_args_list],
+            [(4321, signal.SIGTERM), (4321, signal.SIGKILL)],
+        )
+        # The group signal replaces the single-process fallback.
+        self.assertEqual(process.terminated, 0)
+        self.assertEqual(process.killed, 0)
+        self.assertIsNone(transport._process)
+        self.assertGreater(transport.recovery_generation, before)
+
+    def test_close_process_never_signals_our_own_group(self):
+        process = self._FakeProcess(pid=4321)
+        transport = self._transport_with(process)
+        with patch("lmo.codex_provider.os.getpgid", return_value=7), patch(
+            "lmo.codex_provider.os.getpgrp", return_value=7
+        ), patch("lmo.codex_provider.os.killpg") as killpg:
+            transport._close_process()
+
+        killpg.assert_not_called()
+        self.assertEqual(process.terminated, 1)
+        self.assertEqual(process.killed, 1)
+
+    def test_close_process_falls_back_when_group_is_gone(self):
+        process = self._FakeProcess(pid=4321)
+        transport = self._transport_with(process)
+        with patch("lmo.codex_provider.os.getpgid", return_value=4321), patch(
+            "lmo.codex_provider.os.getpgrp", return_value=1
+        ), patch(
+            "lmo.codex_provider.os.killpg", side_effect=ProcessLookupError()
+        ):
+            transport._close_process()
+
+        self.assertEqual(process.terminated, 1)
+        self.assertEqual(process.killed, 1)
 
 
 if __name__ == "__main__":

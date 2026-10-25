@@ -817,5 +817,106 @@ class CodexProviderTests(unittest.TestCase):
         self.assertEqual([call[0] for call in stream.transport.calls].count("turn/interrupt"), 1)
 
 
+class _RespawnableTransport(FakeTransport):
+    """Fake transport whose child can be replaced behind the adapter's back."""
+
+    def __init__(self, events=None):
+        super().__init__(events)
+        self.generation = 0
+        self.close_count = 0
+
+    @property
+    def recovery_generation(self):
+        return self.generation
+
+    def respawn(self):
+        """Simulate a transport-internal close/respawn (new uninitialized child)."""
+        self.generation += 1
+
+    def close(self, *args, **kwargs):
+        self.close_count += 1
+        self.generation += 1
+
+
+class CodexAdapterInitializationRecoveryTests(unittest.TestCase):
+    def test_re_initializes_before_thread_start_after_transport_respawn(self):
+        transport = _RespawnableTransport([{"type": "turn.completed"}])
+        adapter = CodexProviderAdapter(transport)
+        self.assertTrue(adapter.initialize())
+        self.assertEqual([call[0] for call in transport.calls], ["initialize", "initialized"])
+
+        transport.respawn()
+        adapter.chat_completions({"messages": [], "model": "m"})
+
+        methods = [call[0] for call in transport.calls]
+        self.assertEqual(
+            methods,
+            ["initialize", "initialized", "initialize", "initialized", "thread/start", "turn/start"],
+        )
+        self.assertLess(methods.index("initialize", 2), methods.index("thread/start"))
+
+        # The initialize() fast path must also distrust a stale handshake.
+        transport.respawn()
+        self.assertTrue(adapter.initialize())
+        self.assertEqual([call[0] for call in transport.calls].count("initialize"), 3)
+
+    def test_not_initialized_on_thread_start_reinitializes_and_retries_once(self):
+        class RejectOnce(_RespawnableTransport):
+            def __init__(self):
+                super().__init__(
+                    [{"type": "item.agent_message.delta", "delta": "ok"}, {"type": "turn.completed"}]
+                )
+                self.rejections = 1
+
+            def request(self, method, params):
+                if method == "thread/start" and self.rejections:
+                    self.rejections -= 1
+                    self.calls.append((method, params))
+                    return {"error": {"code": -32600, "message": "Not initialized"}, "id": 1}
+                return super().request(method, params)
+
+        transport = RejectOnce()
+        result = CodexProviderAdapter(transport).chat_completions(
+            {"messages": [], "model": "m"}, stream=False
+        )
+        self.assertEqual(result["choices"][0]["message"]["content"], "ok")
+        methods = [call[0] for call in transport.calls]
+        self.assertEqual(
+            methods,
+            ["initialize", "initialized", "thread/start", "initialize", "initialized", "thread/start", "turn/start"],
+        )
+        self.assertEqual(methods.count("thread/start"), 2)
+
+    def test_not_initialized_on_turn_start_is_never_retried(self):
+        class RejectTurn(_RespawnableTransport):
+            def request(self, method, params):
+                if method == "turn/start":
+                    self.calls.append((method, params))
+                    return {"error": {"code": -32600, "message": "Not initialized"}, "id": 2}
+                return super().request(method, params)
+
+        transport = RejectTurn([{"type": "turn.completed"}])
+        adapter = CodexProviderAdapter(transport)
+        with self.assertRaises(CodexProviderError):
+            adapter.chat_completions({"messages": [], "model": "m"})
+        methods = [call[0] for call in transport.calls]
+        self.assertEqual(methods.count("turn/start"), 1)
+        self.assertEqual(methods.count("initialize"), 1)
+        self.assertFalse(adapter._initialized)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodexNotInitializedPredicateTests(unittest.TestCase):
+    def test_requires_code_and_exact_message(self):
+        from lmo.codex_provider import _is_not_initialized_error, _is_idempotent_before_turn
+        self.assertTrue(_is_not_initialized_error({"code": -32600, "message": "Not initialized"}))
+        self.assertTrue(_is_not_initialized_error({"error": {"code": -32600, "message": "Not initialized"}}))
+        self.assertFalse(_is_not_initialized_error({"code": -32600, "message": "Invalid request"}))
+        self.assertFalse(_is_not_initialized_error({"code": -32000, "message": "Not initialized"}))
+        self.assertFalse(_is_not_initialized_error({"code": -1, "data": {"code": -32600, "message": "Not initialized"}}))
+        for method in ("turn/start", "turn/interrupt", "account/login/start", "account/logout"):
+            self.assertFalse(_is_idempotent_before_turn(method), method)
+        self.assertTrue(_is_idempotent_before_turn("thread/start"))

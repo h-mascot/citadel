@@ -19,6 +19,7 @@ import math
 import os
 import re
 import selectors
+import signal
 import subprocess
 import threading
 import time
@@ -163,6 +164,57 @@ def _safe_status_code(value: Any) -> int | None:
     if type(value) is int and 100 <= value <= 599:
         return value
     return None
+
+
+_NOT_INITIALIZED_ERROR_CODE = -32600
+
+# A "Not initialized" JSON-RPC error means the transport is talking to a child
+# that never received the handshake. Only these request types are safe to
+# replay after re-initializing; `turn/start` in particular is never retried.
+_IDEMPOTENT_BEFORE_TURN_METHODS = frozenset(
+    {
+        "account/read",
+        "account/rateLimits/read",
+        "model/list",
+        "thread/start",
+    }
+)
+
+
+def _is_idempotent_before_turn(method: Any) -> bool:
+    if not isinstance(method, str):
+        return False
+    if method.startswith("turn/"):
+        return False
+    return method in _IDEMPOTENT_BEFORE_TURN_METHODS
+
+
+def _is_not_initialized_error(value: Any) -> bool:
+    """Detect the JSON-RPC "Not initialized" rejection without leaking detail."""
+    if not isinstance(value, Mapping):
+        return False
+    candidates: list[Mapping[str, Any]] = [value]
+    nested = value.get("error")
+    if isinstance(nested, Mapping):
+        candidates.append(nested)
+    for candidate in candidates:
+        # -32600 alone is generic "Invalid Request"; require both the code and
+        # Codex's exact handshake-rejection message before treating it as a
+        # pre-execution rejection that is safe to recover from.
+        code = candidate.get("code")
+        message = candidate.get("message")
+        if (
+            type(code) is int
+            and code == _NOT_INITIALIZED_ERROR_CODE
+            and isinstance(message, str)
+            and message.strip().lower() == "not initialized"
+        ):
+            return True
+    return False
+
+
+class _NotInitializedFailure(CodexProviderError):
+    """Internal marker for a structured "Not initialized" request rejection."""
 
 
 def _classify_structured_failure(value: Any) -> CodexProviderError | None:
@@ -587,6 +639,9 @@ class CodexSubprocessTransport:
                 stdout=subprocess.PIPE,
                 stderr=stderr_target,
                 shell=False,
+                # Own process group so the real codex binary under the node
+                # wrapper can be signalled as a unit and never orphaned.
+                start_new_session=True,
             )
         except Exception as error:
             LOGGER.warning("Codex app-server spawn failed: error_type=%s error=%s",
@@ -601,6 +656,10 @@ class CodexSubprocessTransport:
                 except Exception:
                     pass
         self._process = process
+        # start_new_session=True makes the child its own group leader; record
+        # the group now so cleanup still reaches descendants after the wrapper
+        # itself has exited.
+        self._process_pgid = getattr(process, "pid", None)
         return process
 
     def _read_frame(self, process: subprocess.Popen[bytes], *, deadline: float | None = None) -> bytes:
@@ -858,16 +917,54 @@ class CodexSubprocessTransport:
                 self._close_process(deadline=deadline)
                 raise ProtocolError("app-server notification write failed") from None
 
+    @staticmethod
+    def _signal_process_group(process: subprocess.Popen[bytes], sig: int) -> bool:
+        """Signal the child's own process group.
+
+        The launched `codex` binary is a child of a node wrapper; signalling
+        only the direct child leaves the real server running.  Returns False
+        when the caller must fall back to the single-process API, including
+        the case where the "child group" is actually our own group.
+        """
+        pid = getattr(process, "pid", None)
+        if not isinstance(pid, int) or pid <= 0:
+            return False
+        try:
+            pgid = os.getpgid(pid)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return False
+        except OSError:
+            return False
+        try:
+            if pgid == os.getpgrp():
+                # Never signal our own process group.
+                return False
+        except OSError:
+            return False
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return False
+        except OSError:
+            return False
+        return True
+
     def _close_process(self, *, deadline: float | None = None) -> None:
         process = self._process
         self._process = None
+        owned_pgid = getattr(self, "_process_pgid", None)
+        self._process_pgid = None
         self._read_buffer.clear()
         self._notifications.clear()
         if process is None:
             return
         self._recovery_generation += 1
         try:
-            if process.poll() is None:
+            if process.poll() is None and not self._signal_process_group(process, signal.SIGTERM):
                 process.terminate()
         except Exception:
             pass
@@ -881,7 +978,8 @@ class CodexSubprocessTransport:
                 pass
         if process.poll() is None:
             try:
-                process.kill()
+                if not self._signal_process_group(process, signal.SIGKILL):
+                    process.kill()
             except Exception:
                 pass
             if deadline is None:
@@ -900,6 +998,19 @@ class CodexSubprocessTransport:
                     # Do not extend the caller's deadline just to reap a
                     # child whose kill has already been requested.
                     process.poll()
+        # Sweep the owned group even when the wrapper already exited: the real
+        # codex server may survive its wrapper.  Never signal our own group.
+        if (
+            isinstance(process, subprocess.Popen)
+            and isinstance(owned_pgid, int)
+            and owned_pgid > 1
+            and owned_pgid == process.pid
+        ):
+            try:
+                if owned_pgid != os.getpgrp():
+                    os.killpg(owned_pgid, signal.SIGKILL)
+            except Exception:
+                pass
         for stream in (process.stdin, process.stdout, process.stderr):
             try:
                 if stream is not None:
@@ -1186,6 +1297,41 @@ class CodexProviderAdapter:
         *,
         deadline: float | None = None,
     ) -> Mapping[str, Any]:
+        """Send one JSON-RPC request, recovering from a replayed handshake gap."""
+        try:
+            return self._request_once(method, params, deadline=deadline)
+        except _NotInitializedFailure:
+            if method == "initialize":
+                # The handshake path owns its own bounded retry and transport
+                # cleanup; recovering here would recurse into `initialize`.
+                raise CodexProviderError("provider operation failed") from None
+            # The child was respawned behind the adapter's back and never saw
+            # `initialize`. Drop it so the next handshake starts clean.
+            LOGGER.warning(
+                "[errlog2 %s] Codex provider request rejected as not initialized: method=%s retryable=%s",
+                _errlog_ts(), method, _is_idempotent_before_turn(method),
+            )
+            self._close_transport(reset_initialization=True, deadline=deadline)
+            if not _is_idempotent_before_turn(method):
+                raise CodexProviderError("provider operation failed") from None
+            self._ensure_initialized(deadline=deadline)
+            try:
+                return self._request_once(method, params, deadline=deadline)
+            except _NotInitializedFailure:
+                LOGGER.warning(
+                    "[errlog2 %s] Codex provider request still not initialized after re-initialize: method=%s result=failed",
+                    _errlog_ts(), method,
+                )
+                self._close_transport(reset_initialization=True, deadline=deadline)
+                raise CodexProviderError("provider operation failed") from None
+
+    def _request_once(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> Mapping[str, Any]:
         sender = getattr(self.transport, "request", None)
         if not callable(sender) and callable(self.transport):
             sender = self.transport
@@ -1224,6 +1370,8 @@ class CodexProviderAdapter:
             raise ProtocolError("app-server response unavailable")
         if response.get("error"):
             error = response.get("error")
+            if _is_not_initialized_error(error):
+                raise _NotInitializedFailure("provider operation failed")
             failure = _classify_structured_failure(error)
             if failure is not None:
                 raise failure
@@ -1301,16 +1449,35 @@ class CodexProviderAdapter:
                 self._initialization_attempts = 0
                 self._initialization_recovery_token = self._recovery_token()
 
+    def _initialization_is_current(self) -> bool:
+        """True only when the handshake applies to the live transport child.
+
+        The transport respawns its child on its own (for example after a
+        turn-stream read error), so a cached ``_initialized`` flag alone can
+        point at a child that never received ``initialize``.
+        """
+        return self._initialized and self._recovery_token() == self._initialization_recovery_token
+
     def _ensure_initialized(self, *, deadline: float | None = None) -> None:
-        if self._initialized:
+        if self._initialization_is_current():
             return
+        # initialize() re-checks currency and resets a stale handshake under
+        # the deadline-bounded lock, so concurrent callers cannot clobber a
+        # handshake another caller just completed.
         if not self.initialize(deadline=deadline):
             raise ProtocolError("app-server initialization unavailable")
 
     def initialize(self, *, deadline: float | None = None) -> bool:
         with _lock_until(self._initialize_lock, deadline):
-            if self._initialized:
+            if self._initialization_is_current():
                 return True
+            if self._initialized:
+                # The transport replaced its child; the cached handshake no
+                # longer applies, so replay it from a clean boundary.
+                self._initialized = False
+                self._initialization_error = None
+                self._initialization_attempts = 0
+                self._initialization_recovery_token = self._recovery_token()
             if self._initialization_error is not None:
                 if self._recovery_token() != self._initialization_recovery_token:
                     self._initialization_error = None
@@ -1332,7 +1499,7 @@ class CodexProviderAdapter:
             if timeout <= 0 or not event.wait(timeout):
                 raise ProtocolError("app-server initialization unavailable")
             with _lock_until(self._initialize_lock, deadline):
-                if self._initialized:
+                if self._initialization_is_current():
                     return True
                 if self._initialization_error is not None:
                     raise self._initialization_error
