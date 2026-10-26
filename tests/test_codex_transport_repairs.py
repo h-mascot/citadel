@@ -389,7 +389,7 @@ class CanaryTests(unittest.TestCase):
             self.assertEqual(measurements["blob_bytes"], kib * 1024)
             self.assertEqual(measurements["http_body_bytes"], len(body))
             self.assertIn(prefix, json.loads(body)["messages"][0]["content"])
-        body, measurements, prefix = canary.build_request(1600)
+        body, measurements, prefix = canary.build_request(1152)
         headers = {"X-Citadel-Trace-Id": "d99c0ca3-7d27-4153-8cd0-a6e44dcf2f00", "X-Citadel-Codex-Frame-Bytes": str(len(body) + 100)}
         data = {"choices": [{"message": {"content": canary.EXPECTED_ANSWER}, "finish_reason": "stop"}]}
         self.assertTrue(canary.validate_response(200, headers, data, measurements, prefix)["ok"])
@@ -403,6 +403,42 @@ class CanaryTests(unittest.TestCase):
             self.assertFalse(canary.validate_response(200, {**headers, "X-Citadel-Codex-Frame-Bytes": str(frame_bytes)}, data, measurements, prefix)["ok"])
         data["choices"][0]["finish_reason"] = "length"
         self.assertFalse(canary.validate_response(200, headers, data, measurements, prefix)["ok"])
+
+    def test_character_utf8_serialization_and_frame_budgets_are_distinct(self):
+        import json
+        from lmo.codex_chat import messages_input
+        canary = self.module()
+        for kind, kib, fits_characters, fits_frame in (
+            ("utf8", 1152, True, True),
+            ("ascii", 1152, False, True),
+            ("ascii", 1023, True, True),
+            ("ascii", 1024, False, True),
+            ("utf8", 1600, True, False),
+        ):
+            with self.subTest(kind=kind, kib=kib):
+                encoded, counts, _ = canary.build_request(kib, blob_kind=kind)
+                request = json.loads(encoded)
+                items = messages_input(request)
+                self.assertEqual(counts["turn_input_characters"], sum(len(p["text"]) for p in items))
+                self.assertEqual(counts["turn_input_utf8_bytes"], sum(len(p["text"].encode("utf-8")) for p in items))
+                self.assertEqual(counts["serialized_input_bytes"], len(json.dumps(items, separators=(",", ":"), ensure_ascii=True).encode()))
+                self.assertEqual(counts["fits_cli_character_contract"], fits_characters)
+                self.assertEqual(counts["fits_frame_contract"], fits_frame)
+                self.assertEqual(counts["blob_bytes"], kib*1024)
+                self.assertEqual(counts["blob_characters"], kib*1024//(2 if kind == "utf8" else 1))
+                self.assertEqual(counts["turn_input_characters"]-counts["user_message_characters"], len("user: "))
+
+    def test_dry_run_has_no_measured_frame_or_live_acceptance(self):
+        import contextlib, io, json
+        canary = self.module()
+        for args, expected in ((["--dry-run"], 0), (["1152", "--blob-kind", "ascii", "--dry-run"], 1)):
+            with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as output:
+                code = canary.main(args)
+            receipt = json.loads(output.getvalue())
+            self.assertEqual(code, expected)
+            self.assertFalse(receipt["live_acceptance"])
+            self.assertIsNone(receipt["actual_frame_bytes"])
+            self.assertGreater(receipt["blob_bytes"], 1048576)
 
     def test_real_pipe_large_echo_reports_actual_frame_and_exact_answer(self):
         import json, tempfile
@@ -431,7 +467,7 @@ for line in sys.stdin:
         send({'method': 'turn/completed', 'params': {'threadId': 'thread-1', 'turn': {'id': 'turn-1', 'status': 'completed'}}})
 """
         canary = self.module()
-        encoded, measurements, prefix = canary.build_request(2048, model="m")
+        encoded, measurements, prefix = canary.build_request(1152, model="m")
         request = json.loads(encoded)
         trace_id = "d99c0ca3-7d27-4153-8cd0-a6e44dcf2f00"
         request.update(_citadel_trace_id=trace_id, _citadel_account_hash="h:1234567890abcdef")

@@ -100,6 +100,14 @@ class InputFrameTooLarge(UnsupportedCapability):
     code = "codex_input_too_large"
 
 
+class InputTextTooLong(UnsupportedCapability):
+    """Pinned CLI rejected the aggregate turn text before acceptance."""
+
+    code = "codex_input_too_long"
+    MAX_CHARACTERS = 1_048_576
+    RPC_MESSAGE = f"Input exceeds the maximum length of {MAX_CHARACTERS} characters."
+
+
 class ToolExecutionError(UnsupportedCapability):
     """A tool/function event crossed the Codex no-nested-tools boundary."""
 
@@ -1544,7 +1552,15 @@ class CodexProviderAdapter:
             error = response.get("error")
             if _is_not_initialized_error(error):
                 raise _NotInitializedFailure("provider operation failed")
-            failure = _classify_structured_failure(error) or CodexProviderError("provider operation failed")
+            # -32602 alone is generic invalid params. Only this exact known
+            # turn/start rejection proves an input-length failure. Leave the
+            # CLI authoritative: splitting items does not bypass its total cap.
+            if (method == "turn/start" and isinstance(error, Mapping)
+                    and type(error.get("code")) is int and error["code"] == -32602
+                    and error.get("message") == InputTextTooLong.RPC_MESSAGE):
+                failure = InputTextTooLong()
+            else:
+                failure = _classify_structured_failure(error) or CodexProviderError("provider operation failed")
             failure.structured_code = _structured_code(error)
             self._record_failure(failure, method=method, phase="rpc_error")
             raise failure
@@ -2250,6 +2266,12 @@ class CodexProviderAdapter:
                     reason=__import__("lmo.failover", fromlist=["FailureReason"]).FailureReason.AMBIGUOUS,
                     ambiguous=True,
                 )
+            )
+        except InputTextTooLong:
+            from .failover import FailureClass, FailureReason
+            return AttemptResult(
+                failure=FailureClass(reason=FailureReason.INVALID_REQUEST, status_code=413),
+                status_code=413,
             )
         except UnsupportedCapability:
             return AttemptResult(

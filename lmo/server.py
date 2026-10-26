@@ -1013,7 +1013,7 @@ def _classify_upstream_exception(
     """
     # urllib wraps the underlying socket error; socket.timeout is a builtin
     # TimeoutError on 3.10+, so we test for the bases explicitly.
-    from .codex_provider import CodexProviderError, AuthenticationProviderFailure, InputFrameTooLarge, UnsupportedCapability
+    from .codex_provider import CodexProviderError, AuthenticationProviderFailure, InputFrameTooLarge, InputTextTooLong, UnsupportedCapability
     from .codex_runtime import CodexAccountUnavailable
     if isinstance(exc, _CredentialPoolExhausted):
         wait = max(2.0, (exc.recovery_at or 0.0) - time.time())
@@ -1033,6 +1033,10 @@ def _classify_upstream_exception(
         return {"status": 413, "error_type": exc.code, "retryable": False,
                 "retry_after_ms": 0, "upstream_status": 0, "accepted": False,
                 "hint": "Serialized Codex input plus echo envelope exceeds the transport frame limit; reduce the conversation size"}
+    if isinstance(exc, InputTextTooLong):
+        return {"status": 413, "error_type": exc.code, "retryable": False,
+                "retry_after_ms": 0, "upstream_status": 0, "accepted": False,
+                "hint": f"Codex rejected the turn: total text input exceeds {exc.MAX_CHARACTERS} Unicode characters, including serialized conversation history; splitting text items does not bypass this limit"}
     if isinstance(exc, UnsupportedCapability) and not exc.accepted:
         return {
             "status": 400, "error_type": "unsupported_capability", "retryable": False,
