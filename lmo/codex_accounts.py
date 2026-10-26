@@ -369,15 +369,19 @@ class AccountPool:
             eligible = tuple(p for p in eligible if p.profile_id != exclude_profile_id)
         if not eligible and callable(refresh):
             with self._lock:
-                stale = tuple(
-                    profile.profile_id
+                stale = [
+                    profile
                     for profile in self._profiles.values()
                     if profile.profile_id != exclude_profile_id
                     and self._refresh_due(profile, current)
-                )
-            for profile_id in stale:
+                ]
+            # Refresh healthy-state profiles first: a sick account (for
+            # example rate-limited with an unresponsive app-server) must not
+            # consume the refresh budget of accounts that can serve traffic.
+            stale.sort(key=lambda profile: 0 if profile.state is AccountState.HEALTHY else 1)
+            for profile in stale:
                 self.refresh(
-                    profile_id,
+                    profile.profile_id,
                     refresh,
                     only_if_due=True,
                     deadline=refresh_deadline,

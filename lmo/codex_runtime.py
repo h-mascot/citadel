@@ -123,6 +123,9 @@ class PooledCodexAdapter:
     """Select one entitled account for a configured canonical Codex model."""
 
     CAPACITY_WAIT_SECONDS = 30.0
+    # One sick account must not consume the whole capacity window during
+    # metadata refresh and starve healthy accounts (2026-10-26 wedge).
+    METADATA_SLICE_SECONDS = 8.0
 
     provider_kind = "codex_app_server"
     uses_api_key = False
@@ -183,10 +186,14 @@ class PooledCodexAdapter:
         def refresh(profile: AccountProfile) -> dict[str, Any] | None:
             if time.monotonic() >= deadline:
                 return None
+            # Each profile gets its own bounded metadata slice so a wedged
+            # app-server behind one account cannot consume the shared capacity
+            # window before healthy accounts are refreshed.
+            slice_deadline = min(deadline, time.monotonic() + self.METADATA_SLICE_SECONDS)
             resource = self.resources.get(profile.profile_id)
             snapshot = getattr(resource.adapter, "read_profile_metadata", None) if resource is not None else None
             if callable(snapshot) and self._accepts_keyword(snapshot, "deadline"):
-                result = self._refresh(profile, deadline=deadline)
+                result = self._refresh(profile, deadline=slice_deadline)
             else:
                 # Preserve the original injected-adapter behavior for legacy
                 # metadata methods and snapshots without a deadline keyword.
@@ -201,7 +208,10 @@ class PooledCodexAdapter:
         def refresh(profile: AccountProfile) -> dict[str, Any] | None:
             if time.monotonic() >= deadline:
                 return None
-            return self._refresh(profile, deadline=deadline)
+            return self._refresh(
+                profile,
+                deadline=min(deadline, time.monotonic() + self.METADATA_SLICE_SECONDS),
+            )
 
         return refresh
 

@@ -1,3 +1,1 @@
-# Active Plan
-
-Plan: [DGX live alias discovery](2026-10-21-dgx-live-discovery.md).
+Active: 2026-10-26-entitybuilder-frame.md

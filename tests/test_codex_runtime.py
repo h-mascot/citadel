@@ -353,7 +353,7 @@ class PooledCodexAdapterTests(unittest.TestCase):
 
         self.assertEqual(response["choices"][0]["message"]["content"], "ok")
         self.assertEqual(fake.chat_calls, 1)
-        self.assertEqual(fake.metadata_calls, [(0, 331.0)])
+        self.assertEqual(fake.metadata_calls, [(0, 309.1)])
 
     def test_legacy_metadata_is_not_polled_during_wait(self):
         model = "gpt-6-astra"
@@ -455,7 +455,7 @@ class PooledCodexAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no_eligible_account"):
                 adapter.chat_completions({"model": model})
 
-        self.assertEqual(fake.deadlines, [110.0])
+        self.assertEqual(fake.deadlines, [108.0])
         self.assertEqual(fake.chat_calls, 0)
         self.assertEqual(account.last_refresh, 0.0)
 
@@ -588,7 +588,7 @@ class PooledCodexAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no_eligible_account"):
                 adapter.chat_completions({"model": model})
 
-        self.assertEqual(fake.deadlines, [331.0])
+        self.assertEqual(fake.deadlines, [309.0])
         self.assertEqual(fake.chat_calls, 0)
         self.assertEqual(account.state, AccountState.UNAVAILABLE)
 
