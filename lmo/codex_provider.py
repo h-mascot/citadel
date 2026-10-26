@@ -119,7 +119,7 @@ def _lock_until(lock: Any, deadline: float | None):
             yield
         return
     remaining = float(deadline) - time.monotonic()
-    if remaining <= 0 or not lock.acquire(timeout=remaining):
+    if not lock.acquire(timeout=max(0.0, remaining)):
         raise ProtocolError("provider operation timed out")
     try:
         yield
@@ -410,6 +410,7 @@ class CodexSubprocessTransport:
         self._last_response_id = 0
         self._lock = threading.RLock()
         self._notifications: deque[Mapping[str, Any]] = deque(maxlen=self.MAX_PENDING_NOTIFICATIONS)
+        self._request_written_bytes = 0
         self._notification_bytes = 0
         self._notification_thread: str | None = None
         self._notification_turn: str | None = None
@@ -653,6 +654,7 @@ class CodexSubprocessTransport:
                 cwd=cwd,
                 env=dict(self.env),
                 stdin=subprocess.PIPE,
+                bufsize=0,
                 stdout=subprocess.PIPE,
                 stderr=stderr_target,
                 shell=False,
@@ -713,6 +715,28 @@ class CodexSubprocessTransport:
         finally:
             selector.close()
 
+    def _write_frame(self, process: subprocess.Popen[bytes], data: bytes, *, deadline: float) -> None:
+        """Write to the owned pipe without blocking past this RPC's deadline."""
+        if process.stdin is None:
+            raise ProtocolError("app-server pipes unavailable")
+        fd = process.stdin.fileno()
+        os.set_blocking(fd, False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_WRITE)
+            pending = memoryview(data)
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise ProtocolError("app-server write timed out")
+                try:
+                    written = os.write(fd, pending[:65536])
+                except BlockingIOError:
+                    continue
+                if written <= 0:
+                    raise ProtocolError("app-server write unavailable")
+                self._request_written_bytes += written
+                pending = pending[written:]
+
     def request(
         self,
         method: str,
@@ -745,10 +769,10 @@ class CodexSubprocessTransport:
             if method == "turn/start":
                 self._retire_notifications()
                 self._notification_thread = (params or {}).get("threadId")
+            self._request_written_bytes = 0
             try:
                 encoded = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
-                process.stdin.write(encoded)
-                process.stdin.flush()
+                self._write_frame(process, encoded, deadline=response_deadline)
                 while True:
                     frame = self._read_frame(process, deadline=response_deadline)
                     self._errlog_last_frame = frame
@@ -763,12 +787,13 @@ class CodexSubprocessTransport:
                         if self._is_unsafe_message(response):
                             raise ToolExecutionError()
                         if "id" in response:
-                            self._deny_server_request(process, response.get("id"))
+                            self._deny_server_request(process, response.get("id"), deadline=response_deadline)
                         else:
                             self._queue_notification(response)
                         continue
                     break
             except ProtocolError as _perr:
+                _perr.accepted = method == "turn/start" and self._request_written_bytes > 0
                 try:
                     LOGGER.warning("[errlog2 %s] Codex app-server request failed: method=%s request_id=%s detail=%s elapsed=%.3fs budget=%.3fs child_pid=%s child_exit=%s thread=%s pending_notifications=%d buffered_bytes=%d buffer_head=%r last_frame_head=%r",
                                    _errlog_ts(), method, request_id, getattr(_perr, "detail", str(_perr)), time.monotonic() - _errlog_t0, response_deadline - _errlog_t0,
@@ -855,7 +880,7 @@ class CodexSubprocessTransport:
         self._notification_thread = None
         self._notification_turn = None
 
-    def _deny_server_request(self, process: subprocess.Popen[bytes], request_id: Any) -> None:
+    def _deny_server_request(self, process: subprocess.Popen[bytes], request_id: Any, *, deadline: float) -> None:
         if process.stdin is None:
             raise ProtocolError("app-server pipes unavailable")
         denial = {
@@ -863,8 +888,7 @@ class CodexSubprocessTransport:
             "id": request_id,
             "error": {"code": -32601, "message": "server requests are disabled"},
         }
-        process.stdin.write((json.dumps(denial, separators=(",", ":")) + "\n").encode("utf-8"))
-        process.stdin.flush()
+        self._write_frame(process, (json.dumps(denial, separators=(",", ":")) + "\n").encode("utf-8"), deadline=deadline)
 
     def drain_notifications(self) -> tuple[Mapping[str, Any], ...]:
         with self._lock:
@@ -917,7 +941,7 @@ class CodexSubprocessTransport:
                     if self._is_unsafe_message(message):
                         raise ToolExecutionError()
                     if "id" in message:
-                        self._deny_server_request(process, message.get("id"))
+                        self._deny_server_request(process, message.get("id"), deadline=deadline)
                         continue
                     if not self._notification_matches(message, thread_id, turn_id):
                         # No other turn can own this serialized transport.
@@ -937,7 +961,10 @@ class CodexSubprocessTransport:
     ) -> None:
         if not isinstance(method, str) or not method:
             raise ValueError("app-server notification method is required")
+        deadline = deadline if deadline is not None else time.monotonic() + self.response_timeout
         with _lock_until(self._lock, deadline):
+            if time.monotonic() >= deadline:
+                raise ProtocolError("app-server write timed out")
             process = self._ensure_process()
             if process.stdin is None:
                 self._close_process(deadline=deadline)
@@ -946,8 +973,7 @@ class CodexSubprocessTransport:
             if params is not None:
                 message["params"] = dict(params)
             try:
-                process.stdin.write((json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8"))
-                process.stdin.flush()
+                self._write_frame(process, (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8"), deadline=deadline)
             except Exception as _original_error:
                 LOGGER.warning("[errlog2 %s] Codex provider error wrapped as ProtocolError(%s): original_type=%s error=%s", _errlog_ts(), "app-server notification write failed", type(_original_error).__name__, _redact_error_message(_original_error))
                 self._close_process(deadline=deadline)
@@ -1004,9 +1030,11 @@ class CodexSubprocessTransport:
                 process.terminate()
         except Exception:
             pass
-        wait_timeout = 1.0
-        if deadline is not None:
-            wait_timeout = max(0.0, min(wait_timeout, deadline - time.monotonic()))
+        # Reserve a bounded reap grace even if the operation already expired.
+        # No buffered stdin is retained, so closing pipes cannot flush/block.
+        now = time.monotonic()
+        cleanup_deadline = min(now + 1.0, max(now + 0.1, deadline)) if deadline is not None else now + 1.0
+        wait_timeout = max(0.0, min(0.5, cleanup_deadline - time.monotonic() - 0.1))
         if wait_timeout > 0:
             try:
                 process.wait(timeout=wait_timeout)
@@ -1018,22 +1046,10 @@ class CodexSubprocessTransport:
                     process.kill()
             except Exception:
                 pass
-            if deadline is None:
-                try:
-                    process.wait(timeout=1.0)
-                except Exception:
-                    pass
-            else:
-                remaining = max(0.0, deadline - time.monotonic())
-                if remaining > 0:
-                    try:
-                        process.wait(timeout=remaining)
-                    except Exception:
-                        pass
-                else:
-                    # Do not extend the caller's deadline just to reap a
-                    # child whose kill has already been requested.
-                    process.poll()
+            try:
+                process.wait(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+            except Exception:
+                pass
         # Sweep the owned group even when the wrapper already exited: the real
         # codex server may survive its wrapper.  Never signal our own group.
         if (

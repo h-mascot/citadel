@@ -362,6 +362,7 @@ class AccountPool:
         now: float | None = None,
         refresh: Any = None,
         refresh_deadline: float | None = None,
+        refresh_slice_seconds: float | None = None,
         exclude_profile_id: str | None = None,
     ) -> AccountSelection | None:
         if not isinstance(trace_id, str) or not trace_id:
@@ -383,11 +384,15 @@ class AccountPool:
             # consume the refresh budget of accounts that can serve traffic.
             stale.sort(key=lambda profile: 0 if profile.state is AccountState.HEALTHY else 1)
             for profile in stale:
+                deadline = refresh_deadline
+                if refresh_slice_seconds is not None:
+                    slice_deadline = time.monotonic() + refresh_slice_seconds
+                    deadline = min(deadline, slice_deadline) if deadline is not None else slice_deadline
                 self.refresh(
                     profile.profile_id,
                     refresh,
                     only_if_due=True,
-                    deadline=refresh_deadline,
+                    deadline=deadline,
                 )
         eligible = self.eligible(model, now=current)
         if exclude_profile_id is not None:
@@ -525,7 +530,8 @@ class AccountPool:
             timeout = 30.0
             if deadline is not None:
                 timeout = max(0.0, min(timeout, deadline - time.monotonic()))
-            event.wait(timeout)
+            if not event.wait(timeout):
+                return False
             if deadline is not None and time.monotonic() >= deadline:
                 return False
             profile = self.get(profile_id)

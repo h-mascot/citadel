@@ -87,3 +87,51 @@ class QuotaAndAuthenticationTests(unittest.TestCase):
             self.assertEqual(pooled.chat_completions({"messages": []})["name"], "b")
             self.assertEqual(first.calls, 1)
             self.assertTrue(all(p.active_turns == 0 for p in pool.profiles))
+
+
+class AdmissionAndWriteTests(unittest.TestCase):
+    def test_refresh_follower_leaves_time_for_healthy_profile(self):
+        import test_codex_pool_failover as fixtures
+        fixtures.ORDER.clear()
+        fixtures.CLOCK[0] = 1000.0
+        pool, adapters, pooled = fixtures.PoolFailoverTests().build()
+        class FollowerEvent:
+            timeout = None
+            def wait(self, timeout):
+                self.timeout = timeout
+                fixtures.CLOCK[0] += timeout
+                return False
+        event = FollowerEvent()
+        pool._refreshing["personal"] = event
+        with patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: fixtures.CLOCK[0]):
+            response = pooled.chat_completions({"messages": []})
+        self.assertEqual(response["account"], "herald")
+        self.assertEqual(event.timeout, pooled.METADATA_SLICE_SECONDS)
+        self.assertLess(fixtures.CLOCK[0] - 1000, pooled.CAPACITY_WAIT_SECONDS)
+        self.assertEqual(adapters["personal"].budgets, [])
+        self.assertTrue(all(p.active_turns == 0 for p in pool.profiles))
+
+    def test_blocked_stdin_request_notification_and_denial_obey_deadline(self):
+        import tempfile, time
+        from pathlib import Path
+        import test_codex_transport as fixtures
+        from lmo.codex_provider import ProtocolError
+        for operation in ("request", "notify", "denial"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as directory:
+                transport = fixtures.CodexTransportSecurityTests()._transport(Path(directory), "import time\ntime.sleep(30)\n")
+                child = transport._ensure_process()
+                started = time.monotonic()
+                deadline = started + .05
+                try:
+                    with self.assertRaises(ProtocolError):
+                        if operation == "request":
+                            transport.request("turn/start", {"threadId": "t", "input": "x" * 2_000_000}, deadline=deadline)
+                        elif operation == "notify":
+                            transport.notify("initialized", {"data": "x" * 2_000_000}, deadline=deadline)
+                        else:
+                            transport._deny_server_request(child, "x" * 2_000_000, deadline=deadline)
+                finally:
+                    transport.close(deadline=deadline)
+                self.assertLess(time.monotonic() - started, .6)
+                self.assertIsNotNone(child.poll())
+                self.assertIsNone(transport._process)

@@ -279,6 +279,7 @@ class PooledCodexAdapter:
                 trace_id,
                 refresh=initial_refresh,
                 refresh_deadline=capacity_deadline,
+                refresh_slice_seconds=self.METADATA_SLICE_SECONDS,
                 exclude_profile_id=exclude_profile_id,
             )
             while selection is None:
@@ -298,6 +299,7 @@ class PooledCodexAdapter:
                     self.route.upstream_model, trace_id,
                     refresh=admission_refresh,
                     refresh_deadline=capacity_deadline,
+                    refresh_slice_seconds=self.METADATA_SLICE_SECONDS,
                     exclude_profile_id=exclude_profile_id,
                 )
                 if time.monotonic() >= capacity_deadline:

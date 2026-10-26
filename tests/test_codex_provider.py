@@ -457,6 +457,7 @@ class CodexProviderTests(unittest.TestCase):
             return json.dumps(frame).encode()
 
         transport._read_frame = read_frame
+        transport._write_frame = lambda proc, data, *, deadline: proc.stdin.write(data)
         adapter = CodexProviderAdapter(transport)
         with patch("lmo.codex_provider.time.monotonic", side_effect=lambda: clock[0]):
             adapter.initialize(deadline=10.0)
