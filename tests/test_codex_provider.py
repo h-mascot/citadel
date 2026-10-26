@@ -41,6 +41,49 @@ class FakeTransport:
 
 
 class CodexProviderTests(unittest.TestCase):
+    def test_turn_budget_is_shared_by_startup_and_generation_beyond_300_seconds(self):
+        for duration in (300.381, 301.181):
+            with self.subTest(duration=duration):
+                clock = [100.0]
+                deadlines = []
+                class BudgetTransport(FakeTransport):
+                    turn_timeout = 3900.0
+                    def request(self, method, params, *, deadline=None):
+                        deadlines.append(deadline)
+                        clock[0] += 1.0
+                        return super().request(method, params)
+                    def notify(self, method, params, *, deadline=None):
+                        deadlines.append(deadline)
+                    def iter_turn_events(self, thread_id, turn_id, *, deadline=None):
+                        deadlines.append(deadline)
+                        clock[0] += duration
+                        self_test.assertLess(clock[0], deadline)
+                        yield {"type": "item.agent_message.delta", "delta": "complete"}
+                        yield {"type": "turn.completed"}
+                self_test = self
+                adapter = CodexProviderAdapter(BudgetTransport())
+                with patch("lmo.codex_provider.time.monotonic", side_effect=lambda: clock[0]):
+                    response = adapter.chat_completions({"model": "m", "messages": []})
+                self.assertEqual(response["choices"][0]["message"]["content"], "complete")
+                self.assertTrue(deadlines)
+                self.assertEqual(set(deadlines), {4000.0})
+                self.assertIsNone(adapter._turn_deadline)
+
+    def test_start_turn_explicit_timeout_bounds_initialization_and_start(self):
+        deadlines = []
+        class BudgetTransport(FakeTransport):
+            def request(self, method, params, *, deadline=None):
+                deadlines.append(deadline)
+                return super().request(method, params)
+            def notify(self, method, params, *, deadline=None):
+                deadlines.append(deadline)
+        adapter = CodexProviderAdapter(BudgetTransport())
+        with patch("lmo.codex_provider.time.monotonic", return_value=100.0):
+            adapter.start_turn("thread", {"model": "m", "messages": []}, timeout_seconds=2.0)
+        self.assertEqual(set(deadlines), {102.0})
+        with self.assertRaises(ValueError):
+            adapter.start_turn("thread", {"model": "m"}, timeout_seconds=float("inf"))
+
     def test_thread_start_protocol_error_closes_and_resets_transport(self):
         class ThreadStartFailureTransport(FakeTransport):
             def __init__(self):

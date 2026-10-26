@@ -48,6 +48,7 @@ class CodexProfileResources:
     transport: Any
     adapter: Any
     supervisor: CodexProfileSupervisor
+    turn_timeout_seconds: float = 300.0
 
     @property
     def profile_id(self) -> str:
@@ -414,6 +415,11 @@ class CodexRuntime:
         if provider is None or not provider.enabled:
             return cls(provider, enabled=False)
         _validate_provider(provider)
+        # Use the configured upstream budget for Codex too; do not silently
+        # fall back to the transport's 300s default on long-reasoning routes.
+        turn_timeout = CodexSubprocessTransport._bounded_turn_timeout(
+            getattr(config, "upstream_timeout_seconds", 300.0)
+        )
 
         built_profiles: dict[str, CodexProfileResources] = {}
         built_pools: dict[str, Any] = {}
@@ -433,6 +439,7 @@ class CodexRuntime:
                     argv,
                     cwd=getattr(transport_config, "cwd", None),
                     enabled=True,
+                    turn_timeout=turn_timeout,
                     auth_home=getattr(profile, "auth_home", None),
                     # The validated command is the complete allowlist.  The
                     # runtime adds no executable or argument surface.
@@ -447,6 +454,7 @@ class CodexRuntime:
                     transport=transport,
                     adapter=None,
                     supervisor=supervisor,
+                    turn_timeout_seconds=turn_timeout,
                 )
                 # The transport already owns this app-server process.  The
                 # supervisor is metadata/lifecycle state for operators and is
@@ -465,6 +473,7 @@ class CodexRuntime:
                     transport=transport,
                     adapter=adapter,
                     supervisor=supervisor,
+                    turn_timeout_seconds=turn_timeout,
                 )
 
             for pool_id, pool_config in provider.account_pools.items():

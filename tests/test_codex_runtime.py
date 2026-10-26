@@ -654,6 +654,18 @@ class CodexRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.close(), {})
         self.assertEqual(runtime.close(), {})
 
+    def test_configured_upstream_budget_reaches_profile_and_transport(self):
+        config = SimpleNamespace(openai_codex=provider(), upstream_timeout_seconds=3900.0)
+        runtime = create_codex_runtime(config, transport_factory=RecordingTransport, adapter_factory=RecordingAdapter)
+        self.addCleanup(runtime.close)
+        resource = next(iter(runtime.profiles.values()))
+        self.assertEqual(resource.turn_timeout_seconds, 3900.0)
+        self.assertEqual(resource.transport.kwargs["turn_timeout"], 3900.0)
+        for invalid in (True, 0, float("nan"), float("inf"), 86401):
+            config.upstream_timeout_seconds = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                create_codex_runtime(config, transport_factory=RecordingTransport)
+
     def test_enabled_stdio_profile_uses_exact_auth_home_and_is_owned(self):
         auth_home = Path("/Users/enterprise/.codex/accounts/luna-a")
         configured = profile(auth_home=auth_home)

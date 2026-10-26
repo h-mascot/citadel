@@ -440,7 +440,7 @@ class CodexSubprocessTransport:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("app-server turn_timeout must be numeric")
         value = float(value)
-        if not math.isfinite(value) or not 1.0 <= value <= 3600.0:
+        if not math.isfinite(value) or not 1.0 <= value <= 86_400.0:
             raise ValueError("app-server turn_timeout is out of bounds")
         return value
 
@@ -872,10 +872,10 @@ class CodexSubprocessTransport:
             candidate_turn = turn.get("id")
         return candidate_turn == turn_id
 
-    def iter_turn_events(self, thread_id: str, turn_id: str) -> Iterator[Mapping[str, Any]]:
+    def iter_turn_events(self, thread_id: str, turn_id: str, *, deadline: float | None = None) -> Iterator[Mapping[str, Any]]:
         """Yield only this serialized turn's events; retire ownership on close."""
-        deadline = time.monotonic() + self.turn_timeout
-        with self._lock:
+        deadline = deadline if deadline is not None else time.monotonic() + self.turn_timeout
+        with _lock_until(self._lock, deadline):
             self._notification_thread = thread_id
             self._notification_turn = turn_id
             process = self._ensure_process()
@@ -889,13 +889,13 @@ class CodexSubprocessTransport:
                             frame = self._read_frame(process, deadline=deadline)
                             message = json.loads(frame.decode("utf-8"))
                         except ProtocolError:
-                            self._close_process()
+                            self._close_process(deadline=deadline)
                             raise
                         except Exception:
-                            self._close_process()
+                            self._close_process(deadline=deadline)
                             raise ProtocolError("app-server notification malformed") from None
                     if not isinstance(message, Mapping) or not isinstance(message.get("method"), str):
-                        self._close_process()
+                        self._close_process(deadline=deadline)
                         raise ProtocolError("unexpected app-server response")
                     if self._is_client_tool_message(message):
                         if not self._notification_matches(message, thread_id, turn_id):
@@ -1293,6 +1293,7 @@ class CodexProviderAdapter:
         self._initialize_lock = threading.RLock()
         self._initialize_event: threading.Event | None = None
         self._active_turn_lock = threading.Lock()
+        self._turn_deadline: float | None = None
         self._reasoning_efforts_by_model: dict[str, frozenset[str]] = {}
         self._client_tools: list[dict[str, Any]] = []
 
@@ -1322,6 +1323,7 @@ class CodexProviderAdapter:
         deadline: float | None = None,
     ) -> Mapping[str, Any]:
         """Send one JSON-RPC request, recovering from a replayed handshake gap."""
+        deadline = self._turn_deadline if deadline is None else deadline
         try:
             return self._request_once(method, params, deadline=deadline)
         except _NotInitializedFailure:
@@ -1483,6 +1485,7 @@ class CodexProviderAdapter:
         return self._initialized and self._recovery_token() == self._initialization_recovery_token
 
     def _ensure_initialized(self, *, deadline: float | None = None) -> None:
+        deadline = self._turn_deadline if deadline is None else deadline
         if self._initialization_is_current():
             return
         # initialize() re-checks currency and resets a stale handshake under
@@ -1708,6 +1711,10 @@ class CodexProviderAdapter:
         *,
         timeout_seconds: float | None = None,
     ) -> Mapping[str, Any]:
+        if timeout_seconds is not None:
+            budget = CodexSubprocessTransport._bounded_turn_timeout(timeout_seconds)
+            deadline = time.monotonic() + budget
+            self._turn_deadline = min(self._turn_deadline, deadline) if self._turn_deadline is not None else deadline
         self._ensure_initialized()
         if not isinstance(thread_id, str) or not thread_id:
             raise ValueError("thread_id is required")
@@ -1754,6 +1761,16 @@ class CodexProviderAdapter:
         return effort
 
     def cancel_turn(self, thread_id: str, turn_id: str) -> Mapping[str, Any]:
+        # Cancellation must never start a new child or take a fresh RPC budget
+        # after the accepted turn's deadline. Close the owned process instead.
+        if self._turn_deadline is not None:
+            deadline = min(self._turn_deadline, time.monotonic() + 1.0)
+            try:
+                if time.monotonic() < deadline and self._initialization_is_current():
+                    return self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, deadline=deadline)
+            finally:
+                self._close_transport(reset_initialization=True, deadline=deadline)
+            return {}
         self._ensure_initialized()
         return self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
 
@@ -1849,6 +1866,8 @@ class CodexProviderAdapter:
         iterator = getattr(self.transport, "iter_turn_events", None)
         if not callable(iterator):
             raise ProtocolError("app-server notification stream unavailable")
+        if self._turn_deadline is not None:
+            return iterator(thread_id, turn_id, deadline=self._turn_deadline)
         return iterator(thread_id, turn_id)
 
     def chat_completions(self, request: Mapping[str, Any], *, stream: bool = False) -> Any:
@@ -1861,6 +1880,8 @@ class CodexProviderAdapter:
             raise UnsupportedCapability() from None
         if not self._active_turn_lock.acquire(blocking=False):
             raise CodexProviderError("provider operation failed")
+        budget = getattr(self.transport, "turn_timeout", None)
+        self._turn_deadline = time.monotonic() + budget if budget is not None else None
         model = request.get("model", "")
         try:
             self._ensure_initialized()
@@ -1869,24 +1890,28 @@ class CodexProviderAdapter:
             thread_id = self.create_thread(model, request.get("messages", ()))
             turn = self.start_turn(thread_id, request)
         except Exception:
-            self._active_turn_lock.release()
+            self._release_turn()
             raise
         turn_record = turn.get("turn")
         turn_id = turn_record.get("id") if isinstance(turn_record, Mapping) else turn.get("id")
         if not isinstance(turn_id, str) or not turn_id:
-            self._active_turn_lock.release()
+            self._release_turn()
             raise ProtocolError("turn identifier unavailable")
         try:
             events = self._official_turn_events(turn, thread_id, turn_id)
         except Exception:
-            self._active_turn_lock.release()
+            self._release_turn()
             raise
         if stream:
-            return self._stream_response(events, model=model, thread_id=thread_id, turn_id=turn_id, release_turn=self._active_turn_lock.release)
+            return self._stream_response(events, model=model, thread_id=thread_id, turn_id=turn_id, release_turn=self._release_turn)
         try:
             return self._buffer_response(events, model=model, thread_id=thread_id, turn_id=turn_id)
         finally:
-            self._active_turn_lock.release()
+            self._release_turn()
+
+    def _release_turn(self) -> None:
+        self._turn_deadline = None
+        self._active_turn_lock.release()
 
     def _client_tool_started(self, event: Mapping[str, Any], thread_id: str, turn_id: str) -> bool:
         params = _nested_params(event)
