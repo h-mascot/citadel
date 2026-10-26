@@ -181,7 +181,7 @@ class CodexTransportSecurityTests(unittest.TestCase):
             )
             self.assertEqual(transport.request("account/read"), {"ok": True})
             notes = transport.drain_notifications()
-            self.assertEqual(notes[0]["method"], "account/updated")
+            self.assertEqual(notes, ())
             transport.close()
 
     def test_server_request_is_denied_without_losing_response(self):
@@ -355,14 +355,14 @@ class CodexTransportSecurityTests(unittest.TestCase):
                 root,
                 "import json, sys\n"
                 "request = json.loads(sys.stdin.readline())\n"
-                "print(json.dumps({'method': 'item/started', 'params': {'item': "
+                "print(json.dumps({'method': 'item/started', 'params': {'threadId': 't', 'turnId': 'u', 'item': "
                 "{'type': 'userMessage', 'content': [{'type': 'text', 'text': 'x' * (2 * 1024 * 1024)}]}}}), flush=True)\n"
-                "print(json.dumps({'id': request['id'], 'result': {'ok': True}}), flush=True)\n",
+                "print(json.dumps({'id': request['id'], 'result': {'turn': {'id': 'u'}}}), flush=True)\n",
                 max_frame_bytes=inspect.signature(CodexSubprocessTransport).parameters['max_frame_bytes'].default,
                 response_timeout=5.0,
             )
             try:
-                self.assertEqual(transport.request("turn/start"), {"ok": True})
+                self.assertEqual(transport.request("turn/start", {"threadId": "t"}), {"turn": {"id": "u"}})
                 notifications = transport.drain_notifications()
                 self.assertEqual(len(notifications), 1)
                 self.assertEqual(len(notifications[0]["params"]["item"]["content"][0]["text"]), 2 * 1024 * 1024)
@@ -410,6 +410,73 @@ class CodexTransportSecurityTests(unittest.TestCase):
                 self._transport(root, self._echo_source(), max_frame_bytes=32)
             with self.assertRaises(ValueError):
                 self._transport(root, self._echo_source(), turn_timeout=0.5)
+
+    def test_reused_transport_retires_notifications_for_600_turns(self):
+        source = """
+import json, sys
+previous = None
+def send(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    send({'method': 'account/rateLimits/updated', 'params': {'rateLimits': {'primary': {'usedPercent': 10}}}})
+    if previous:
+        send({'method': 'item/agentMessage/delta', 'params': {**previous, 'delta': 'obsolete'}})
+    if req['method'] == 'turn/start':
+        owner = {'threadId': req['params']['threadId'], 'turnId': str(req['id'])}
+        send({'method': 'item/agentMessage/delta', 'params': {**owner, 'delta': 'owned'}})
+        send({'id': req['id'], 'result': {'turn': {'id': owner['turnId']}}})
+        send({'method': 'turn/completed', 'params': {**owner, 'turn': {'id': owner['turnId'], 'status': 'completed'}}})
+        previous = owner
+    else:
+        send({'id': req['id'], 'result': {'ok': True}})
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            transport = self._transport(Path(directory), source)
+            try:
+                for number in range(600):
+                    self.assertEqual(transport.request("account/read"), {"ok": True})
+                    thread_id = str(number // 2)
+                    turn = transport.request("turn/start", {"threadId": thread_id})
+                    events = list(transport.iter_turn_events(thread_id, turn["turn"]["id"]))
+                    self.assertEqual(len(events), 2)
+                    self.assertEqual(events[0]["params"]["delta"], "owned")
+                    self.assertEqual(transport.drain_notifications(), ())
+                    self.assertEqual(transport._notification_bytes, 0)
+                    self.assertIsNone(transport._notification_thread)
+            finally:
+                transport.close()
+
+    def test_owned_notification_count_and_byte_bounds(self):
+        message = {"method": "item/agentMessage/delta", "params": {"threadId": "t", "turnId": "u", "delta": "x"}}
+        for limit in ("count", "bytes"):
+            with self.subTest(limit=limit):
+                transport = CodexSubprocessTransport(["/bin/echo"])
+                transport._notification_thread, transport._notification_turn = "t", "u"
+                if limit == "bytes":
+                    transport.MAX_PENDING_NOTIFICATION_BYTES = 2 * transport._notification_size(message)
+                    count = 2
+                else:
+                    count = transport.MAX_PENDING_NOTIFICATIONS
+                for _ in range(count):
+                    transport._queue_notification(message)
+                with self.assertRaises(ProtocolError):
+                    transport._queue_notification(message)
+                transport.close()
+                self.assertEqual(transport._notification_bytes, 0)
+
+    def test_closing_iterator_retires_pending_turn_events(self):
+        transport = CodexSubprocessTransport(["/bin/echo"])
+        transport._ensure_process = lambda: object()
+        transport._notification_thread, transport._notification_turn = "t", "u"
+        message = {"method": "item/agentMessage/delta", "params": {"threadId": "t", "turnId": "u", "delta": "x"}}
+        transport._queue_notification(message)
+        transport._queue_notification(message)
+        events = transport.iter_turn_events("t", "u")
+        self.assertEqual(next(events), message)
+        events.close()
+        self.assertEqual(transport.drain_notifications(), ())
+        self.assertIsNone(transport._notification_turn)
 
 
 class CodexTransportProcessGroupTests(unittest.TestCase):

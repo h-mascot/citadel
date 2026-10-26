@@ -294,6 +294,7 @@ class CodexSubprocessTransport:
     INHERITED_ENV_ALLOWLIST = frozenset({"PATH", "LANG", "LC_ALL", "LC_CTYPE"})
     ENV_ALLOWLIST = INHERITED_ENV_ALLOWLIST | {"CODEX_HOME"}
     MAX_PENDING_NOTIFICATIONS = 256
+    MAX_PENDING_NOTIFICATION_BYTES = 8 * 1024 * 1024
     containment_verified = False
     MAX_ARG_COUNT = 16
     MAX_ARG_LENGTH = 512
@@ -397,6 +398,9 @@ class CodexSubprocessTransport:
         self._last_response_id = 0
         self._lock = threading.RLock()
         self._notifications: deque[Mapping[str, Any]] = deque(maxlen=self.MAX_PENDING_NOTIFICATIONS)
+        self._notification_bytes = 0
+        self._notification_thread: str | None = None
+        self._notification_turn: str | None = None
 
     @staticmethod
     def _validate_auth_home(value: Any) -> str:
@@ -726,6 +730,9 @@ class CodexSubprocessTransport:
                 time.monotonic() + response_timeout,
                 request_deadline,
             ) if request_deadline is not None else time.monotonic() + response_timeout
+            if method == "turn/start":
+                self._retire_notifications()
+                self._notification_thread = (params or {}).get("threadId")
             try:
                 encoded = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
                 process.stdin.write(encoded)
@@ -774,6 +781,16 @@ class CodexSubprocessTransport:
             # Accept both the compact adapter shape and JSON-RPC's
             # {"id": n, "result": {...}} envelope.
             result = response.get("result")
+            if method == "turn/start":
+                turn = (result if isinstance(result, Mapping) else response).get("turn")
+                turn_id = turn.get("id") if isinstance(turn, Mapping) else None
+                if "error" in response or not isinstance(turn_id, str) or not turn_id:
+                    self._retire_notifications()
+                else:
+                    self._notification_turn = turn_id
+                    pending = self.drain_notifications()
+                    for message in pending:
+                        self._queue_notification(message)
             if isinstance(result, Mapping) and "error" not in response:
                 return result
             return response
@@ -795,9 +812,36 @@ class CodexSubprocessTransport:
         }
 
     def _queue_notification(self, message: Mapping[str, Any]) -> None:
+        # Metadata is read explicitly by the pool. Global state notifications
+        # and events for retired threads/turns have no live consumer here.
+        params = message.get("params")
+        if not self._notification_thread or not isinstance(params, Mapping):
+            return
+        if params.get("threadId") != self._notification_thread:
+            return
+        turn = params.get("turn")
+        turn_id = params.get("turnId", turn.get("id") if isinstance(turn, Mapping) else None)
+        if not isinstance(turn_id, str) or not turn_id:
+            return
+        if self._notification_turn is not None and turn_id != self._notification_turn:
+            return
+        size = self._notification_size(message)
         if len(self._notifications) >= self.MAX_PENDING_NOTIFICATIONS:
             raise ProtocolError("app-server notification queue overflow")
+        if self._notification_bytes + size > self.MAX_PENDING_NOTIFICATION_BYTES:
+            raise ProtocolError("app-server notification byte budget exceeded")
         self._notifications.append(dict(message))
+        self._notification_bytes += size
+
+    @staticmethod
+    def _notification_size(message: Mapping[str, Any]) -> int:
+        return len(json.dumps(message, separators=(",", ":")).encode("utf-8"))
+
+    def _retire_notifications(self) -> None:
+        self._notifications.clear()
+        self._notification_bytes = 0
+        self._notification_thread = None
+        self._notification_turn = None
 
     def _deny_server_request(self, process: subprocess.Popen[bytes], request_id: Any) -> None:
         if process.stdin is None:
@@ -814,6 +858,7 @@ class CodexSubprocessTransport:
         with self._lock:
             notifications = tuple(self._notifications)
             self._notifications.clear()
+            self._notification_bytes = 0
             return notifications
 
     @staticmethod
@@ -828,70 +873,48 @@ class CodexSubprocessTransport:
         return candidate_turn == turn_id
 
     def iter_turn_events(self, thread_id: str, turn_id: str) -> Iterator[Mapping[str, Any]]:
-        """Yield official notifications for one turn until its terminal event.
-
-        One adapter serializes turns per profile; unrelated bounded notifications
-        are retained for their owner rather than being misattributed.
-        """
+        """Yield only this serialized turn's events; retire ownership on close."""
         deadline = time.monotonic() + self.turn_timeout
         with self._lock:
+            self._notification_thread = thread_id
+            self._notification_turn = turn_id
             process = self._ensure_process()
-            retained: list[Mapping[str, Any]] = []
-            while self._notifications:
-                message = self._notifications.popleft()
-                if self._notification_matches(message, thread_id, turn_id):
-                    yield message
-                    if str(message.get("method", "")) == "turn/completed":
-                        for pending in retained:
-                            self._queue_notification(pending)
-                        return
-                else:
-                    retained.append(message)
-            for pending in retained:
-                self._queue_notification(pending)
-            while True:
-                try:
-                    _errlog_frame = b""
-                    _errlog_frame = self._read_frame(process, deadline=deadline)
-                    message = json.loads(_errlog_frame.decode("utf-8"))
-                except ProtocolError as _perr:
-                    try:
-                        LOGGER.warning("[errlog2 %s] Codex app-server turn stream failed: thread_id=%s turn_id=%s detail=%s turn_time_left=%.3fs child_pid=%s child_exit=%s thread=%s pending_notifications=%d buffer_head=%r",
-                                       _errlog_ts(), thread_id, turn_id, getattr(_perr, "detail", str(_perr)), deadline - time.monotonic(), getattr(process, "pid", None), process.poll(),
-                                       threading.current_thread().name, len(self._notifications), _errlog_snippet(self._read_buffer))
-                    except Exception:
-                        pass
-                    self._close_process()
-                    raise
-                except Exception as _original_error:
-                    LOGGER.warning("[errlog2 %s] Codex provider error wrapped as ProtocolError(%s): original_type=%s error=%s", _errlog_ts(), "app-server notification malformed", type(_original_error).__name__, _redact_error_message(_original_error))
-                    self._close_process()
-                    raise ProtocolError("app-server notification malformed") from None
-                if not isinstance(message, Mapping):
-                    self._close_process()
-                    raise ProtocolError("app-server notification malformed")
-                method = message.get("method")
-                if not isinstance(method, str) or not method:
-                    LOGGER.warning("[errlog2 %s] Codex unexpected app-server response in turn stream: thread_id=%s turn_id=%s child_pid=%s thread=%s frame_head=%r",
-                                   _errlog_ts(), thread_id, turn_id, getattr(process, "pid", None), threading.current_thread().name, _errlog_snippet(_errlog_frame))
-                    self._close_process()
-                    raise ProtocolError("unexpected app-server response")
-                if self._is_client_tool_message(message):
-                    if not self._notification_matches(message, thread_id, turn_id):
+            try:
+                while True:
+                    if self._notifications:
+                        message = self._notifications.popleft()
+                        self._notification_bytes = max(0, self._notification_bytes - self._notification_size(message))
+                    else:
+                        try:
+                            frame = self._read_frame(process, deadline=deadline)
+                            message = json.loads(frame.decode("utf-8"))
+                        except ProtocolError:
+                            self._close_process()
+                            raise
+                        except Exception:
+                            self._close_process()
+                            raise ProtocolError("app-server notification malformed") from None
+                    if not isinstance(message, Mapping) or not isinstance(message.get("method"), str):
+                        self._close_process()
+                        raise ProtocolError("unexpected app-server response")
+                    if self._is_client_tool_message(message):
+                        if not self._notification_matches(message, thread_id, turn_id):
+                            raise ToolExecutionError()
+                        yield message
+                        continue
+                    if self._is_unsafe_message(message):
                         raise ToolExecutionError()
+                    if "id" in message:
+                        self._deny_server_request(process, message.get("id"))
+                        continue
+                    if not self._notification_matches(message, thread_id, turn_id):
+                        # No other turn can own this serialized transport.
+                        continue
                     yield message
-                    continue
-                if self._is_unsafe_message(message):
-                    raise ToolExecutionError()
-                if "id" in message:
-                    self._deny_server_request(process, message.get("id"))
-                    continue
-                if not self._notification_matches(message, thread_id, turn_id):
-                    self._queue_notification(message)
-                    continue
-                yield message
-                if method == "turn/completed":
-                    return
+                    if message.get("method") == "turn/completed":
+                        return
+            finally:
+                self._retire_notifications()
 
     def notify(
         self,
@@ -960,7 +983,7 @@ class CodexSubprocessTransport:
         owned_pgid = getattr(self, "_process_pgid", None)
         self._process_pgid = None
         self._read_buffer.clear()
-        self._notifications.clear()
+        self._retire_notifications()
         if process is None:
             return
         self._recovery_generation += 1
