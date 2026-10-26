@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
@@ -346,6 +347,27 @@ class CodexTransportSecurityTests(unittest.TestCase):
                 transport.request("account/read", deadline=started + 0.1)
             self.assertLess(time.monotonic() - started, 1.0)
             transport.close()
+
+    def test_default_transport_accepts_large_user_message_echo(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            transport = self._transport(
+                root,
+                "import json, sys\n"
+                "request = json.loads(sys.stdin.readline())\n"
+                "print(json.dumps({'method': 'item/started', 'params': {'item': "
+                "{'type': 'userMessage', 'content': [{'type': 'text', 'text': 'x' * (2 * 1024 * 1024)}]}}}), flush=True)\n"
+                "print(json.dumps({'id': request['id'], 'result': {'ok': True}}), flush=True)\n",
+                max_frame_bytes=inspect.signature(CodexSubprocessTransport).parameters['max_frame_bytes'].default,
+                response_timeout=5.0,
+            )
+            try:
+                self.assertEqual(transport.request("turn/start"), {"ok": True})
+                notifications = transport.drain_notifications()
+                self.assertEqual(len(notifications), 1)
+                self.assertEqual(len(notifications[0]["params"]["item"]["content"][0]["text"]), 2 * 1024 * 1024)
+            finally:
+                transport.close()
 
     def test_giant_no_newline_frame_is_rejected_and_reaped(self):
         with tempfile.TemporaryDirectory() as directory:

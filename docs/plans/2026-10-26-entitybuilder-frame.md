@@ -4,7 +4,7 @@ Acceptance: >1 MiB input echo accepted by Codex transport; bounded oversize reje
 
 - [x] Inspect exact deployed release and profile runtime.
 - [x] Isolate deployed HEAD d3083fd and copy four live failover files unchanged.
-- [ ] Reproduce oversized user-message echo before changing production.
+- [x] Reproduce oversized user-message echo before changing production.
 - [ ] Implement smallest bounded fix and verify neighboring suite + repository gate.
 - [ ] Commit, install new immutable release preserving live behavior, and verify large request.
 - [ ] Exercise EntityBuilder and record exact limitations.

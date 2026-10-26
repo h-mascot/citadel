@@ -342,7 +342,8 @@ class CodexSubprocessTransport:
         argv_allowlist: Iterable[Iterable[str]] | None = None,
         response_timeout: float = 5.0,
         turn_timeout: float = 300.0,
-        max_frame_bytes: int = 1_048_576,
+        # Codex echoes the full input in userMessage notifications.
+        max_frame_bytes: int = 4_194_304,
         auth_home: Any = None,
     ) -> None:
         values = tuple(argv)
