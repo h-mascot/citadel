@@ -340,6 +340,9 @@ class AccountPool:
             return False
         if now < self._refresh_retry_at.get(profile.profile_id, 0.0):
             return False
+        if (profile.quota.limited and profile.quota.reset_at is not None
+                and profile.quota.reset_at > time.time()):
+            return False
         if profile.state in {AccountState.UNAVAILABLE, AccountState.RATE_LIMITED,
                              AccountState.CAPACITY_EXHAUSTED, AccountState.COOLDOWN}:
             return True

@@ -145,6 +145,12 @@ class UsageLimitProviderFailure(CodexProviderError):
         super().__init__(status_code=status_code)
 
 
+class AuthenticationProviderFailure(CodexProviderError):
+    """An explicit upstream authentication denial; requires operator recovery."""
+
+    code = "authentication_error"
+
+
 class AmbiguousProviderFailure(CodexProviderError):
     code = "ambiguous_provider_failure"
 
@@ -157,6 +163,7 @@ ToolOutputError = ToolExecutionError
 
 _USAGE_LIMIT_ERROR_INFO = frozenset({"usageLimitExceeded", "sessionBudgetExceeded"})
 _RATE_LIMIT_ERROR_INFO = frozenset({"serverOverloaded", "responseTooManyFailedAttempts"})
+_AUTH_ERROR_CODES = frozenset({"unauthorized", "invalid_grant", "forbidden", "auth_revoked", "authentication_revoked", "token_revoked"})
 _STRUCTURED_ERROR_INFO_KEYS = frozenset({"codexErrorInfo", "errorType"})
 
 
@@ -237,12 +244,17 @@ def _classify_structured_failure(value: Any) -> CodexProviderError | None:
         status_code = _safe_status_code(candidate.get("httpStatusCode"))
         if status_code is None:
             status_code = _safe_status_code(candidate.get("statusCode"))
-        if status_code is None and type(candidate.get("code")) is int and candidate.get("code") == 429:
-            status_code = 429
+        if status_code is None and type(candidate.get("code")) is int and candidate.get("code") in {401, 403, 429}:
+            status_code = candidate["code"]
+        code = candidate.get("code")
+        if (isinstance(code, str) and code in _AUTH_ERROR_CODES) or status_code in {401, 403}:
+            return AuthenticationProviderFailure(status_code=status_code)
 
         for key in _STRUCTURED_ERROR_INFO_KEYS:
             info = candidate.get(key)
             if isinstance(info, str):
+                if info in _AUTH_ERROR_CODES:
+                    return AuthenticationProviderFailure(status_code=status_code)
                 if info in _USAGE_LIMIT_ERROR_INFO:
                     return UsageLimitProviderFailure(status_code=status_code)
                 if info in _RATE_LIMIT_ERROR_INFO:
@@ -1221,7 +1233,7 @@ class _StreamingResponse:
             self._close_events_once()
             self._release_once()
             raise
-        except (RateLimitedProviderFailure, UsageLimitProviderFailure):
+        except (RateLimitedProviderFailure, UsageLimitProviderFailure, AuthenticationProviderFailure):
             self._close_events_once()
             self._release_once()
             raise
@@ -1401,9 +1413,6 @@ class CodexProviderAdapter:
             failure = _classify_structured_failure(error)
             if failure is not None:
                 raise failure
-            code = error.get("code") if isinstance(error, Mapping) else None
-            if code in {"unauthorized", "invalid_grant", "forbidden"}:
-                raise CodexProviderError("provider operation failed")
             raise CodexProviderError("provider operation failed")
         return response
 
@@ -1649,21 +1658,32 @@ class CodexProviderAdapter:
         self._ensure_initialized(deadline=deadline)
         response = self._request("account/rateLimits/read", deadline=deadline)
         snapshot = response.get("rateLimits")
-        primary = snapshot.get("primary") if isinstance(snapshot, Mapping) else None
-        used_percent = primary.get("usedPercent") if isinstance(primary, Mapping) else None
-        if isinstance(used_percent, bool) or not isinstance(used_percent, (int, float)) or not math.isfinite(float(used_percent)):
-            remaining = None
+        snapshot = snapshot if isinstance(snapshot, Mapping) else {}
+        windows: list[tuple[float, float | None]] = []
+        for name in ("primary", "secondary"):
+            window = snapshot.get(name)
+            if not isinstance(window, Mapping):
+                continue
+            used = window.get("usedPercent")
+            if isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(float(used)):
+                continue
+            reset = window.get("resetsAt")
+            if isinstance(reset, bool) or not isinstance(reset, (int, float)) or not math.isfinite(float(reset)):
+                reset = None
+            windows.append((max(0.0, min(1.0, 1.0 - float(used) / 100.0)), reset))
+        denied = snapshot.get("ordinaryUsageAllowed", response.get("ordinaryUsageAllowed")) is False
+        remaining = min((remaining for remaining, _ in windows), default=None)
+        blocking = [(remaining, reset) for remaining, reset in windows if remaining <= 0]
+        if denied:
+            remaining = 0.0
+            # Without an exhausted window, an explicit denial has no narrower
+            # known recovery point. Wait for all known windows, then re-read.
+            blocking = blocking or windows
+        if blocking:
+            resets = [reset for _, reset in blocking]
+            reset_at = max(resets) if all(reset is not None for reset in resets) else None
         else:
-            remaining = 1.0 - (float(used_percent) / 100.0)
-        if isinstance(remaining, bool) or not isinstance(remaining, (int, float)) or not math.isfinite(float(remaining)):
-            remaining = None
-        else:
-            remaining = max(0.0, min(1.0, float(remaining)))
-        reset_at = primary.get("resetsAt") if isinstance(primary, Mapping) else None
-        if isinstance(reset_at, bool) or not isinstance(reset_at, (int, float)) or not math.isfinite(float(reset_at)):
-            reset_at = None
-        else:
-            reset_at = float(reset_at)
+            reset_at = min(windows, key=lambda window: window[0])[1] if windows else None
         return ProviderState(authenticated=True, remaining_fraction=remaining, reset_at=reset_at)
 
     def create_thread(self, model: str, history: Any = ()) -> str:

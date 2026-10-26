@@ -16,7 +16,7 @@ import time
 import uuid
 
 from .codex_accounts import AccountFailure, AccountPool, AccountProfile, AccountState, ExhaustionStatus, QuotaSnapshot
-from .codex_provider import CodexProviderAdapter, CodexProviderError, CodexSubprocessTransport
+from .codex_provider import AuthenticationProviderFailure, CodexProviderAdapter, CodexProviderError, CodexSubprocessTransport
 from .codex_supervisor import CodexProfileSupervisor
 from .config import CodexProviderConfig
 
@@ -67,12 +67,14 @@ class _LeasedStream:
         *,
         profile_id: str | None = None,
         retry_factory: Callable[[CodexProviderError, str | None], Any] | None = None,
+        failure_recorder: Callable[[str, CodexProviderError], None] | None = None,
     ) -> None:
         self._stream = stream
         self._iterator = iter(stream)
         self._lease = lease
         self._profile_id = profile_id
         self._retry_factory = retry_factory
+        self._failure_recorder = failure_recorder
         self._output_seen = False
         self._closed = False
 
@@ -89,6 +91,8 @@ class _LeasedStream:
                 self.close()
                 raise
             except CodexProviderError as error:
+                if self._failure_recorder is not None:
+                    self._failure_recorder(self._profile_id, error)
                 self.close(error)
                 if (
                     not self._output_seen
@@ -157,23 +161,26 @@ class PooledCodexAdapter:
         resource = self.resources.get(profile.profile_id)
         if resource is None:
             return {"state": AccountState.UNAVAILABLE}
-        snapshot = getattr(resource.adapter, "read_profile_metadata", None)
-        if callable(snapshot):
-            kwargs = {"reset_transport": profile.state is AccountState.UNAVAILABLE}
-            if deadline is not None:
-                if not self._accepts_keyword(snapshot, "deadline"):
+        try:
+            snapshot = getattr(resource.adapter, "read_profile_metadata", None)
+            if callable(snapshot):
+                kwargs = {"reset_transport": profile.state is AccountState.UNAVAILABLE}
+                if deadline is not None:
+                    if not self._accepts_keyword(snapshot, "deadline"):
+                        return None
+                    kwargs["deadline"] = deadline
+                state, entitled, limits = snapshot(**kwargs)
+            else:
+                if deadline is not None:
+                    # The legacy three-call contract remains valid for initial
+                    # injected-adapter selection, but it cannot be used for a
+                    # bounded wait without risking an unbounded RPC.
                     return None
-                kwargs["deadline"] = deadline
-            state, entitled, limits = snapshot(**kwargs)
-        else:
-            if deadline is not None:
-                # The legacy three-call contract remains valid for initial
-                # injected-adapter selection, but it cannot be used for a
-                # bounded wait without risking an unbounded RPC.
-                return None
-            state = resource.adapter.read_account_state()
-            entitled = resource.adapter.discover_entitlements()
-            limits = resource.adapter.read_limits()
+                state = resource.adapter.read_account_state()
+                entitled = resource.adapter.discover_entitlements()
+                limits = resource.adapter.read_limits()
+        except AuthenticationProviderFailure:
+            return {"state": AccountState.AUTH_ERROR, "entitled_models": ()}
         if not state.authenticated:
             return {"state": AccountState.ENROLLMENT_REQUIRED, "entitled_models": ()}
         quota = QuotaSnapshot(
@@ -181,7 +188,7 @@ class PooledCodexAdapter:
             reset_at=limits.reset_at,
             observed_at=time.monotonic(),
         )
-        return {"state": AccountState.HEALTHY, "entitled_models": entitled, "quota": quota}
+        return {"state": AccountState.RATE_LIMITED if quota.limited else AccountState.HEALTHY, "entitled_models": entitled, "quota": quota}
 
     def _initial_refresh(self, deadline: float) -> Callable[[AccountProfile], dict[str, Any] | None]:
         def refresh(profile: AccountProfile) -> dict[str, Any] | None:
@@ -325,6 +332,7 @@ class PooledCodexAdapter:
             try:
                 response = resource.adapter.chat_completions(body, stream=stream)
             except CodexProviderError as error:
+                self._record_auth_failure(selection.profile_id, error)
                 lease.release(error)
                 if not error.accepted and getattr(error, "code", "") in {"rate_limited", "usage_limit"}:
                     self.pool.record_failure(selection.profile_id, self._account_failure(error))
@@ -337,6 +345,10 @@ class PooledCodexAdapter:
             return response, lease, selection.profile_id
         status = self.pool.exhaustion_status(self.route.upstream_model)
         raise CodexAccountUnavailable(status)
+
+    def _record_auth_failure(self, profile_id: str, error: CodexProviderError) -> None:
+        if isinstance(error, AuthenticationProviderFailure):
+            self.pool.record_failure(profile_id, AccountFailure.REVOKED)
 
     def _retry_stream(
         self,
@@ -361,6 +373,7 @@ class PooledCodexAdapter:
                 response,
                 lease,
                 profile_id=profile_id,
+                failure_recorder=self._record_auth_failure,
                 retry_factory=lambda error, failed_profile_id: self._retry_stream(
                     request, trace_id, error, failed_profile_id, capacity_deadline=capacity_deadline
                 ),
