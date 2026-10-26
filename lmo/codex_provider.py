@@ -941,7 +941,7 @@ class CodexSubprocessTransport:
 
     @staticmethod
     def _notification_size(message: Mapping[str, Any]) -> int:
-        return len(json.dumps(message, separators=(",", ":")).encode("utf-8"))
+        return len(json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
     def _retire_notifications(self) -> None:
         self._notifications.clear()
@@ -985,8 +985,13 @@ class CodexSubprocessTransport:
             self._notification_turn = turn_id
             self._diagnostic_method = "turn/events"
             self._diagnostic_phase = "generation"
-            process = self._ensure_process()
             try:
+                if time.monotonic() >= deadline:
+                    error = ProtocolError("app-server response timed out", accepted=True)
+                    self._record_failure(error)
+                    self._close_process(deadline=deadline)
+                    raise error
+                process = self._ensure_process()
                 while True:
                     if time.monotonic() >= deadline:
                         error = ProtocolError("app-server response timed out", accepted=True)
@@ -1006,11 +1011,15 @@ class CodexSubprocessTransport:
                             self._close_process(deadline=deadline)
                             raise
                         except Exception:
+                            error = ProtocolError("app-server notification malformed", accepted=True)
+                            self._record_failure(error)
                             self._close_process(deadline=deadline)
-                            raise ProtocolError("app-server notification malformed") from None
+                            raise error from None
                     if not isinstance(message, Mapping) or not isinstance(message.get("method"), str):
+                        error = ProtocolError("unexpected app-server response", accepted=True)
+                        self._record_failure(error)
                         self._close_process(deadline=deadline)
-                        raise ProtocolError("unexpected app-server response")
+                        raise error
                     if self._is_client_tool_message(message):
                         if not self._notification_matches(message, thread_id, turn_id):
                             raise ToolExecutionError()
@@ -1256,7 +1265,7 @@ class _StreamingResponse:
         if not isinstance(event, Mapping):
             return False
         kind = _event_type(event).lower()
-        return any(marker in kind for marker in ("turn.completed", "turn/completed", "turn_complete", "turncomplete"))
+        return kind in {"turn.completed", "turn/completed", "turn_complete", "turncomplete"}
 
     def __next__(self) -> dict[str, Any]:
         if self._closed:

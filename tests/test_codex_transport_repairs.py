@@ -285,6 +285,19 @@ class FrameAndDiagnosticTests(unittest.TestCase):
             thread.join(timeout=1)
             self.assertFalse(thread.is_alive())
 
+    def test_expired_turn_does_not_respawn_and_retires_ownership(self):
+        from lmo.codex_provider import CodexSubprocessTransport, ProtocolError
+        from unittest.mock import Mock
+        transport = CodexSubprocessTransport(["/bin/echo"])
+        transport._ensure_process = Mock(side_effect=AssertionError("must not spawn"))
+        with patch("lmo.codex_provider.time.monotonic", return_value=100.0):
+            with self.assertRaises(ProtocolError) as raised:
+                next(transport.iter_turn_events("t", "u", deadline=99.0))
+        transport._ensure_process.assert_not_called()
+        self.assertTrue(raised.exception.accepted)
+        self.assertIsNone(transport._notification_thread)
+        self.assertEqual(transport._notification_bytes, 0)
+
     def test_below_exact_above_both_frame_limits_with_fragmented_delimiters(self):
         from lmo.codex_provider import ProtocolError
         prefix, suffix = b'{"text":"', b'"}'
