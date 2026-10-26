@@ -145,6 +145,15 @@ class UsageLimitProviderFailure(CodexProviderError):
         super().__init__(status_code=status_code)
 
 
+class TerminalProviderFailure(CodexProviderError):
+    """A turn ended without a validated successful terminal status."""
+
+    code = "turn_failed"
+
+    def __init__(self) -> None:
+        super().__init__(accepted=True)
+
+
 class AuthenticationProviderFailure(CodexProviderError):
     """An explicit upstream authentication denial; requires operator recovery."""
 
@@ -279,11 +288,23 @@ def _classify_structured_failure(value: Any) -> CodexProviderError | None:
 def _classify_turn_failure(event: Mapping[str, Any]) -> CodexProviderError | None:
     params = _nested_params(event)
     turn = params.get("turn")
-    if isinstance(turn, Mapping):
-        failure = _classify_structured_failure(turn.get("error"))
+    candidates = [turn, params] if isinstance(turn, Mapping) else [params]
+    for candidate in candidates:
+        error = candidate.get("error")
+        failure = _classify_structured_failure(error)
         if failure is not None:
             return failure
-    return _classify_structured_failure(params.get("error"))
+        if error or candidate.get("codexErrorInfo") is not None:
+            return TerminalProviderFailure()
+    if _StreamingResponse._is_terminal(event):
+        # Legacy injected events contain no turn record. Official records must
+        # explicitly complete; failed/interrupted/unknown statuses never stop.
+        if isinstance(turn, Mapping):
+            if turn.get("status") != "completed":
+                return TerminalProviderFailure()
+        elif "status" in params and params["status"] != "completed":
+            return TerminalProviderFailure()
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1208,7 +1229,9 @@ class _StreamingResponse:
                     self._closed = True
                     self._release_once()
                     if self._output_seen:
-                        raise AmbiguousProviderFailure()
+                        if not isinstance(failure, AuthenticationProviderFailure):
+                            raise AmbiguousProviderFailure()
+                        failure.accepted = True
                     raise failure
                 if self._is_terminal(event):
                     self._close_events_once()
@@ -1249,7 +1272,7 @@ class _StreamingResponse:
             self._close_events_once()
             self._release_once()
             raise
-        except (RateLimitedProviderFailure, UsageLimitProviderFailure, AuthenticationProviderFailure):
+        except (RateLimitedProviderFailure, UsageLimitProviderFailure, AuthenticationProviderFailure, TerminalProviderFailure):
             self._close_events_once()
             self._release_once()
             raise
@@ -2042,7 +2065,9 @@ class CodexProviderAdapter:
                     failure = _classify_turn_failure(event)
                     if failure is not None:
                         if content:
-                            raise AmbiguousProviderFailure()
+                            if not isinstance(failure, AuthenticationProviderFailure):
+                                raise AmbiguousProviderFailure()
+                            failure.accepted = True
                         raise failure
                     params = _nested_params(event)
                     candidate_usage = event.get("usage", params.get("usage"))
@@ -2050,6 +2075,7 @@ class CodexProviderAdapter:
                         usage = dict(candidate_usage)
                     if _StreamingResponse._is_terminal(event):
                         terminal = True
+                        break
                 delta = self._delta(event) if isinstance(event, Mapping) else None
                 if delta:
                     content.append(delta)

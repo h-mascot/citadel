@@ -135,3 +135,36 @@ class AdmissionAndWriteTests(unittest.TestCase):
                 self.assertLess(time.monotonic() - started, .6)
                 self.assertIsNotNone(child.poll())
                 self.assertIsNone(transport._process)
+
+
+class TerminalValidationTests(unittest.TestCase):
+    def test_failed_interrupted_unknown_and_error_terminals_never_succeed(self):
+        from lmo.codex_provider import CodexProviderError
+        cases = [
+            {"status": "failed", "error": {"codexErrorInfo": "contextWindowExceeded"}},
+            {"status": "failed"}, {"status": "interrupted"}, {"status": "unknown"},
+            {}, {"status": "completed", "error": {"codexErrorInfo": "futureErrorVariant"}},
+        ]
+        for stream in (False, True):
+            for turn in cases:
+                with self.subTest(stream=stream, turn=turn):
+                    event = {"method": "turn/completed", "params": {"threadId": "thread-1", "turn": {"id": "turn-1", **turn}}}
+                    adapter = CodexProviderAdapter(FakeTransport([event]))
+                    with self.assertRaises(CodexProviderError) as raised:
+                        result = adapter.chat_completions({"model": "m", "messages": []}, stream=stream)
+                        if stream:
+                            list(result)
+                    self.assertTrue(raised.exception.accepted)
+                    self.assertFalse(adapter._active_turn_lock.locked())
+
+    def test_terminal_error_after_output_is_failure_and_releases_lease(self):
+        from lmo.codex_provider import AmbiguousProviderFailure
+        events = [{"type": "item.agent_message.delta", "delta": "partial"}, {"method": "turn/completed", "params": {"turn": {"status": "interrupted"}}}]
+        for stream in (False, True):
+            adapter = CodexProviderAdapter(FakeTransport(events))
+            with self.subTest(stream=stream), self.assertRaises(AmbiguousProviderFailure):
+                result = adapter.chat_completions({"model": "m", "messages": []}, stream=stream)
+                if stream:
+                    self.assertEqual(next(result)["choices"][0]["delta"]["content"], "partial")
+                    next(result)
+            self.assertFalse(adapter._active_turn_lock.locked())
