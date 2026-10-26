@@ -150,6 +150,9 @@ def _auth_error(handler: BaseHTTPRequestHandler, scope: str) -> None:
 
 
 def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None) -> None:
+    if getattr(handler, "_headers_committed", False):
+        handler.close_connection = True
+        return
     body = json.dumps(payload, sort_keys=True).encode()
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json")
@@ -232,29 +235,32 @@ def _sse_stream_response(
         else json.dumps(first_event, sort_keys=True, separators=(",", ":"), default=str).encode()
     )
 
-    handler.send_response(200)
-    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
-    handler.send_header("Cache-Control", "no-cache")
-    handler.send_header("X-Accel-Buffering", "no")
-    if headers:
-        for key, value in headers.items():
-            handler.send_header(key, value)
-    # Do not send Content-Length: the HTTP/1.0 connection close delimits the
-    # response, allowing the first event to reach the client immediately.
-    handler.end_headers()
-
     digest = hashlib.sha256() if trace_payload_hashes else None
     if digest is not None:
         digest.update(b"[")
     has_event = False
     try:
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Cache-Control", "no-cache")
+        handler.send_header("X-Accel-Buffering", "no")
+        if headers:
+            for key, value in headers.items():
+                handler.send_header(key, value)
+        # Do not send Content-Length: the HTTP/1.0 connection close delimits the
+        # response, allowing the first event to reach the client immediately.
+        handler._headers_committed = True
+        handler.end_headers()
+
         if first_event is not empty:
+            handler._generation_completed = any(choice.get("finish_reason") for choice in first_event.get("choices", []))
             if digest is not None:
                 digest.update(first_canonical)
             handler.wfile.write(b"data: " + first_wire + b"\n\n")
             handler.wfile.flush()
             has_event = True
         for event in iterator:
+            handler._generation_completed = any(choice.get("finish_reason") for choice in event.get("choices", []))
             wire_event = json.dumps(event, sort_keys=True).encode()
             if digest is not None:
                 if has_event:
@@ -263,10 +269,12 @@ def _sse_stream_response(
             handler.wfile.write(b"data: " + wire_event + b"\n\n")
             handler.wfile.flush()
             has_event = True
+        handler._generation_completed = True
         if digest is not None:
             digest.update(b"]")
         handler.wfile.write(b"data: [DONE]\n\n")
         handler.wfile.flush()
+        handler._delivery_completed = True
     except (BrokenPipeError, ConnectionResetError):
         setattr(handler, "_client_disconnected", True)
         return {}
@@ -1005,7 +1013,7 @@ def _classify_upstream_exception(
     """
     # urllib wraps the underlying socket error; socket.timeout is a builtin
     # TimeoutError on 3.10+, so we test for the bases explicitly.
-    from .codex_provider import UnsupportedCapability
+    from .codex_provider import CodexProviderError, AuthenticationProviderFailure, UnsupportedCapability
     from .codex_runtime import CodexAccountUnavailable
     if isinstance(exc, _CredentialPoolExhausted):
         wait = max(2.0, (exc.recovery_at or 0.0) - time.time())
@@ -1026,6 +1034,15 @@ def _classify_upstream_exception(
             "status": 400, "error_type": "unsupported_capability", "retryable": False,
             "retry_after_ms": 0, "upstream_status": 0,
             "hint": "Codex supports text and image_url messages plus ordinary function tools with auto/none choice; invalid image payloads, strict/forced tools, and other content types are unsupported",
+        }
+    if isinstance(exc, CodexProviderError):
+        retryable = not exc.accepted and not isinstance(exc, AuthenticationProviderFailure)
+        return {
+            "status": 502, "error_type": exc.code, "retryable": retryable,
+            "retry_after_ms": 1500 if retryable else 0,
+            "upstream_status": exc.status_code or 0,
+            "accepted": exc.accepted,
+            "hint": "Codex accepted the request; completion is not confirmed and replay is unsafe" if exc.accepted else "Codex provider operation failed",
         }
     if isinstance(exc, TimeoutError) or getattr(exc, "name", "") == "timeout":
         return {
@@ -1176,6 +1193,11 @@ def _write_classified_error(handler: "BaseHTTPRequestHandler", classification: d
     ``X-Citadel-Upstream-Status`` so an agent that does not parse JSON
     still gets the hint.
     """
+    if getattr(handler, "_headers_committed", False):
+        # End an already-committed stream. A second HTTP status line or a
+        # successful [DONE] would misrepresent the failed accepted turn.
+        handler.close_connection = True
+        return
     payload: dict[str, Any] = {
         "type": classification["error_type"],
         "message": classification.get("hint") or classification["error_type"],
@@ -1185,6 +1207,8 @@ def _write_classified_error(handler: "BaseHTTPRequestHandler", classification: d
         "retry_after_ms": int(classification.get("retry_after_ms") or 0),
         "recommendation": "retry" if classification.get("retryable") else "fallback",
     }
+    if "accepted" in classification:
+        payload["accepted"] = classification["accepted"]
     if classification.get("upstream_status"):
         payload["upstream_status"] = int(classification["upstream_status"])
     if extra:
@@ -1401,6 +1425,17 @@ def _responses_input_items(messages: list[Any]) -> list[dict[str, Any]]:
 
 class LMOHandler(BaseHTTPRequestHandler):
     server: "LMOHTTPServer"
+
+    def handle_one_request(self) -> None:
+        self._headers_committed = False
+        self._client_disconnected = False
+        self._generation_completed = False
+        self._delivery_completed = False
+        super().handle_one_request()
+
+    def end_headers(self) -> None:
+        self._headers_committed = True
+        super().end_headers()
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if self.server.verbose:
@@ -2894,6 +2929,7 @@ class LMOHandler(BaseHTTPRequestHandler):
         ok = False
         error: str | None = None
         endpoint: EndpointConfig | None = None
+        kind = ""
         try:
             endpoint = self._endpoint_for(record)
             kind = (endpoint.kind if endpoint else "openai").lower()
@@ -2978,7 +3014,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                                 trace_payload_hashes=self.server.config.trace_payload_hashes,
                             )
                         )
-                        ok = True
+                        ok = bool(getattr(self, "_delivery_completed", False)) and not getattr(self, "_client_disconnected", False)
                     finally:
                         closer = getattr(stream, "close", None)
                         if callable(closer):
@@ -2987,6 +3023,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     response_obj = adapter.chat_completions(codex_body, stream=False)
                     if not isinstance(response_obj, dict):
                         raise RuntimeError("codex_response_malformed")
+                    self._generation_completed = True
                     ok = True
                     trace.update({
                         "status": 200,
@@ -2999,6 +3036,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                         response_obj,
                         headers={"X-Citadel-Trace-Id": trace["trace_id"]},
                     )
+                    self._delivery_completed = not getattr(self, "_client_disconnected", False)
             elif inbound == "anthropic":
                 # Passthrough: client and upstream both speak Anthropic
                 # Messages. Forward the body verbatim (model rewritten to the
@@ -3491,6 +3529,8 @@ class LMOHandler(BaseHTTPRequestHandler):
             trace.update({"status": int(classification["status"]), "error_type": classification["error_type"], **self._trace_response_hash(response)})
             _write_classified_error(self, classification, model=requested, trace_id=trace["trace_id"], extra=extra)
         except Exception as exc:
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                self._client_disconnected = True
             classification = _classify_upstream_exception(exc, default_timeout=self.server.proxy_timeout)
             error = f"{classification['error_type']}:{type(exc).__name__}: {exc}"[:1000]
             trace.update({"status": int(classification["status"]), "error_type": classification["error_type"]})
@@ -3505,6 +3545,18 @@ class LMOHandler(BaseHTTPRequestHandler):
                 },
             )
         finally:
+            if getattr(self, "_client_disconnected", False):
+                ok = False
+                error = "client_disconnected"
+            if kind == "codex_app_server":
+                trace.update({
+                    "generation_completed": bool(getattr(self, "_generation_completed", False)),
+                    "delivery_completed": bool(getattr(self, "_delivery_completed", False)) and not getattr(self, "_client_disconnected", False),
+                    "client_disconnected": bool(getattr(self, "_client_disconnected", False)),
+                    "response_committed": bool(getattr(self, "_headers_committed", False)),
+                    # A successful socket write is not an application-level acknowledgement.
+                    "delivery_acknowledged": False,
+                })
             self.server.store.end_request(record["id"], ok=ok, error=error, request_id=trace["trace_id"])
             trace.update({
                 "status": trace.get("status") or (200 if ok else 502),

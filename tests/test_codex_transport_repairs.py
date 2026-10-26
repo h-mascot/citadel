@@ -168,3 +168,91 @@ class TerminalValidationTests(unittest.TestCase):
                     self.assertEqual(next(result)["choices"][0]["delta"]["content"], "partial")
                     next(result)
             self.assertFalse(adapter._active_turn_lock.locked())
+
+
+class StreamingHTTPTests(unittest.TestCase):
+    def _run_proxy(self, events, *, disconnect=False, streaming=True):
+        import io
+        from unittest.mock import Mock
+        from lmo.server import LMOHandler
+        from lmo.config import Policy
+        from lmo.failover_policy import PrincipalContext
+        from test_codex_authorization_http import Resolver
+        handler = object.__new__(LMOHandler)
+        statuses, traces = [], []
+        class BrokenWriter(io.BytesIO):
+            def write(self, value):
+                raise BrokenPipeError()
+        handler.wfile = BrokenWriter() if disconnect else io.BytesIO()
+        handler.headers = {}
+        handler.send_response = statuses.append
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
+        handler._read_body = lambda: {"model": "alias", "messages": [], "stream": streaming}
+        handler._trace_context = lambda *args: {"trace_id": "trace-test"}
+        handler._save_trace = lambda trace: traces.append(dict(trace))
+        record = {"id": "route/model", "route_model": "m", "provider": "openai-codex", "routeable": True}
+        handler._resolve_public_model = lambda _: (record, None)
+        handler._policy_for = lambda _: Policy()
+        handler._endpoint_for = lambda _: None
+        handler._try_begin_request_guarded = lambda *args: {"ok": True}
+        store = Mock()
+        store.evaluate_throttle_gate.return_value = {}
+        store.get_model.return_value = {}
+        provider = CodexProviderAdapter(FakeTransport(events))
+        pool = AccountPool("pool", "g", [AccountProfile("a", "g", entitled_models=frozenset({"m"}))])
+        pooled = PooledCodexAdapter(SimpleNamespace(upstream_model="m"), pool, {"a": resources("a", provider)})
+        config = SimpleNamespace(concurrency_floor=1, storm_429_threshold=10, storm_cooldown_seconds=1, storm_429_window_seconds=1, trace_payload_hashes=False)
+        decision = SimpleNamespace(action="off", blocked=False, trace_fields=lambda: {})
+        handler.server = SimpleNamespace(config=config, store=store, proxy_timeout=3900, http_failover=SimpleNamespace(evaluate=lambda *a, **k: decision), codex_adapters={"route/model": pooled}, codex_route_groups={"route/model": "g"}, principal_resolver=Resolver(PrincipalContext("p", frozenset({"g"}))))
+        with patch("lmo.server._fairness_for_model", return_value={}):
+            handler._proxy_completion("chat/completions")
+        self.assertEqual(pool.get("a").active_turns, 0)
+        self.assertFalse(provider._active_turn_lock.locked())
+        self.assertEqual(store.end_request.call_args.kwargs["ok"], traces[-1]["ok"])
+        return handler, statuses, traces[-1]
+
+    def test_post_header_failure_never_sends_second_status_or_done(self):
+        events = [{"type": "item.agent_message.delta", "delta": "partial"}, {"type": "turn.completed", "params": {"turn": {"status": "failed"}}}]
+        handler, statuses, trace = self._run_proxy(events)
+        self.assertEqual(statuses, [200])
+        self.assertNotIn(b"[DONE]", handler.wfile.getvalue())
+        self.assertFalse(trace["ok"])
+        self.assertFalse(trace["generation_completed"])
+        self.assertFalse(trace["delivery_completed"])
+        self.assertTrue(handler.close_connection)
+
+    def test_accepted_failure_does_not_advertise_retry(self):
+        import json
+        from lmo.server import _classify_upstream_exception
+        from lmo.codex_provider import AmbiguousProviderFailure
+        classification = _classify_upstream_exception(AmbiguousProviderFailure())
+        self.assertFalse(classification["retryable"])
+        self.assertTrue(classification["accepted"])
+        events = [{"type": "turn.completed", "params": {"turn": {"status": "interrupted"}}}]
+        handler, statuses, trace = self._run_proxy(events)
+        self.assertEqual(statuses, [502])
+        self.assertFalse(json.loads(handler.wfile.getvalue())["error"]["retryable"])
+        self.assertFalse(trace["ok"])
+
+    def test_disconnect_is_not_success_or_delivery_and_releases_capacity(self):
+        events = [{"type": "item.agent_message.delta", "delta": "complete"}, {"type": "turn.completed"}]
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                _, statuses, trace = self._run_proxy(events, disconnect=True, streaming=streaming)
+                self.assertEqual(statuses, [200])
+                self.assertFalse(trace["ok"])
+                self.assertFalse(trace["delivery_completed"])
+                self.assertFalse(trace["delivery_acknowledged"])
+                self.assertTrue(trace["client_disconnected"])
+                self.assertEqual(trace["generation_completed"], not streaming)
+
+    def test_successful_stream_records_generation_and_write_separately(self):
+        events = [{"type": "item.agent_message.delta", "delta": "complete"}, {"type": "turn.completed"}]
+        handler, statuses, trace = self._run_proxy(events)
+        self.assertEqual(statuses, [200])
+        self.assertIn(b"[DONE]", handler.wfile.getvalue())
+        self.assertTrue(trace["ok"])
+        self.assertTrue(trace["generation_completed"])
+        self.assertTrue(trace["delivery_completed"])
+        self.assertFalse(trace["delivery_acknowledged"])
