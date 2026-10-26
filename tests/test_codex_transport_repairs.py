@@ -256,3 +256,183 @@ class StreamingHTTPTests(unittest.TestCase):
         self.assertTrue(trace["generation_completed"])
         self.assertTrue(trace["delivery_completed"])
         self.assertFalse(trace["delivery_acknowledged"])
+
+
+class FrameAndDiagnosticTests(unittest.TestCase):
+    def _read_pipe_frames(self, chunks, limit, count=1):
+        import os, threading, time
+        from lmo.codex_provider import CodexSubprocessTransport
+        reader, writer = os.pipe()
+        def write():
+            try:
+                for chunk in chunks:
+                    pending = memoryview(chunk)
+                    while pending:
+                        pending = pending[os.write(writer, pending):]
+                    time.sleep(.002)
+            except BrokenPipeError:
+                pass
+            finally:
+                os.close(writer)
+        thread = threading.Thread(target=write)
+        thread.start()
+        transport = CodexSubprocessTransport(["/bin/echo"], max_frame_bytes=limit)
+        try:
+            with os.fdopen(reader, "rb", buffering=0) as stream:
+                frames = [transport._read_frame(SimpleNamespace(stdout=stream), deadline=time.monotonic() + 3) for _ in range(count)]
+                return frames, transport.diagnostic_fields()
+        finally:
+            thread.join(timeout=1)
+            self.assertFalse(thread.is_alive())
+
+    def test_below_exact_above_both_frame_limits_with_fragmented_delimiters(self):
+        from lmo.codex_provider import ProtocolError
+        prefix, suffix = b'{"text":"', b'"}'
+        for limit in (1024 * 1024, 4 * 1024 * 1024):
+            for offset in (-1, 0, 1):
+                for delimiter in (b"\n", b"\r\n"):
+                    frame = prefix + b"x" * (limit + offset - len(prefix) - len(suffix)) + suffix
+                    chunks = [frame, *[bytes([b]) for b in delimiter]]
+                    with self.subTest(limit=limit, offset=offset, delimiter=delimiter):
+                        if offset > 0:
+                            with self.assertRaises(ProtocolError):
+                                self._read_pipe_frames(chunks, limit)
+                        else:
+                            frames, diagnostics = self._read_pipe_frames(chunks, limit)
+                            self.assertEqual(frames, [frame])
+                            self.assertEqual(diagnostics["frame_bytes"], len(frame))
+
+    def test_unicode_escapes_and_multiple_frames_are_counted_in_bytes(self):
+        import json
+        first = json.dumps({"text": 'café 🤖 \\ " \n', "history": json.dumps({"arguments": '"\\\n'})}, ensure_ascii=False).encode()
+        second = b'{"ok":true}'
+        frames, diagnostics = self._read_pipe_frames([first + b"\r\n" + second + b"\n"], 1024, count=2)
+        self.assertEqual(frames, [first, second])
+        self.assertEqual(diagnostics["frame_bytes"], len(first))
+        self.assertEqual(diagnostics["last_frame_bytes"], len(second))
+
+    def test_malformed_frame_diagnostics_never_log_prompt_or_credentials(self):
+        import tempfile
+        from pathlib import Path
+        import test_codex_transport as fixtures
+        from lmo.codex_provider import ProtocolError
+        sentinel = "PRIVATE PROMPT sk-secret-short bearer-private"
+        with tempfile.TemporaryDirectory() as directory:
+            transport = fixtures.CodexTransportSecurityTests()._transport(Path(directory), f"import sys\nsys.stdin.readline()\nprint({sentinel!r}, flush=True)\n")
+            transport.set_diagnostic_context("d99c0ca3-7d27-4153-8cd0-a6e44dcf2f00", "h:1234567890abcdef")
+            with self.assertLogs("lmo.codex_provider", level="WARNING") as logs:
+                with self.assertRaises(ProtocolError) as raised:
+                    transport.request("account/read")
+            output = "\n".join(logs.output)
+            for secret in ("PRIVATE", "PROMPT", "sk-secret-short", "bearer-private"):
+                self.assertNotIn(secret, output)
+            fields = raised.exception.diagnostics
+            self.assertEqual(fields["frame_bytes"], len(sentinel.encode()))
+            for key in ("trace_id", "account_hash", "method", "structured_code", "phase", "queue_depth", "accepted", "output_seen"):
+                self.assertIn(key, fields)
+            self.assertEqual(fields["account_hash"], "h:1234567890abcdef")
+            transport.close()
+
+    def test_serialized_input_guard_accounts_for_tool_history_escaping(self):
+        from lmo.codex_provider import InputFrameTooLarge
+        for content in ('"' * 4000, '🤖' * 1000):
+            transport = FakeTransport()
+            transport.max_frame_bytes = 4096
+            adapter = CodexProviderAdapter(transport)
+            with self.subTest(content=content[:1]), self.assertRaises(InputFrameTooLarge):
+                adapter.chat_completions({"model": "m", "messages": [{"role": "user", "content": content}]})
+            self.assertNotIn("turn/start", [method for method, _ in transport.calls])
+            self.assertFalse(adapter._active_turn_lock.locked())
+        # Completed tool history is serialized as JSON inside the echoed text;
+        # quote/backslash expansion must be counted at both layers.
+        import json
+        transport = FakeTransport()
+        transport.max_frame_bytes = 4096
+        messages = [
+            {"role": "user", "content": "use echo"},
+            {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "echo", "arguments": json.dumps({"text": '"' * 1200})}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "done"},
+        ]
+        with self.assertRaises(InputFrameTooLarge):
+            CodexProviderAdapter(transport).chat_completions({"model": "m", "messages": messages})
+        self.assertNotIn("turn/start", [method for method, _ in transport.calls])
+
+
+class CanaryTests(unittest.TestCase):
+    @staticmethod
+    def module():
+        import importlib.util
+        from pathlib import Path
+        spec = importlib.util.spec_from_file_location("frame_canary", Path(__file__).parents[1] / "scripts/frame-canary.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_measured_kib_sizes_and_strict_acceptance(self):
+        import json
+        canary = self.module()
+        for kib in (1600, 2048, 4096):
+            body, measurements, prefix = canary.build_request(kib)
+            self.assertEqual(measurements["blob_bytes"], kib * 1024)
+            self.assertEqual(measurements["http_body_bytes"], len(body))
+            self.assertIn(prefix, json.loads(body)["messages"][0]["content"])
+        body, measurements, prefix = canary.build_request(1600)
+        headers = {"X-Citadel-Trace-Id": "d99c0ca3-7d27-4153-8cd0-a6e44dcf2f00", "X-Citadel-Codex-Frame-Bytes": str(len(body) + 100)}
+        data = {"choices": [{"message": {"content": canary.EXPECTED_ANSWER}, "finish_reason": "stop"}]}
+        self.assertTrue(canary.validate_response(200, headers, data, measurements, prefix)["ok"])
+        for content in (prefix, "anything else", canary.EXPECTED_ANSWER + "\n"):
+            data["choices"][0]["message"]["content"] = content
+            self.assertFalse(canary.validate_response(200, headers, data, measurements, prefix)["ok"])
+        data["choices"][0]["message"]["content"] = canary.EXPECTED_ANSWER
+        for field in headers:
+            self.assertFalse(canary.validate_response(200, {k: v for k, v in headers.items() if k != field}, data, measurements, prefix)["ok"])
+        for frame_bytes in (1048576, 4194304, "bogus"):
+            self.assertFalse(canary.validate_response(200, {**headers, "X-Citadel-Codex-Frame-Bytes": str(frame_bytes)}, data, measurements, prefix)["ok"])
+        data["choices"][0]["finish_reason"] = "length"
+        self.assertFalse(canary.validate_response(200, headers, data, measurements, prefix)["ok"])
+
+    def test_real_pipe_large_echo_reports_actual_frame_and_exact_answer(self):
+        import json, tempfile
+        from pathlib import Path
+        import test_codex_transport as fixtures
+        source = """
+import json, os, sys
+def send(value):
+    print(json.dumps(value, separators=(',', ':'), ensure_ascii=False), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req['method']
+    if 'id' not in req:
+        continue
+    result = {}
+    if method == 'initialize':
+        result = {'codexHome': os.environ['CODEX_HOME'], 'platformFamily': 'unix', 'platformOs': 'test', 'userAgent': 'test'}
+    elif method == 'thread/start':
+        result = {'thread': {'id': 'thread-1'}}
+    elif method == 'turn/start':
+        send({'method': 'item/started', 'params': {'threadId': 'thread-1', 'turnId': 'turn-1', 'item': {'type': 'userMessage', 'content': req['params']['input']}}})
+        result = {'turn': {'id': 'turn-1'}}
+    send({'id': req['id'], 'result': result})
+    if method == 'turn/start':
+        send({'method': 'item/agentMessage/delta', 'params': {'threadId': 'thread-1', 'turnId': 'turn-1', 'delta': 'FRAME_CANARY_OK'}})
+        send({'method': 'turn/completed', 'params': {'threadId': 'thread-1', 'turn': {'id': 'turn-1', 'status': 'completed'}}})
+"""
+        canary = self.module()
+        encoded, measurements, prefix = canary.build_request(2048, model="m")
+        request = json.loads(encoded)
+        trace_id = "d99c0ca3-7d27-4153-8cd0-a6e44dcf2f00"
+        request.update(_citadel_trace_id=trace_id, _citadel_account_hash="h:1234567890abcdef")
+        with tempfile.TemporaryDirectory() as directory:
+            transport = fixtures.CodexTransportSecurityTests()._transport(Path(directory), source, max_frame_bytes=4 * 1024 * 1024)
+            try:
+                adapter = CodexProviderAdapter(transport, containment_verified=True)
+                response = adapter.chat_completions(request)
+                diagnostic = response.pop("_citadel_diagnostics")
+                echo = {"method": "item/started", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": "userMessage", "content": adapter._official_input(request)}}}
+                self.assertEqual(diagnostic["frame_bytes"], len(json.dumps(echo, separators=(",", ":"), ensure_ascii=False).encode()))
+                self.assertEqual(diagnostic["trace_id"], trace_id)
+                self.assertEqual(diagnostic["account_hash"], "h:1234567890abcdef")
+                receipt = canary.validate_response(200, {"X-Citadel-Trace-Id": trace_id, "X-Citadel-Codex-Frame-Bytes": str(diagnostic["frame_bytes"])}, response, measurements, prefix)
+                self.assertTrue(receipt["ok"])
+            finally:
+                transport.close()

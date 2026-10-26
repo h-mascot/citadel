@@ -32,46 +32,36 @@ from .codex_chat import dynamic_tools, messages_input
 LOGGER = logging.getLogger(__name__)
 
 
-_REDACT_PATTERNS = (
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"(?i)((?:api[_-]?key|token|secret|password|authorization|access_token|refresh_token|id_token)[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+"),
-    re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"),
-    re.compile(r"\b[A-Za-z0-9_-]{40,}\b"),
-)
-
-
 def _redact_error_message(error: BaseException, limit: int = 300) -> str:
-    try:
-        text = str(error)
-        _detail = getattr(error, "detail", None)
-        if isinstance(_detail, str) and _detail and _detail != text:
-            text = f"{text} detail={_detail}"
-    except Exception:
-        return "<unprintable>"
-    for pattern in _REDACT_PATTERNS:
-        if pattern.groups:
-            text = pattern.sub(lambda m: m.group(1) + "[REDACTED]", text)
-        else:
-            text = pattern.sub("[REDACTED]", text)
-    text = text.replace("\n", " ").replace("\r", " ")
-    return text[:limit] + ("..." if len(text) > limit else "")
+    # Exception text can include ordinary prompt/output text, not just secrets.
+    # Logs retain only typed diagnostics, never arbitrary exception messages.
+    return type(error).__name__[:64]
+
+
+def _diagnostic_token(value: Any, limit: int = 80) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./:-]{1," + str(limit) + r"}", value) else "unknown"
+
+
+def _structured_code(value: Any) -> str | int:
+    if not isinstance(value, Mapping):
+        return "unknown"
+    for candidate in (value, value.get("data"), value.get("error")):
+        if not isinstance(candidate, Mapping):
+            continue
+        for key in ("codexErrorInfo", "errorType", "code", "httpStatusCode", "statusCode"):
+            code = candidate.get(key)
+            if isinstance(code, Mapping):
+                code = next(iter(code), None)
+            if type(code) is int and -32768 <= code <= 599:
+                return code
+            if isinstance(code, str) and code in (_USAGE_LIMIT_ERROR_INFO | _RATE_LIMIT_ERROR_INFO | _AUTH_ERROR_CODES | {"contextWindowExceeded"}):
+                return code
+    return "unknown"
 
 
 def _errlog_ts() -> str:
     import datetime as _dt
     return _dt.datetime.now().astimezone().isoformat(timespec="milliseconds")
-
-
-def _errlog_snippet(data: Any, limit: int = 240) -> str:
-    try:
-        text = bytes(data[:limit]).decode("utf-8", "replace") if not isinstance(data, str) else data[:limit]
-    except Exception:
-        return "<unprintable>"
-    for pattern in _REDACT_PATTERNS:
-        text = pattern.sub(lambda m: m.group(1) + "[REDACTED]", text) if pattern.groups else pattern.sub("[REDACTED]", text)
-    text = re.sub(r"eyJ[A-Za-z0-9_\-\.]{10,}", "[REDACTED_JWT]", text)
-    return text.replace("\n", " ").replace("\r", " ")
 
 
 class CodexProviderError(RuntimeError):
@@ -87,11 +77,27 @@ class CodexProviderError(RuntimeError):
         super().__init__(message if message in {"provider operation failed", "ambiguous provider failure"} else self.code)
         self.detail = message  # errlog2: diagnostic only; str() unchanged
         self.accepted = accepted
+        self.output_seen = False
+        self.structured_code: str | int = {
+            "app-server response frame too large": "frame_too_large",
+            "app-server response timed out": "read_timeout",
+            "app-server write timed out": "write_timeout",
+            "app-server notification queue overflow": "notification_count_limit",
+            "app-server notification byte budget exceeded": "notification_byte_limit",
+            "app-server response malformed": "malformed_frame",
+            "app-server notification malformed": "malformed_frame",
+            "app-server response id mismatch": "response_id_mismatch",
+        }.get(message, self.code)
+        self.diagnostics: dict[str, Any] = {}
         self.status_code = status_code if type(status_code) is int and 100 <= status_code <= 599 else None
 
 
 class UnsupportedCapability(CodexProviderError):
     code = "unsupported_capability"
+
+
+class InputFrameTooLarge(UnsupportedCapability):
+    code = "codex_input_too_large"
 
 
 class ToolExecutionError(UnsupportedCapability):
@@ -293,9 +299,12 @@ def _classify_turn_failure(event: Mapping[str, Any]) -> CodexProviderError | Non
         error = candidate.get("error")
         failure = _classify_structured_failure(error)
         if failure is not None:
+            failure.structured_code = _structured_code(error)
             return failure
         if error or candidate.get("codexErrorInfo") is not None:
-            return TerminalProviderFailure()
+            failure = TerminalProviderFailure()
+            failure.structured_code = _structured_code(error or candidate)
+            return failure
     if _StreamingResponse._is_terminal(event):
         # Legacy injected events contain no turn record. Official records must
         # explicitly complete; failed/interrupted/unknown statuses never stop.
@@ -342,6 +351,7 @@ class CodexSubprocessTransport:
     MAX_PATH_ENTRIES = 64
     MAX_PATH_ENTRY_LENGTH = 512
     MAX_FRAME_BYTES = 4 * 1024 * 1024
+    FRAME_ENVELOPE_RESERVE = 1024
 
     _client_tool_names: frozenset[str] = frozenset()
     _client_tool_thread: str | None = None
@@ -424,6 +434,11 @@ class CodexSubprocessTransport:
                 raise ValueError("app-server argv executable is not allowlisted")
             for executable in self._allowed_executables:
                 self._executable_signatures[executable] = self._signature(executable)
+        self._diagnostic_context: dict[str, Any] = {}
+        self._diagnostic_method = "unknown"
+        self._diagnostic_phase = "idle"
+        self._last_frame_bytes = 0
+        self._max_observed_frame_bytes = 0
         self._process: subprocess.Popen[bytes] | None = None
         self._recovery_generation = 0
         self._read_buffer = bytearray()
@@ -435,6 +450,34 @@ class CodexSubprocessTransport:
         self._notification_bytes = 0
         self._notification_thread: str | None = None
         self._notification_turn: str | None = None
+
+    def set_diagnostic_context(self, trace_id: str, account_hash: str) -> None:
+        self._diagnostic_context = {
+            "trace_id": _diagnostic_token(trace_id, 128),
+            "account_hash": account_hash if re.fullmatch(r"h:[0-9a-f]{16}", account_hash or "") else "unknown",
+        }
+        self._last_frame_bytes = self._max_observed_frame_bytes = 0
+
+    def diagnostic_fields(self) -> dict[str, Any]:
+        return {
+            "trace_id": self._diagnostic_context.get("trace_id", "unknown"),
+            "account_hash": self._diagnostic_context.get("account_hash", "unknown"),
+            "method": _diagnostic_token(self._diagnostic_method),
+            "phase": self._diagnostic_phase,
+            "frame_bytes": self._max_observed_frame_bytes,
+            "last_frame_bytes": self._last_frame_bytes,
+            "queue_depth": len(self._notifications),
+            "queue_bytes": self._notification_bytes,
+        }
+
+    def _record_failure(self, error: CodexProviderError) -> None:
+        error.diagnostics = {**self.diagnostic_fields(), "structured_code": error.structured_code,
+                             "accepted": error.accepted, "output_seen": error.output_seen}
+        LOGGER.warning("codex_transport_failure %s", json.dumps(error.diagnostics, sort_keys=True))
+
+    def _record_frame_size(self, size: int) -> None:
+        self._last_frame_bytes = size
+        self._max_observed_frame_bytes = max(self._max_observed_frame_bytes, size)
 
     @staticmethod
     def _validate_auth_home(value: Any) -> str:
@@ -710,21 +753,27 @@ class CodexSubprocessTransport:
             selector.register(process.stdout, selectors.EVENT_READ)
             deadline = deadline if deadline is not None else time.monotonic() + self.response_timeout
             while True:
+                if time.monotonic() >= deadline:
+                    raise ProtocolError("app-server response timed out")
                 newline = self._read_buffer.find(b"\n")
                 if newline >= 0:
                     frame = bytes(self._read_buffer[:newline])
                     del self._read_buffer[: newline + 1]
+                    frame = frame[:-1] if frame.endswith(b"\r") else frame
+                    self._record_frame_size(len(frame))
                     if len(frame) > self.max_frame_bytes:
                         raise ProtocolError("app-server response frame too large")
-                    return frame.rstrip(b"\r")
-                if len(self._read_buffer) >= self.max_frame_bytes:
-                    raise ProtocolError("app-server response frame too large")
+                    return frame
+                if len(self._read_buffer) > self.max_frame_bytes:
+                    if not (len(self._read_buffer) == self.max_frame_bytes + 1 and self._read_buffer.endswith(b"\r")):
+                        self._record_frame_size(len(self._read_buffer))
+                        raise ProtocolError("app-server response frame too large")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ProtocolError("app-server response timed out")
                 if not selector.select(remaining):
                     raise ProtocolError("app-server response timed out")
-                chunk_size = min(4096, self.max_frame_bytes + 1 - len(self._read_buffer))
+                chunk_size = min(4096, self.max_frame_bytes + 2 - len(self._read_buffer))
                 try:
                     chunk = os.read(process.stdout.fileno(), chunk_size)
                 except Exception as _original_error:
@@ -782,7 +831,6 @@ class CodexSubprocessTransport:
                 request["params"] = dict(params)
             # Thread startup can exceed the normal RPC budget while the app server provisions it.
             response_timeout = 30.0 if method == "thread/start" else self.response_timeout
-            _errlog_t0 = time.monotonic()
             response_deadline = min(
                 time.monotonic() + response_timeout,
                 request_deadline,
@@ -791,12 +839,14 @@ class CodexSubprocessTransport:
                 self._retire_notifications()
                 self._notification_thread = (params or {}).get("threadId")
             self._request_written_bytes = 0
+            self._diagnostic_method = method
+            self._diagnostic_phase = "rpc_write"
             try:
                 encoded = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
                 self._write_frame(process, encoded, deadline=response_deadline)
+                self._diagnostic_phase = "rpc_read"
                 while True:
                     frame = self._read_frame(process, deadline=response_deadline)
-                    self._errlog_last_frame = frame
                     response = json.loads(frame.decode("utf-8"))
                     if not isinstance(response, Mapping):
                         raise ProtocolError("app-server response unavailable")
@@ -813,28 +863,26 @@ class CodexSubprocessTransport:
                             self._queue_notification(response)
                         continue
                     break
-            except ProtocolError as _perr:
-                _perr.accepted = method == "turn/start" and self._request_written_bytes > 0
-                try:
-                    LOGGER.warning("[errlog2 %s] Codex app-server request failed: method=%s request_id=%s detail=%s elapsed=%.3fs budget=%.3fs child_pid=%s child_exit=%s thread=%s pending_notifications=%d buffered_bytes=%d buffer_head=%r last_frame_head=%r",
-                                   _errlog_ts(), method, request_id, getattr(_perr, "detail", str(_perr)), time.monotonic() - _errlog_t0, response_deadline - _errlog_t0,
-                                   getattr(process, "pid", None), process.poll(), threading.current_thread().name, len(self._notifications), len(self._read_buffer),
-                                   _errlog_snippet(self._read_buffer), _errlog_snippet(getattr(self, "_errlog_last_frame", b"")))
-                except Exception:
-                    pass
+            except ProtocolError as error:
+                error.accepted = method == "turn/start" and self._request_written_bytes > 0
+                self._record_failure(error)
                 self._close_process(deadline=response_deadline)
                 raise
-            except Exception as _original_error:
-                LOGGER.warning("[errlog2 %s] method=%s request_id=%s child_pid=%s frame_head=%r", _errlog_ts(), method, request_id, getattr(process, "pid", None), _errlog_snippet(getattr(self, "_errlog_last_frame", b"")))
-                LOGGER.warning("[errlog2 %s] Codex provider error wrapped as ProtocolError(%s): original_type=%s error=%s", _errlog_ts(), "app-server response malformed", type(_original_error).__name__, _redact_error_message(_original_error))
+            except CodexProviderError as error:
+                self._record_failure(error)
                 self._close_process(deadline=response_deadline)
-                raise ProtocolError("app-server response malformed") from None
+                raise
+            except Exception:
+                error = ProtocolError("app-server response malformed", accepted=method == "turn/start" and self._request_written_bytes > 0)
+                self._record_failure(error)
+                self._close_process(deadline=response_deadline)
+                raise error from None
             response_id = response.get("id")
             if type(response_id) is not int or response_id != request_id or response_id <= self._last_response_id:
-                LOGGER.warning("[errlog2 %s] Codex app-server response id mismatch: method=%s expected=%s got=%r last=%s child_pid=%s thread=%s frame_head=%r",
-                               _errlog_ts(), method, request_id, response_id, self._last_response_id, getattr(process, "pid", None), threading.current_thread().name, _errlog_snippet(frame))
+                error = ProtocolError("app-server response id mismatch", accepted=method == "turn/start")
+                self._record_failure(error)
                 self._close_process(deadline=response_deadline)
-                raise ProtocolError("app-server response id mismatch")
+                raise error
             self._last_response_id = response_id
             # Accept both the compact adapter shape and JSON-RPC's
             # {"id": n, "result": {...}} envelope.
@@ -935,9 +983,16 @@ class CodexSubprocessTransport:
         with _lock_until(self._lock, deadline):
             self._notification_thread = thread_id
             self._notification_turn = turn_id
+            self._diagnostic_method = "turn/events"
+            self._diagnostic_phase = "generation"
             process = self._ensure_process()
             try:
                 while True:
+                    if time.monotonic() >= deadline:
+                        error = ProtocolError("app-server response timed out", accepted=True)
+                        self._record_failure(error)
+                        self._close_process(deadline=deadline)
+                        raise error
                     if self._notifications:
                         message = self._notifications.popleft()
                         self._notification_bytes = max(0, self._notification_bytes - self._notification_size(message))
@@ -945,7 +1000,9 @@ class CodexSubprocessTransport:
                         try:
                             frame = self._read_frame(process, deadline=deadline)
                             message = json.loads(frame.decode("utf-8"))
-                        except ProtocolError:
+                        except ProtocolError as error:
+                            error.accepted = True
+                            self._record_failure(error)
                             self._close_process(deadline=deadline)
                             raise
                         except Exception:
@@ -1152,6 +1209,7 @@ class _StreamingResponse:
         self._events_closed = False
         self._release_turn = release_turn
         self._turn_released = False
+        self._diagnostics: dict[str, Any] | None = None
 
     def _close_events_once(self) -> None:
         if self._events_closed:
@@ -1171,8 +1229,13 @@ class _StreamingResponse:
         if self._turn_released:
             return
         self._turn_released = True
+        self._diagnostics = {**self.adapter.diagnostic_fields(), "accepted": True, "output_seen": self._output_seen}
         if callable(self._release_turn):
             self._release_turn()
+
+    @property
+    def diagnostics(self) -> dict[str, Any]:
+        return dict(self._diagnostics) if self._diagnostics is not None else self.adapter.diagnostic_fields()
 
     def __iter__(self) -> "_StreamingResponse":
         return self
@@ -1230,8 +1293,14 @@ class _StreamingResponse:
                     self._release_once()
                     if self._output_seen:
                         if not isinstance(failure, AuthenticationProviderFailure):
-                            raise AmbiguousProviderFailure()
+                            ambiguous = AmbiguousProviderFailure()
+                            ambiguous.structured_code = failure.structured_code
+                            ambiguous.output_seen = True
+                            self.adapter._record_failure(ambiguous)
+                            raise ambiguous
                         failure.accepted = True
+                    failure.output_seen = self._output_seen
+                    self.adapter._record_failure(failure)
                     raise failure
                 if self._is_terminal(event):
                     self._close_events_once()
@@ -1276,13 +1345,17 @@ class _StreamingResponse:
             self._close_events_once()
             self._release_once()
             raise
-        except Exception as _original_error:
-            LOGGER.warning("[errlog2 %s] Codex provider error wrapped as AmbiguousProviderFailure(%s): original_type=%s error=%s", _errlog_ts(), "ambiguous provider failure", type(_original_error).__name__, _redact_error_message(_original_error))
+        except Exception as error:
+            failure = AmbiguousProviderFailure()
+            failure.structured_code = getattr(error, "structured_code", "unknown")
+            failure.diagnostics = getattr(error, "diagnostics", {})
+            failure.output_seen = self._output_seen
+            self.adapter._record_failure(failure)
             self._closed = True
             self._close_events_once()
             self._cancel_once()
             self._release_once()
-            raise AmbiguousProviderFailure() from None
+            raise failure from None
 
     def close(self) -> None:
         if self._closed and (self._terminal or self._cancelled):
@@ -1347,6 +1420,18 @@ class CodexProviderAdapter:
         self._turn_deadline: float | None = None
         self._reasoning_efforts_by_model: dict[str, frozenset[str]] = {}
         self._client_tools: list[dict[str, Any]] = []
+        self._diagnostic_context: dict[str, Any] = {}
+
+    def diagnostic_fields(self) -> dict[str, Any]:
+        reader = getattr(self.transport, "diagnostic_fields", None)
+        return reader() if callable(reader) else dict(self._diagnostic_context)
+
+    def _record_failure(self, error: CodexProviderError, *, method: str = "turn/events", phase: str = "generation") -> None:
+        # Keep measurements captured before transport cleanup, where available.
+        error.diagnostics = {**self.diagnostic_fields(), "method": method, "phase": phase,
+                             **error.diagnostics, "structured_code": error.structured_code,
+                             "accepted": error.accepted, "output_seen": error.output_seen}
+        LOGGER.warning("codex_provider_failure %s", json.dumps(error.diagnostics, sort_keys=True))
 
     def __repr__(self) -> str:
         return "CodexProviderAdapter(provider_kind='codex_app_server')"
@@ -1434,7 +1519,8 @@ class CodexProviderAdapter:
                 ):
                     raise ProtocolError("provider deadline unavailable")
                 response = sender(method, payload, deadline=deadline)
-        except CodexProviderError:
+        except CodexProviderError as error:
+            self._record_failure(error, method=method, phase="rpc_error")
             if self._initialized:
                 self._close_transport(reset_initialization=True, deadline=deadline)
             raise
@@ -1449,10 +1535,10 @@ class CodexProviderAdapter:
             error = response.get("error")
             if _is_not_initialized_error(error):
                 raise _NotInitializedFailure("provider operation failed")
-            failure = _classify_structured_failure(error)
-            if failure is not None:
-                raise failure
-            raise CodexProviderError("provider operation failed")
+            failure = _classify_structured_failure(error) or CodexProviderError("provider operation failed")
+            failure.structured_code = _structured_code(error)
+            self._record_failure(failure, method=method, phase="rpc_error")
+            raise failure
         return response
 
     def _notify(
@@ -1785,6 +1871,14 @@ class CodexProviderAdapter:
             "input": self._official_input(request),
             "environments": [],
         }
+        limit = getattr(self.transport, "max_frame_bytes", None)
+        if limit is not None:
+            # Codex echoes this input as a userMessage. Count JSON escaping,
+            # including nested tool histories, plus thread/envelope overhead.
+            encoded_input = json.dumps(params["input"], separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            overhead = len(json.dumps(thread_id).encode("utf-8")) + CodexSubprocessTransport.FRAME_ENVELOPE_RESERVE
+            if len(encoded_input) + overhead > limit:
+                raise InputFrameTooLarge()
         if reasoning_effort is not None:
             # Official app-server v2 names the turn override `effort`.
             params["effort"] = reasoning_effort
@@ -1924,7 +2018,7 @@ class CodexProviderAdapter:
             return events
         iterator = getattr(self.transport, "iter_turn_events", None)
         if not callable(iterator):
-            raise ProtocolError("app-server notification stream unavailable")
+            raise ProtocolError("app-server notification stream unavailable", accepted=True)
         if self._turn_deadline is not None:
             return iterator(thread_id, turn_id, deadline=self._turn_deadline)
         return iterator(thread_id, turn_id)
@@ -1939,6 +2033,13 @@ class CodexProviderAdapter:
             raise UnsupportedCapability() from None
         if not self._active_turn_lock.acquire(blocking=False):
             raise CodexProviderError("provider operation failed")
+        trace_id = _diagnostic_token(request.get("_citadel_trace_id"), 128)
+        account_hash = request.get("_citadel_account_hash", "unknown")
+        account_hash = account_hash if isinstance(account_hash, str) and re.fullmatch(r"h:[0-9a-f]{16}", account_hash) else "unknown"
+        self._diagnostic_context = {"trace_id": trace_id, "account_hash": account_hash}
+        configure = getattr(self.transport, "set_diagnostic_context", None)
+        if callable(configure):
+            configure(trace_id, account_hash)
         budget = getattr(self.transport, "turn_timeout", None)
         self._turn_deadline = time.monotonic() + budget if budget is not None else None
         model = request.get("model", "")
@@ -1955,7 +2056,7 @@ class CodexProviderAdapter:
         turn_id = turn_record.get("id") if isinstance(turn_record, Mapping) else turn.get("id")
         if not isinstance(turn_id, str) or not turn_id:
             self._release_turn()
-            raise ProtocolError("turn identifier unavailable")
+            raise ProtocolError("turn identifier unavailable", accepted=True)
         try:
             events = self._official_turn_events(turn, thread_id, turn_id)
         except Exception:
@@ -1964,7 +2065,9 @@ class CodexProviderAdapter:
         if stream:
             return self._stream_response(events, model=model, thread_id=thread_id, turn_id=turn_id, release_turn=self._release_turn)
         try:
-            return self._buffer_response(events, model=model, thread_id=thread_id, turn_id=turn_id)
+            response = self._buffer_response(events, model=model, thread_id=thread_id, turn_id=turn_id)
+            response["_citadel_diagnostics"] = {**self.diagnostic_fields(), "accepted": True, "output_seen": bool(response["choices"][0]["message"].get("content") or response["choices"][0]["message"].get("tool_calls")), "phase": "completed"}
+            return response
         finally:
             self._release_turn()
 
@@ -2066,7 +2169,10 @@ class CodexProviderAdapter:
                     if failure is not None:
                         if content:
                             if not isinstance(failure, AuthenticationProviderFailure):
-                                raise AmbiguousProviderFailure()
+                                ambiguous = AmbiguousProviderFailure()
+                                ambiguous.structured_code = failure.structured_code
+                                ambiguous.output_seen = True
+                                raise ambiguous
                             failure.accepted = True
                         raise failure
                     params = _nested_params(event)
@@ -2080,6 +2186,8 @@ class CodexProviderAdapter:
                 if delta:
                     content.append(delta)
         except CodexProviderError as error:
+            error.output_seen = bool(content)
+            self._record_failure(error)
             self._cancel_turn_safely(thread_id, turn_id)
             if isinstance(error, ToolExecutionError):
                 self._close_transport()

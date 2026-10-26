@@ -112,6 +112,10 @@ class _LeasedStream:
                 self.close()
                 raise
 
+    @property
+    def diagnostics(self) -> dict[str, Any]:
+        return getattr(self._stream, "diagnostics", {})
+
     def close(self, result: Any = None) -> None:
         if self._closed:
             return
@@ -157,10 +161,14 @@ class PooledCodexAdapter:
         profile: AccountProfile,
         *,
         deadline: float | None = None,
+        trace_id: str = "unknown",
     ) -> dict[str, Any] | None:
         resource = self.resources.get(profile.profile_id)
         if resource is None:
             return {"state": AccountState.UNAVAILABLE}
+        configure = getattr(getattr(resource, "transport", None), "set_diagnostic_context", None)
+        if callable(configure):
+            configure(trace_id, profile.account_hash)
         try:
             snapshot = getattr(resource.adapter, "read_profile_metadata", None)
             if callable(snapshot):
@@ -190,7 +198,7 @@ class PooledCodexAdapter:
         )
         return {"state": AccountState.RATE_LIMITED if quota.limited else AccountState.HEALTHY, "entitled_models": entitled, "quota": quota}
 
-    def _initial_refresh(self, deadline: float) -> Callable[[AccountProfile], dict[str, Any] | None]:
+    def _initial_refresh(self, deadline: float, trace_id: str = "unknown") -> Callable[[AccountProfile], dict[str, Any] | None]:
         def refresh(profile: AccountProfile) -> dict[str, Any] | None:
             if time.monotonic() >= deadline:
                 return None
@@ -201,24 +209,25 @@ class PooledCodexAdapter:
             resource = self.resources.get(profile.profile_id)
             snapshot = getattr(resource.adapter, "read_profile_metadata", None) if resource is not None else None
             if callable(snapshot) and self._accepts_keyword(snapshot, "deadline"):
-                result = self._refresh(profile, deadline=slice_deadline)
+                result = self._refresh(profile, deadline=slice_deadline, trace_id=trace_id)
             else:
                 # Preserve the original injected-adapter behavior for legacy
                 # metadata methods and snapshots without a deadline keyword.
-                result = self._refresh(profile)
+                result = self._refresh(profile, trace_id=trace_id)
             if time.monotonic() >= deadline:
                 return None
             return result
 
         return refresh
 
-    def _admission_refresh(self, deadline: float) -> Callable[[AccountProfile], dict[str, Any] | None]:
+    def _admission_refresh(self, deadline: float, trace_id: str = "unknown") -> Callable[[AccountProfile], dict[str, Any] | None]:
         def refresh(profile: AccountProfile) -> dict[str, Any] | None:
             if time.monotonic() >= deadline:
                 return None
             return self._refresh(
                 profile,
                 deadline=min(deadline, time.monotonic() + self.METADATA_SLICE_SECONDS),
+                trace_id=trace_id,
             )
 
         return refresh
@@ -264,14 +273,14 @@ class PooledCodexAdapter:
         exclude_profile_id: str | None = None,
         stream: bool = True,
     ) -> tuple[Any, Any, str]:
-        initial_refresh = self._initial_refresh(capacity_deadline)
+        initial_refresh = self._initial_refresh(capacity_deadline, trace_id)
         admission_refresh: Callable[[AccountProfile], dict[str, Any] | None] | None = None
         if any(
             self._accepts_keyword(getattr(resource.adapter, "read_profile_metadata", None), "deadline")
             for resource in self.resources.values()
             if callable(getattr(resource.adapter, "read_profile_metadata", None))
         ):
-            admission_refresh = self._admission_refresh(capacity_deadline)
+            admission_refresh = self._admission_refresh(capacity_deadline, trace_id)
         positive_deadline = self.CAPACITY_WAIT_SECONDS > 0
         for _ in range(self._selection_attempt_limit()):
             selection = self.pool.select(
@@ -329,7 +338,8 @@ class PooledCodexAdapter:
                 exclude_profile_id = selection.profile_id
                 continue
             body = dict(request)
-            body.pop("_citadel_trace_id", None)
+            body["_citadel_trace_id"] = trace_id
+            body["_citadel_account_hash"] = selection.profile.account_hash
             body["model"] = self.route.upstream_model
             try:
                 response = resource.adapter.chat_completions(body, stream=stream)

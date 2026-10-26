@@ -13,7 +13,6 @@ import hashlib
 import hmac
 import math
 import logging
-import re
 import threading
 import time
 from typing import Any, Iterator
@@ -22,30 +21,8 @@ from typing import Any, Iterator
 logger = logging.getLogger(__name__)
 
 
-_REDACT_PATTERNS = (
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"(?i)((?:api[_-]?key|token|secret|password|authorization|access_token|refresh_token|id_token)[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+"),
-    re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"),
-    re.compile(r"\b[A-Za-z0-9_-]{40,}\b"),
-)
-
-
 def _redact_error_message(error: BaseException, limit: int = 300) -> str:
-    try:
-        text = str(error)
-        _detail = getattr(error, "detail", None)
-        if isinstance(_detail, str) and _detail and _detail != text:
-            text = f"{text} detail={_detail}"
-    except Exception:
-        return "<unprintable>"
-    for pattern in _REDACT_PATTERNS:
-        if pattern.groups:
-            text = pattern.sub(lambda m: m.group(1) + "[REDACTED]", text)
-        else:
-            text = pattern.sub("[REDACTED]", text)
-    text = text.replace("\n", " ").replace("\r", " ")
-    return text[:limit] + ("..." if len(text) > limit else "")
+    return type(error).__name__[:64]
 
 
 class AccountState(str, Enum):

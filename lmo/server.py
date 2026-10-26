@@ -1013,7 +1013,7 @@ def _classify_upstream_exception(
     """
     # urllib wraps the underlying socket error; socket.timeout is a builtin
     # TimeoutError on 3.10+, so we test for the bases explicitly.
-    from .codex_provider import CodexProviderError, AuthenticationProviderFailure, UnsupportedCapability
+    from .codex_provider import CodexProviderError, AuthenticationProviderFailure, InputFrameTooLarge, UnsupportedCapability
     from .codex_runtime import CodexAccountUnavailable
     if isinstance(exc, _CredentialPoolExhausted):
         wait = max(2.0, (exc.recovery_at or 0.0) - time.time())
@@ -1029,6 +1029,10 @@ def _classify_upstream_exception(
             "upstream_status": 0,
             "hint": "Codex accounts are busy; retry this model after the indicated delay" if exc.status.reason == "accounts_busy" else "No eligible Codex account is available; check account quota and authentication",
         }
+    if isinstance(exc, InputFrameTooLarge):
+        return {"status": 413, "error_type": exc.code, "retryable": False,
+                "retry_after_ms": 0, "upstream_status": 0, "accepted": False,
+                "hint": "Serialized Codex input plus echo envelope exceeds the transport frame limit; reduce the conversation size"}
     if isinstance(exc, UnsupportedCapability) and not exc.accepted:
         return {
             "status": 400, "error_type": "unsupported_capability", "retryable": False,
@@ -3016,6 +3020,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                         )
                         ok = bool(getattr(self, "_delivery_completed", False)) and not getattr(self, "_client_disconnected", False)
                     finally:
+                        trace.update(getattr(stream, "diagnostics", {}))
                         closer = getattr(stream, "close", None)
                         if callable(closer):
                             closer()
@@ -3023,6 +3028,8 @@ class LMOHandler(BaseHTTPRequestHandler):
                     response_obj = adapter.chat_completions(codex_body, stream=False)
                     if not isinstance(response_obj, dict):
                         raise RuntimeError("codex_response_malformed")
+                    diagnostics = response_obj.pop("_citadel_diagnostics", {})
+                    trace.update(diagnostics)
                     self._generation_completed = True
                     ok = True
                     trace.update({
@@ -3034,7 +3041,8 @@ class LMOHandler(BaseHTTPRequestHandler):
                         self,
                         200,
                         response_obj,
-                        headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+                        headers={"X-Citadel-Trace-Id": trace["trace_id"],
+                                 "X-Citadel-Codex-Frame-Bytes": str(diagnostics.get("frame_bytes", 0))},
                     )
                     self._delivery_completed = not getattr(self, "_client_disconnected", False)
             elif inbound == "anthropic":
@@ -3531,6 +3539,7 @@ class LMOHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
                 self._client_disconnected = True
+            trace.update(getattr(exc, "diagnostics", {}))
             classification = _classify_upstream_exception(exc, default_timeout=self.server.proxy_timeout)
             error = f"{classification['error_type']}:{type(exc).__name__}: {exc}"[:1000]
             trace.update({"status": int(classification["status"]), "error_type": classification["error_type"]})
@@ -3554,6 +3563,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     "delivery_completed": bool(getattr(self, "_delivery_completed", False)) and not getattr(self, "_client_disconnected", False),
                     "client_disconnected": bool(getattr(self, "_client_disconnected", False)),
                     "response_committed": bool(getattr(self, "_headers_committed", False)),
+                    "http_status": 200 if trace.get("stream") and getattr(self, "_headers_committed", False) else trace.get("status"),
                     # A successful socket write is not an application-level acknowledgement.
                     "delivery_acknowledged": False,
                 })
