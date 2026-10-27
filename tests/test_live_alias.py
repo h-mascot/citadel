@@ -50,36 +50,123 @@ class LiveAliasTests(unittest.TestCase):
             self.assertEqual(alias.live_discovery_stale_seconds, 120.0)
             self.assertEqual(alias.discovery_retries, 1)
 
-    def test_stale_route_served_when_probe_fails_within_window(self):
-        import dataclasses
+    def test_refused_connection_invalidates_saved_route(self):
+        from lmo import live_alias as live
         with self.fleet() as (servers, config, store, proxy):
-            alias_obj = config.model_aliases["citadel/dgx"]
-            self.assertIsNotNone(self.discover(config)[0])
-            # Lane stops answering entirely (connection refused) while a
-            # recent good route exists: stale-while-revalidate serves it.
+            alias = replace(config.model_aliases["citadel/dgx"], live_discovery_stale_seconds=60)
+            self.assertIsNotNone(discover_live_alias(alias, config, AuthCache())[0])
             servers[0].shutdown()
             servers[0].server_close()
-            stale = dataclasses.replace(alias_obj, live_discovery_stale_seconds=60.0)
-            record, resolved = discover_live_alias(stale, config, AuthCache())
-            self.assertIsNotNone(record)
-            self.assertIn(resolved.target, ("lane0/ablit", "lane1/ablit"))
-            # Backoff: the immediate retry after a failure also serves stale
-            # without re-probing the dead lane.
-            record2, resolved2 = discover_live_alias(stale, config, AuthCache())
-            self.assertIsNotNone(record2)
-
-    def test_stale_route_expires_and_fails_closed(self):
-        import dataclasses
-        with self.fleet() as (servers, config, store, proxy):
-            alias_obj = config.model_aliases["citadel/dgx"]
-            self.assertIsNotNone(self.discover(config)[0])
-            servers[0].shutdown()
-            servers[0].server_close()
-            # Zero stale window (default): dead lane fails closed at once.
-            fresh = dataclasses.replace(alias_obj, live_discovery_stale_seconds=0.0)
-            record, resolved = discover_live_alias(fresh, config, AuthCache())
+            record, resolved = discover_live_alias(alias, config, AuthCache())
             self.assertIsNone(record)
             self.assertEqual(resolved.target, "live:unavailable")
+            self.assertNotIn((id(config), alias.id), live._DISCOVERY_LASTGOOD)
+
+    def test_timeout_fallback_releases_all_concurrent_callers(self):
+        import time
+        from unittest.mock import patch
+        from lmo import live_alias as live
+        with self.fleet() as (servers, config, store, proxy):
+            alias = replace(config.model_aliases["citadel/dgx"], live_discovery_stale_seconds=60)
+            expected = discover_live_alias(alias, config, AuthCache())
+            started, release = threading.Event(), threading.Event()
+            results, errors = [], []
+            def slow_round(*args):
+                started.set()
+                self.assertTrue(release.wait(2))
+                raise live._DiscoveryTimeout()
+            def call():
+                try:
+                    results.append(discover_live_alias(alias, config, AuthCache()))
+                except BaseException as exc:
+                    errors.append(exc)
+            with patch.object(live, "_run_discovery", side_effect=slow_round) as probe:
+                threads = [threading.Thread(target=call, daemon=True) for _ in range(6)]
+                threads[0].start()
+                self.assertTrue(started.wait(2))
+                for thread in threads[1:]:
+                    thread.start()
+                time.sleep(0.05)
+                release.set()
+                for thread in threads:
+                    thread.join(2)
+                self.assertFalse(any(t.is_alive() for t in threads), "discovery waiters stranded")
+                self.assertFalse(errors, errors)
+                self.assertEqual(results, [expected] * 6)
+                # A backoff return also completes its single-flight round.
+                self.assertEqual(discover_live_alias(alias, config, AuthCache()), expected)
+                self.assertEqual(probe.call_count, 1)
+
+    def test_saved_route_expires_during_probe_and_stays_expired(self):
+        from unittest.mock import patch
+        from lmo import live_alias as live
+        with self.fleet() as (servers, config, store, proxy):
+            alias = replace(config.model_aliases["citadel/dgx"], live_discovery_stale_seconds=30)
+            self.assertIsNotNone(discover_live_alias(alias, config, AuthCache())[0])
+            key = (id(config), alias.id)
+            def expire(*args):
+                timestamp, record, resolved = live._DISCOVERY_LASTGOOD[key]
+                live._DISCOVERY_LASTGOOD[key] = (timestamp - 31, record, resolved)
+                raise live._DiscoveryTimeout()
+            with patch.object(live, "_run_discovery", side_effect=expire):
+                for _ in range(2):
+                    record, resolved = discover_live_alias(alias, config, AuthCache())
+                    self.assertIsNone(record)
+                    self.assertEqual(resolved.target, "live:unavailable")
+
+    def test_positive_rejections_clear_saved_route_even_with_fallback(self):
+        from lmo import live_alias as live
+        from unittest.mock import patch
+        cases = [
+            {"models": []},
+            {"models": ["ablit", "other"]},
+            {"models_status": 503},
+            {"listing": {"invalid": []}},
+            {"health": {"status": "ok", "warming": True}},
+            {"health": {"status": "ok", "model": "wrong"}},
+            {"health_status": 503},
+        ]
+        with self.fleet() as (servers, config, store, proxy):
+            alias = replace(config.model_aliases["citadel/dgx"], live_discovery_stale_seconds=60)
+            for state in cases:
+                with self.subTest(state=state):
+                    servers[0].state = {"models": ["ablit"]}
+                    self.assertIsNotNone(discover_live_alias(alias, config, AuthCache())[0])
+                    servers[0].state = {"models": ["ablit"], **state}
+                    self.assertIsNone(discover_live_alias(alias, config, AuthCache())[0])
+                    self.assertNotIn((id(config), alias.id), live._DISCOVERY_LASTGOOD)
+                    # A later timeout must not resurrect the rejected model.
+                    with patch.object(live, "_run_discovery", side_effect=live._DiscoveryTimeout):
+                        self.assertIsNone(discover_live_alias(alias, config, AuthCache())[0])
+
+    def test_timeout_retry_is_bounded_and_recovery_is_fresh(self):
+        from unittest.mock import patch
+        from lmo import live_alias as live
+        with self.fleet() as (servers, config, store, proxy):
+            alias = replace(config.model_aliases["citadel/dgx"], discovery_retries=1)
+            expected = live._run_discovery(alias, config, AuthCache(), 2)
+            with patch.object(live, "_run_discovery", side_effect=[live._DiscoveryTimeout(), expected]) as probe:
+                self.assertEqual(discover_live_alias(alias, config, AuthCache()), expected)
+                self.assertEqual(probe.call_count, 2)
+            with patch.object(live, "_run_discovery", side_effect=live._DiscoveryTimeout) as probe:
+                self.assertIsNone(discover_live_alias(alias, config, AuthCache())[0])
+                self.assertEqual(probe.call_count, 2)
+            servers[0].state["models"] = ["replacement"]
+            record, resolved = discover_live_alias(alias, config, AuthCache())
+            self.assertEqual(resolved.target, "lane0/replacement")
+
+    def test_timeouts_classified_at_both_probe_stages(self):
+        from unittest.mock import patch
+        from lmo import live_alias as live
+        with self.fleet() as (servers, config, store, proxy):
+            endpoint = config.endpoints[0]
+            for responses in [
+                [TimeoutError()],
+                [{"data": [{"id": "ablit"}]}, urllib.error.URLError(TimeoutError())],
+            ]:
+                with patch.object(live, "_read", side_effect=responses):
+                    with self.assertRaises(live._DiscoveryTimeout):
+                        live._probe(endpoint, AuthCache(), 0.05)
 
     @contextmanager
     def fleet(self):

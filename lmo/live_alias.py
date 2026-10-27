@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 import json
 import http.client
 import socket
@@ -14,24 +14,32 @@ import urllib.request
 from .catalog import _record
 from .config import Policy
 
-# Single-flight discovery (2026-10-27): concurrent requests resolving the same
-# live alias previously each ran their own /models + /health probe round over
-# the lane transport (an SSH port forward for the DGX lanes). Under queue
-# pressure every caller re-probed simultaneously, multiplying tunnel latency
-# past the per-probe deadline and failing the whole route closed. Callers now
-# join the in-flight round for the same alias id and share its result.
+# State is scoped to a configuration and alias, so another server/configuration
+# cannot reuse a route or in-flight probe from this one.
 _DISCOVERY_LOCK = threading.Lock()
 _DISCOVERY_INFLIGHT: dict = {}
-# Stale-while-revalidate (2026-10-27): a saturated inference node can make
-# /models + /health slower than any sane per-probe deadline, which used to
-# convert a merely busy lane into "route unavailable". A route discovered
-# within the configured stale window is served while probes fail; the route
-# still fails closed once the window lapses or the backend answers clearly
-# (ambiguous listings, allowlist violations and health disagreements keep
-# failing immediately).
 _DISCOVERY_LASTGOOD: dict = {}
 _DISCOVERY_LASTFAIL: dict = {}
 _STALE_RETRY_BACKOFF = 5.0
+
+
+@dataclass
+class _DiscoveryRound:
+    done: threading.Event = field(default_factory=threading.Event)
+    result: tuple | None = None
+    error: BaseException | None = None
+    expires: float = 0.0
+
+
+class _DiscoveryTimeout(Exception):
+    """A probe deadline expired without an explicit backend rejection."""
+
+
+def _is_timeout(exc):
+    return isinstance(exc, (TimeoutError, socket.timeout)) or (
+        isinstance(exc, urllib.error.URLError)
+        and isinstance(exc.reason, (TimeoutError, socket.timeout))
+    )
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -72,8 +80,9 @@ def _probe(endpoint, auth_cache, timeout: float = 2.0):
     except urllib.error.HTTPError:
         # An HTTP error can mean a running but unready server.
         raise ValueError("live model listing unavailable")
-    except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException):
-        # Transport failed before a usable body: the lane is unavailable.
+    except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+        if _is_timeout(exc):
+            raise _DiscoveryTimeout() from exc
         return []
     data = payload.get("data")
     if not isinstance(data, list) or any(
@@ -98,10 +107,11 @@ def _probe(endpoint, auth_cache, timeout: float = 2.0):
             raise ValueError("live health unavailable") from exc
     except _LaneUnavailable:
         return []
-    except (urllib.error.URLError, TimeoutError, http.client.HTTPException):
-        # Transport failed partway through the health probe: skip the lane.
+    except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+        if _is_timeout(exc):
+            raise _DiscoveryTimeout() from exc
         return []
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise ValueError("live health unavailable") from exc
     else:
         if health.get("warming") is True or health.get("status") not in (None, "ok", "healthy"):
@@ -121,11 +131,25 @@ def _run_discovery(alias, config, auth_cache, timeout):
     endpoints = {endpoint.name: endpoint for endpoint in config.endpoints}
     selected = [endpoints[name] for name in alias.live_endpoints]
     unavailable = replace(alias, target="live:unavailable", max_concurrent_requests=1)
-    try:
-        with ThreadPoolExecutor(max_workers=len(selected)) as pool:
-            candidates = [candidate for batch in pool.map(lambda endpoint: _probe(endpoint, auth_cache, timeout), selected) for candidate in batch]
-    except (OSError, ValueError, http.client.HTTPException):
+    candidates, timed_out, rejected = [], False, False
+    with ThreadPoolExecutor(max_workers=len(selected)) as pool:
+        futures = [pool.submit(_probe, endpoint, auth_cache, timeout) for endpoint in selected]
+        for future in futures:
+            try:
+                candidates.extend(future.result())
+            except _DiscoveryTimeout:
+                timed_out = True
+            except (OSError, ValueError, http.client.HTTPException):
+                rejected = True
+    # A positive rejection always wins over a timeout on another lane.
+    if rejected:
         return None, unavailable
+    if len(candidates) > 1 or any(candidate[1] is None for candidate in candidates):
+        return None, replace(unavailable, target="live:ambiguous")
+    if timed_out:
+        # A lane may have switched while another lane timed out. Never reuse
+        # its previous model if discovery has supplied contrary evidence.
+        raise _DiscoveryTimeout()
     if len(candidates) != 1 or candidates[0][1] is None:
         return None, replace(unavailable, target="live:ambiguous" if candidates else "live:unavailable")
     endpoint, model, capacity, source = candidates[0]
@@ -137,24 +161,15 @@ def _run_discovery(alias, config, auth_cache, timeout):
     return record, replace(alias, target=record["id"], max_concurrent_requests=limit)
 
 
-def _evict_shared(alias_id):
-    with _DISCOVERY_LOCK:
-        entry = _DISCOVERY_INFLIGHT.get(alias_id)
-        if entry is not None and isinstance(entry[1], tuple) and entry[1][0] == "_shared_result":
-            _DISCOVERY_INFLIGHT.pop(alias_id, None)
-
 
 def _stale_route(alias, config):
     window = alias.live_discovery_stale_seconds
     if window is None:
-        window = getattr(config, "live_discovery_stale_seconds", 0.0)
-    window = float(window)
-    if window <= 0:
-        return 0.0, None
+        window = config.live_discovery_stale_seconds
+    window = max(0.0, float(window))
     with _DISCOVERY_LOCK:
-        lastgood = _DISCOVERY_LASTGOOD.get(alias.id)
-        lastfail = _DISCOVERY_LASTFAIL.get(alias.id)
-    if lastgood is None or time.time() - lastgood[0] > window:
+        lastgood = _DISCOVERY_LASTGOOD.get((id(config), alias.id))
+    if window <= 0 or lastgood is None or time.monotonic() - lastgood[0] >= window:
         return window, None
     return window, lastgood
 
@@ -162,90 +177,67 @@ def _stale_route(alias, config):
 def discover_live_alias(alias, config, auth_cache):
     timeout = alias.live_discovery_timeout_seconds
     if timeout is None:
-        timeout = getattr(config, "live_discovery_timeout_seconds", 2.0)
+        timeout = config.live_discovery_timeout_seconds
     timeout = max(0.05, float(timeout))
-
-    stale_window, stale = _stale_route(alias, config)
-    if stale is not None:
-        # A recent route exists. Skip re-probing for a short backoff after the
-        # last failure so a degraded-but-alive lane is not hammered (each miss
-        # costs the full discovery deadline in request latency).
-        with _DISCOVERY_LOCK:
-            lastfail = _DISCOVERY_LASTFAIL.get(alias.id)
-        if lastfail is not None and time.time() - lastfail < min(_STALE_RETRY_BACKOFF, stale_window):
-            return stale[1], stale[2]
-
+    cache = alias.live_discovery_cache_seconds
+    if cache is None:
+        cache = config.live_discovery_cache_seconds
+    cache = max(0.0, float(cache))
+    key = (id(config), alias.id)
     with _DISCOVERY_LOCK:
-        entry = _DISCOVERY_INFLIGHT.get(alias.id)
-        done = None
-        if entry is not None:
-            done = entry[0]
-            shared = entry[1]
-        else:
-            shared = None
-    if done is not None:
-        # Either a probe round is in flight (join it) or a shared result is
-        # still inside its cache window (reuse it verbatim).
-        if isinstance(shared, tuple) and shared[0] == "_shared_result":
-            return shared[1], shared[2]
-        done.wait()
-
-    with _DISCOVERY_LOCK:
-        entry = _DISCOVERY_INFLIGHT.get(alias.id)
-        if entry is not None:
-            done = entry[0]
-            shared = entry[1]
-        else:
-            done = threading.Event()
-            _DISCOVERY_INFLIGHT[alias.id] = (done, None)
-            leader = True
+        entry = _DISCOVERY_INFLIGHT.get(key)
+        if entry is not None and entry.done.is_set() and time.monotonic() >= entry.expires:
+            _DISCOVERY_INFLIGHT.pop(key)
+            entry = None
         leader = entry is None
+        if leader:
+            entry = _DiscoveryRound()
+            _DISCOVERY_INFLIGHT[key] = entry
     if not leader:
-        done.wait()
-        with _DISCOVERY_LOCK:
-            entry = _DISCOVERY_INFLIGHT.get(alias.id)
-        if entry is not None and isinstance(entry[1], tuple) and entry[1][0] == "_shared_result":
-            shared = entry[1]
-            return shared[1], shared[2]
-        return _run_discovery(alias, config, auth_cache, timeout)
+        entry.done.wait()
+        if entry.error is not None:
+            raise entry.error
+        return entry.result
 
     try:
-        attempts = 1 + max(0, int(getattr(alias, "discovery_retries", 0) or 0))
-        record, resolved = None, None
-        for _attempt in range(attempts):
-            record, resolved = _run_discovery(alias, config, auth_cache, timeout)
-            if record is not None:
-                break
-        now = time.time()
+        window, stale = _stale_route(alias, config)
         with _DISCOVERY_LOCK:
-            if record is not None:
-                _DISCOVERY_LASTGOOD[alias.id] = (now, record, resolved)
-                _DISCOVERY_LASTFAIL.pop(alias.id, None)
-            else:
-                _DISCOVERY_LASTFAIL[alias.id] = now
-        if record is None and stale is not None:
-            # Probe round failed while a fresh-enough route exists: serve it
-            # instead of failing closed. Model switches are still caught on
-            # the next successful probe round (backoff-bounded).
-            return stale[1], stale[2]
-        window = alias.live_discovery_cache_seconds
-        if window is None:
-            window = getattr(config, "live_discovery_cache_seconds", 0.0)
-        window = float(window)
-        if window > 0 and record is not None:
-            _DISCOVERY_INFLIGHT[alias.id] = (done, ("_shared_result", record, resolved))
-            done.set()
-            timer = threading.Timer(window, _evict_shared, args=(alias.id,))
-            timer.daemon = True
-            timer.start()
+            lastfail = _DISCOVERY_LASTFAIL.get(key)
+        if stale is not None and lastfail is not None and time.monotonic() - lastfail < min(_STALE_RETRY_BACKOFF, window):
+            result = stale[1], stale[2]
         else:
-            _DISCOVERY_INFLIGHT.pop(alias.id, None)
-            done.set()
-        return record, resolved
-    except BaseException:
+            result = None
+            for attempt in range(1 + alias.discovery_retries):
+                try:
+                    result = _run_discovery(alias, config, auth_cache, timeout)
+                except _DiscoveryTimeout:
+                    # Recheck age after waiting: a route can expire during a probe.
+                    window, stale = _stale_route(alias, config)
+                    with _DISCOVERY_LOCK:
+                        _DISCOVERY_LASTFAIL[key] = time.monotonic()
+                    if stale is not None:
+                        result = stale[1], stale[2]
+                        break
+                    if attempt < alias.discovery_retries:
+                        continue
+                    result = None, replace(alias, target="live:unavailable", max_concurrent_requests=1)
+                else:
+                    with _DISCOVERY_LOCK:
+                        _DISCOVERY_LASTFAIL.pop(key, None)
+                        if result[0] is None:
+                            _DISCOVERY_LASTGOOD.pop(key, None)
+                        else:
+                            _DISCOVERY_LASTGOOD[key] = (time.monotonic(), *result)
+                break
         with _DISCOVERY_LOCK:
-            entry = _DISCOVERY_INFLIGHT.get(alias.id)
-            if entry is not None and entry[0] is done:
-                _DISCOVERY_INFLIGHT.pop(alias.id, None)
-                done.set()
+            entry.result = result
+            entry.expires = time.monotonic() + (cache if result[0] is not None else 0.0)
+        return result
+    except BaseException as exc:
+        with _DISCOVERY_LOCK:
+            entry.error = exc
         raise
+    finally:
+        # Followers retain this round even if a new caller starts another one.
+        # Release them on success, timeout fallback, rejection and exceptions.
+        entry.done.set()
