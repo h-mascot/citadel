@@ -210,7 +210,12 @@ def discover_live_alias(alias, config, auth_cache):
         return _run_discovery(alias, config, auth_cache, timeout)
 
     try:
-        record, resolved = _run_discovery(alias, config, auth_cache, timeout)
+        attempts = 1 + max(0, int(getattr(alias, "discovery_retries", 0) or 0))
+        record, resolved = None, None
+        for _attempt in range(attempts):
+            record, resolved = _run_discovery(alias, config, auth_cache, timeout)
+            if record is not None:
+                break
         now = time.time()
         with _DISCOVERY_LOCK:
             if record is not None:

@@ -26,6 +26,30 @@ class LiveAliasTests(unittest.TestCase):
             _live_alias._DISCOVERY_LASTGOOD.clear()
             _live_alias._DISCOVERY_LASTFAIL.clear()
 
+    def test_staged_discovery_knob_names_load_and_translate(self):
+        # The operator-staged runtime config spells the knobs
+        # discovery_timeout_seconds / discovery_fallback_seconds / discovery_retries
+        # directly on the alias; the parser must absorb them without error.
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            config_path.write_text(json.dumps({
+                "state_path": str(Path(directory) / "state.sqlite"),
+                "endpoints": [{"name": "lane0", "base_url": "http://127.0.0.1:9/v1", "enabled": True}],
+                "model_aliases": {"citadel/staged": {
+                    "target": "live:unavailable",
+                    "live_endpoints": ["lane0"],
+                    "fail_closed": True,
+                    "discovery_timeout_seconds": 5,
+                    "discovery_fallback_seconds": 120,
+                    "discovery_retries": 1,
+                }},
+            }))
+            cfg = load_config(config_path)
+            alias = cfg.model_aliases["citadel/staged"]
+            self.assertEqual(alias.live_discovery_timeout_seconds, 5.0)
+            self.assertEqual(alias.live_discovery_stale_seconds, 120.0)
+            self.assertEqual(alias.discovery_retries, 1)
+
     def test_stale_route_served_when_probe_fails_within_window(self):
         import dataclasses
         with self.fleet() as (servers, config, store, proxy):

@@ -280,6 +280,9 @@ class ModelAlias:
     live_discovery_timeout_seconds: float | None = None
     live_discovery_cache_seconds: float | None = None
     live_discovery_stale_seconds: float | None = None
+    # Operator-staged spelling: extra probe attempts per discovery round when
+    # no fresh route exists to fall back on.
+    discovery_retries: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.live_endpoints, list) or any(
@@ -290,6 +293,8 @@ class ModelAlias:
             raise ValueError("live_endpoints must contain at most eight unique names")
         if self.live_endpoints and (not self.fail_closed or self.failover is not None):
             raise ValueError("live aliases require fail_closed and no failover")
+        if self.discovery_retries < 0 or self.discovery_retries > 3:
+            raise ValueError("discovery_retries must be between 0 and 3")
 
 
 @dataclass(frozen=True)
@@ -1008,6 +1013,25 @@ def is_local_inference_endpoint(endpoint: EndpointConfig | None) -> bool:
     return url.scheme == "http" and url.hostname in {"127.0.0.1", "::1"} and not url.username and not url.password
 
 
+_DISCOVERY_KEY_MAP = {
+    # Operator-facing spelling staged in runtime configs (2026-10-27): keep
+    # one canonical field set internally, accept these aliases at the edge.
+    "discovery_timeout_seconds": "live_discovery_timeout_seconds",
+    "discovery_fallback_seconds": "live_discovery_stale_seconds",
+}
+
+
+def _absorb_discovery_keys(alias_values):
+    for staged, canonical in _DISCOVERY_KEY_MAP.items():
+        if staged not in alias_values:
+            continue
+        staged_value = alias_values.pop(staged)
+        canonical_value = alias_values.get(canonical)
+        if canonical_value is not None and float(canonical_value) != float(staged_value):
+            raise ValueError(f"conflicting {staged} and {canonical} for alias")
+        alias_values[canonical] = staged_value
+
+
 def _parse_aliases(raw: Any) -> dict[str, ModelAlias]:
     aliases: dict[str, ModelAlias] = {}
     for alias_id, value in (raw or {}).items():
@@ -1016,6 +1040,7 @@ def _parse_aliases(raw: Any) -> dict[str, ModelAlias]:
         elif isinstance(value, dict):
             alias_values = {k: v for k, v in value.items() if k not in {"id", "failover"}}
             failover = _parse_failover(value["failover"]) if value.get("failover") is not None else None
+            _absorb_discovery_keys(alias_values)
             alias = ModelAlias(id=alias_id, failover=failover, **alias_values)
             if failover is not None:
                 _validate_failover_candidates(alias, failover)
