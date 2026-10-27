@@ -16,7 +16,7 @@ import time
 import uuid
 
 from .codex_accounts import AccountFailure, AccountPool, AccountProfile, AccountState, ExhaustionStatus, QuotaSnapshot
-from .codex_provider import CodexProviderAdapter, CodexProviderError, CodexSubprocessTransport
+from .codex_provider import CodexProviderAdapter, CodexProviderError, CodexSubprocessTransport, codex_dispatch_snapshot
 from .codex_supervisor import CodexProfileSupervisor
 from .config import CodexProviderConfig
 
@@ -321,6 +321,14 @@ class PooledCodexAdapter:
             body = dict(request)
             body.pop("_citadel_trace_id", None)
             body["model"] = self.route.upstream_model
+            snapshot_token = codex_dispatch_snapshot.set({
+                "provider": getattr(self.route, "provider", "codex"),
+                "route_id": getattr(self.route, "id", self.route.upstream_model),
+                "model_requested": request.get("model"),
+                "model_resolved": getattr(self.route, "id", self.route.upstream_model),
+                "account_id_snapshot": selection.profile_id,
+                "principal_id_snapshot": None,
+            })
             try:
                 response = resource.adapter.chat_completions(body, stream=stream)
             except CodexProviderError as error:
@@ -333,6 +341,8 @@ class PooledCodexAdapter:
             except Exception as error:
                 lease.release(error)
                 raise
+            finally:
+                codex_dispatch_snapshot.reset(snapshot_token)
             return response, lease, selection.profile_id
         status = self.pool.exhaustion_status(self.route.upstream_model)
         raise CodexAccountUnavailable(status)

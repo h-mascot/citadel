@@ -12,6 +12,41 @@ from .catalog import ModelRecord
 from .stream_outcome_store import SCHEMA as STREAM_OUTCOME_SCHEMA, StreamOutcomeWriter, insert_summary
 
 SCHEMA = """
+create table if not exists attempt_usage_ledger (
+  request_instance_id text not null,
+  attempt_ordinal integer not null check(typeof(attempt_ordinal)='integer' and attempt_ordinal >= 1),
+  correlation_id text not null,
+  trace_id text,
+  provider text not null, route_id text not null, protocol_adapter text not null,
+  model_requested text, model_resolved text, upstream_model text,
+  account_id_snapshot text, principal_id_snapshot text,
+  attribution_status text not null check(attribution_status in ('known','local','unknown')),
+  attribution_reason text,
+  started_at_utc text not null, ended_at_utc text not null,
+  duration_ms real not null check(duration_ms >= 0),
+  http_status integer,
+  response_mode text not null check(response_mode in ('stream','nonstream','no_response')),
+  upstream_stream_outcome text check(upstream_stream_outcome in ('completed','failed','incomplete','truncated','upstream_error','client_closed')),
+  upstream_termination_reason text,
+  downstream_stream_outcome text check(downstream_stream_outcome in ('completed','client_closed','failed','incomplete')),
+  downstream_termination_reason text,
+  provider_terminal_kind text check(provider_terminal_kind in ('completed','failed','incomplete')),
+  provider_terminal_reason text,
+  observation_status text not null check(observation_status in ('complete','limited','unsupported','error')),
+  observation_reason text,
+  downstream_applicability text not null check(downstream_applicability in ('served','not_forwarded','not_applicable')),
+  input_tokens integer check(input_tokens is null or (typeof(input_tokens)='integer' and input_tokens >= 0 and input_tokens <= 9223372036854775807)),
+  output_tokens integer check(output_tokens is null or (typeof(output_tokens)='integer' and output_tokens >= 0 and output_tokens <= 9223372036854775807)),
+  usage_completeness text not null check(usage_completeness in ('final','partial','unknown')),
+  usage_provenance_json text not null, provider_usage_json text not null,
+  record_schema_version integer not null,
+  recorded_at_utc text not null,
+  primary key(request_instance_id, attempt_ordinal),
+  check(attribution_status != 'unknown' or attribution_reason is not null),
+  check(length(cast(usage_provenance_json as blob)) + length(cast(provider_usage_json as blob)) <= 16384)
+);
+create index if not exists idx_attempt_usage_correlation on attempt_usage_ledger(correlation_id);
+
 create table if not exists model_snapshots (
   model_id text primary key,
   provider text not null,
@@ -127,6 +162,11 @@ class StateStore:
         with self._lock, self.conn:
             return insert_summary(self.conn, summary, attempt_insert)
 
+    def _insert_request_stream_outcome_locked(self, summary: dict[str, Any]) -> None:
+        """G4 integration hook: persist the G3 summary inside the caller's
+        already-open attempt-ledger transaction. Never commits independently."""
+        insert_summary(self.conn, summary)
+
     def request_stream_outcomes(self, correlation_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
             sql = "SELECT * FROM request_stream_outcomes"
@@ -136,6 +176,61 @@ class StateStore:
                 params = (correlation_id,)
             sql += " ORDER BY request_instance_id, attempt_ordinal"
             return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
+    def insert_attempt_usage(self, record: dict[str, Any], *, request_summary: dict[str, Any] | None = None) -> bool:
+        """Insert an immutable attempt, optionally with a G3 summary transaction.
+
+        Summary schema is owned by G3. Its validated insert callback runs under
+        this transaction and must never commit independently.
+        """
+        from .usage_ledger import utc_now
+        import logging
+        values = dict(record)
+        if type(values.get('attempt_ordinal')) is not int:
+            raise ValueError('invalid_attempt_ordinal')
+        for field in ('input_tokens', 'output_tokens'):
+            if values.get(field) is not None and type(values[field]) is not int:
+                raise ValueError('invalid_attempt_token_value')
+        values.pop('recorded_at_utc', None)
+        values['recorded_at_utc'] = utc_now()
+        if not self._lock.acquire(timeout=0.1):
+            raise sqlite3.OperationalError('attempt_ledger_store_busy')
+        try:
+            busy_timeout = self.conn.execute('pragma busy_timeout').fetchone()[0]
+            self.conn.execute('pragma busy_timeout=100')
+            with self.conn:
+                allowed = {row['name'] for row in self.conn.execute('pragma table_info(attempt_usage_ledger)')}
+                if set(values) != allowed:
+                    raise ValueError('invalid_attempt_columns')
+                columns = list(values)
+                cursor = self.conn.execute(
+                    'insert into attempt_usage_ledger (' + ','.join(columns) + ') values (' + ','.join('?' for _ in columns) + ') on conflict (request_instance_id,attempt_ordinal) do nothing',
+                    [values[column] for column in columns],
+                )
+                if not cursor.rowcount:
+                    existing = self.conn.execute('select * from attempt_usage_ledger where request_instance_id=? and attempt_ordinal=?', (values['request_instance_id'], values['attempt_ordinal'])).fetchone()
+                    if any(existing[key] != value for key, value in values.items() if key != 'recorded_at_utc'):
+                        logging.getLogger(__name__).error('attempt_ledger_consistency_conflict')
+                        raise ValueError('attempt_ledger_consistency_conflict')
+                if request_summary is not None:
+                    callback = getattr(self, '_insert_request_stream_outcome_locked', None)
+                    if callback is None:
+                        raise ValueError('request_summary_writer_unavailable')
+                    callback(request_summary)
+                return bool(cursor.rowcount)
+        finally:
+            try:
+                if 'busy_timeout' in locals():
+                    self.conn.execute(f'pragma busy_timeout={int(busy_timeout)}')
+            finally:
+                self._lock.release()
+
+    def attempts_by_correlation_id(self, correlation_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(row) for row in self.conn.execute(
+                'select * from attempt_usage_ledger where correlation_id=? order by request_instance_id,attempt_ordinal',
+                (correlation_id,),
+            )]
 
     def close(self) -> None:
         if self._stream_outcome_writer is not None:
