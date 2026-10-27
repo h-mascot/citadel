@@ -1013,7 +1013,7 @@ def _classify_upstream_exception(
     """
     # urllib wraps the underlying socket error; socket.timeout is a builtin
     # TimeoutError on 3.10+, so we test for the bases explicitly.
-    from .codex_provider import CodexProviderError, AuthenticationProviderFailure, InputFrameTooLarge, UnsupportedCapability
+    from .codex_provider import CodexProviderError, AuthenticationProviderFailure, InputFrameTooLarge, InputTextTooLong, UnsupportedCapability
     from .codex_runtime import CodexAccountUnavailable
     if isinstance(exc, _CredentialPoolExhausted):
         wait = max(2.0, (exc.recovery_at or 0.0) - time.time())
@@ -1033,6 +1033,10 @@ def _classify_upstream_exception(
         return {"status": 413, "error_type": exc.code, "retryable": False,
                 "retry_after_ms": 0, "upstream_status": 0, "accepted": False,
                 "hint": "Serialized Codex input plus echo envelope exceeds the transport frame limit; reduce the conversation size"}
+    if isinstance(exc, InputTextTooLong):
+        return {"status": 413, "error_type": exc.code, "retryable": False,
+                "retry_after_ms": 0, "upstream_status": 0, "accepted": False,
+                "hint": f"Codex rejected the turn: total text input exceeds {exc.MAX_CHARACTERS} Unicode characters, including serialized conversation history; splitting text items does not bypass this limit"}
     if isinstance(exc, UnsupportedCapability) and not exc.accepted:
         return {
             "status": 400, "error_type": "unsupported_capability", "retryable": False,
@@ -4239,6 +4243,14 @@ class LMOHTTPServer(ThreadingHTTPServer):
             target=self._retention_loop, daemon=True
         )
         self.retention_thread.start()
+        # Lease sweeper (2026-10-27): expired active_model_requests rows
+        # leaked when clients abandoned turns (no trace completion path ran).
+        # reconcile_active_requests() existed but nothing called it. Sweep
+        # every 60s at the 900s default TTL, same daemon-thread pattern.
+        self.lease_sweeper_thread = threading.Thread(
+            target=self._lease_sweeper_loop, daemon=True
+        )
+        self.lease_sweeper_thread.start()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         """Silence tracebacks for benign client-side disconnects.
@@ -4268,6 +4280,8 @@ class LMOHTTPServer(ThreadingHTTPServer):
             self.canary_thread.join(timeout=2)
         if hasattr(self, "retention_thread") and self.retention_thread.is_alive():
             self.retention_thread.join(timeout=2)
+        if getattr(self, "lease_sweeper_thread", None) and self.lease_sweeper_thread.is_alive():
+            self.lease_sweeper_thread.join(timeout=2)
         if not self._codex_runtime_closed:
             self._codex_runtime_closed = True
             closer = getattr(self.codex_runtime, "close", None)
@@ -4294,6 +4308,20 @@ class LMOHTTPServer(ThreadingHTTPServer):
                 self.store.prune_traces(self._retention_limit)
             except Exception:  # noqa: BLE001
                 # Retention is best-effort; never crash the daemon.
+                pass
+
+    def _lease_sweeper_loop(self) -> None:
+        """Sweep expired active-request leases every 60s (2026-10-27).
+
+        Clients that abandon a turn (disconnect, crash, fallback) never
+        trigger end_request(); reconcile_active_requests() prunes rows
+        older than the TTL so one abandoned turn cannot pin a
+        concurrency slot forever.
+        """
+        while not self.stop_event.wait(60.0):
+            try:
+                self.store.reconcile_active_requests()
+            except Exception:  # noqa: BLE001
                 pass
 
     def _local_base_url(self) -> str:

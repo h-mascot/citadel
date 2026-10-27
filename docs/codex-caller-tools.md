@@ -41,6 +41,36 @@ unknown tools, native tool rejection, and unsupported-contract classification.
 runs a bounded real Astra call/result round trip, supplying only a synthetic
 receipt as the caller result. It sends no external messages or tool side effects.
 
+## Input length and frame limits
+
+Codex CLI 0.159.2 accepts at most 1,048,576 Unicode characters across all
+text items in one `turn/start`. Splitting a transcript into text items does
+not increase that budget. This counts Unicode scalar values, not UTF-8 bytes
+or displayed glyphs; serialized roles, JSON syntax, and tool history also
+consume the text budget.
+
+The exact pre-acceptance RPC `-32602` input-length rejection becomes HTTP 413
+`codex_input_too_long`, with `retryable: false`, `accepted: false`, and no
+retry delay. It does not trigger account failover or penalize account health.
+Citadel preserves the full transcript and its ordering; it does not truncate,
+split turns, move instructions, or fabricate tool results to bypass the cap.
+The CLI remains authoritative, so other compatible versions are not subject
+to a new local character ceiling.
+
+The separate 4 MiB serialized-frame guard remains unchanged. Its error is
+HTTP 413 `codex_input_too_large`. JSON escaping can exceed that budget even
+when the character count is below the CLI limit.
+
+`python3 scripts/frame-canary.py --dry-run` defaults to a 1,152 KiB UTF-8
+blob with 589,824 characters. It reports blob/message/turn character counts,
+UTF-8 bytes, conservative serialized input bytes, and both budget checks.
+`--blob-kind ascii` selects the ASCII negative control; at 1,152 KiB it exceeds
+the CLI character budget. Dry runs never claim a measured incoming frame.
+Live use requires an explicitly authorized `--url` and still requires the
+exact answer, successful terminal result, UUID trace, and measured incoming
+frame strictly between 1 MiB and 4 MiB. Estimates and subprocess acceptance
+alone are not deployed acceptance or caller delivery evidence.
+
 ## Account metadata recovery
 
 Account metadata refresh and active turns reserve the same profile exclusively.
