@@ -227,3 +227,40 @@ exited **0**, producing `93bd826`. The final receipt is committed separately
 with prefix `docs(obs-wave1-g4):`.
 `.lane/` remains untracked. No push, service restart, shared-checkout or
 production edit, dependency change, reset, stash or discard occurred.
+
+## G5 integration — non-stream delivery attribution (2026-10-27)
+
+The G4 review left a P2 open: successful Codex non-stream attempts sealed
+`served` before the JSON body reached the client, and ordinary buffered JSON
+responses had no delivery hook at all. The merged tree resolves it at the
+actual write boundary:
+
+- `_json_response(..., served=True)` marks the latest unsealed attempt served
+  only after `wfile.write`/`flush` succeed. Failed writes set
+  `_client_disconnected` and record `not_forwarded`; they never claim served.
+- Inference success-JSON sites pass `served=True`: Codex non-stream, native
+  Google `generateContent`/interactions/Veo, and the OpenAI-compatible JSON
+  branches. Admin, auth and error responses keep the default and mark nothing.
+- `_write_buffered_upstream` marks served for delivered 2xx JSON as well as
+  SSE; stream-outcome columns stay NULL for non-stream rows, preserving the
+  G4 decision that stream taxonomy is inapplicable to ordinary JSON.
+- `CodexProviderAdapter` no longer seals a successful non-stream attempt before
+  the request owner records delivery; failure paths still seal immediately as
+  `not_forwarded`.
+- `finish_pending` only backfills stream outcomes for `response_mode='stream'`,
+  so non-stream rows never inherit `client_closed`/`incomplete`.
+- New `mark_delivery_failed()` keeps failed delivery conservative.
+
+Commit `8157a84`. Verification on that commit:
+
+- focused delivery/Codex/provider matrix: **34 passed in 13.75s**
+- full obs-wave1 focused set: **197 passed in 68.35s**
+- broad regression (six baseline exclusions): **936 passed, 2 skipped,
+  6 deselected, 287 subtests passed in 248.32s** — baseline 933 plus 3 new
+  cases, zero new failures
+- `python -m py_compile lmo/*.py`, `git diff --check`: exit **0**
+
+The V05 provider matrix now asserts `downstream_applicability='served'` and a
+NULL stream outcome for all nine configured lanes (azure responses, anthropic,
+zai, xai, openrouter, groq, google native, mlx, vllm); the Codex retry test
+asserts attempt 1 `not_forwarded` and attempt 2 `served`.
