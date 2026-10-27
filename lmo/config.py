@@ -321,6 +321,7 @@ class LMOConfig:
     # Active HTTP failover and Codex route authorization are separate
     # operator decisions. Both remain fail-closed unless an explicit,
     # strictly typed production configuration opts in.
+    observability_wave1_enabled: bool = False
     http_failover_active_enabled: bool = False
     codex_authorization_groups: tuple[str, ...] = ()
     # Provider-agnostic HTTP credential pools (lmo/credential_pool.py).
@@ -1077,6 +1078,7 @@ def load_config(path: str | Path | None) -> LMOConfig:
         upstream_timeout_seconds=float(data.get("upstream_timeout_seconds", data.get("proxy_timeout", 300.0))),
         fairness=data.get("fairness", {}) or {},
         openai_codex=openai_codex,
+        observability_wave1_enabled=_codex_bool(data.get("observability_wave1_enabled", False), "observability_wave1_enabled"),
         http_failover_active_enabled=http_failover_active_enabled,
         codex_authorization_groups=codex_authorization_groups,
         credential_pools=credential_pools,

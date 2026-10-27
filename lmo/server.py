@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
+import contextvars
+import logging
 import hmac
 import io
 import json
@@ -28,6 +30,59 @@ from .http_failover import HttpFailoverBoundary, HttpFailoverDecision
 from .ram import evaluate_ram_gate, macos_memory_status
 from .residency import ensure_ready_in_scope, health_check, is_ollama_record, load_model, records_in_unload_scope, unload_record, unload_scope_key, warm_model
 from .state import StateStore
+
+
+TRACE_ID_MAX_BYTES = 128
+request_identity: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "citadel_request_identity", default=None
+)
+
+
+class _RawHeaderReader:
+    """Observe parser input without losing whitespace to email.parser."""
+
+    def __init__(self, reader: Any) -> None:
+        self.reader = reader
+        self.lines: list[bytes] = []
+
+    def readline(self, *args: Any) -> bytes:
+        line = self.reader.readline(*args)
+        self.lines.append(line)
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.reader, name)
+
+
+def _select_trace_id(lines: list[bytes]) -> tuple[str, str | None]:
+    values: list[bytes] = []
+    previous_is_trace = False
+    for line in lines:
+        if line[:1] in (b" ", b"\t"):
+            if previous_is_trace:
+                values[-1] += b"\n" + line
+            continue
+        name, sep, value = line.partition(b":")
+        previous_is_trace = bool(sep and name.lower() == b"x-citadel-trace-id")
+        if previous_is_trace:
+            value = value.removesuffix(b"\n").removesuffix(b"\r")
+            # One SP belongs to the conventional field delimiter. Any further
+            # whitespace belongs to the supplied value and is never stripped.
+            values.append(value[1:] if value.startswith(b" ") else value)
+    reason = "missing" if not values else "duplicate" if len(values) != 1 else None
+    if reason is None:
+        value = values[0]
+        if not value:
+            reason = "empty"
+        elif len(value) > TRACE_ID_MAX_BYTES:
+            reason = "oversize"
+        elif b"," in value:
+            reason = "comma"
+        elif any(c < 33 or c > 126 for c in value):
+            reason = "invalid_character"
+        else:
+            return value.decode("ascii"), None
+    return str(uuid.uuid4()), reason
 
 
 class _LocalNoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1364,7 +1419,67 @@ def _responses_input_items(messages: list[Any]) -> list[dict[str, Any]]:
 class LMOHandler(BaseHTTPRequestHandler):
     server: "LMOHTTPServer"
 
+    def handle_one_request(self) -> None:
+        if not self.server.config.observability_wave1_enabled:
+            return super().handle_one_request()
+        self._boundary_identity = None
+        self._identity_token = None
+        self._raw_header_reader = _RawHeaderReader(self.rfile)
+        try:
+            super().handle_one_request()
+        finally:
+            if self._identity_token is not None:
+                request_identity.reset(self._identity_token)
+            self._boundary_identity = None
+            self._identity_token = None
+
+    def _ensure_boundary_identity(self) -> None:
+        if self._boundary_identity is not None:
+            return
+        public_id, reason = _select_trace_id(self._raw_header_reader.lines)
+        self._boundary_identity = (public_id, str(uuid.uuid4()))
+        self._identity_token = request_identity.set(self._boundary_identity)
+        if reason is not None:
+            logging.getLogger(__name__).info("correlation_id_replaced reason=%s", reason)
+
+    def parse_request(self) -> bool:
+        if not self.server.config.observability_wave1_enabled:
+            return super().parse_request()
+        reader = self.rfile
+        self._raw_header_reader = _RawHeaderReader(reader)
+        self.rfile = self._raw_header_reader
+        try:
+            parsed = super().parse_request()
+            self._ensure_boundary_identity()
+            return parsed
+        finally:
+            self.rfile = reader
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        if self.server.config.observability_wave1_enabled:
+            self._ensure_boundary_identity()
+        super().send_response(code, message)
+
+    def send_response_only(self, code: int, message: str | None = None) -> None:
+        if self.server.config.observability_wave1_enabled:
+            self._ensure_boundary_identity()
+        super().send_response_only(code, message)
+
+    def send_header(self, keyword: str, value: str) -> None:
+        if (self.server.config.observability_wave1_enabled
+                and keyword.lower() == "x-citadel-trace-id"):
+            return
+        super().send_header(keyword, value)
+
+    def end_headers(self) -> None:
+        if self.server.config.observability_wave1_enabled:
+            self._ensure_boundary_identity()
+            super().send_header("X-Citadel-Trace-Id", self._boundary_identity[0])
+        super().end_headers()
+
     def log_message(self, fmt: str, *args: Any) -> None:
+        if self.server.config.observability_wave1_enabled:
+            self._ensure_boundary_identity()
         if self.server.verbose:
             super().log_message(fmt, *args)
 
@@ -1477,13 +1592,15 @@ class LMOHandler(BaseHTTPRequestHandler):
     def _trace_context(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         attribution = _request_attribution(self.headers)
         trace = {
-            "trace_id": str(uuid.uuid4()),
+            "trace_id": self._boundary_identity[0] if self.server.config.observability_wave1_enabled else str(uuid.uuid4()),
             "ts": time.time(),
             "path": path,
             **attribution,
             "model_requested": str(body.get("model") or ""),
             "payload_mode": "hash_only" if self.server.config.trace_payload_hashes else "metadata_only",
         }
+        if self.server.config.observability_wave1_enabled:
+            trace["request_instance_id"] = self._boundary_identity[1]
         if self.server.config.trace_payload_hashes:
             trace["prompt_hash"] = _sha256_json(body.get("messages") if "messages" in body else body.get("prompt"))
         return trace
@@ -1858,7 +1975,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             # Fable 5 hardening (2026-06-17): record a trace + emit Citadel
             # diagnostic headers on body-read errors so 413/400 are
             # visible in /admin/traces and the agent can correlate.
-            trace_id = str(uuid.uuid4())
+            trace_id = self._boundary_identity[0] if self.server.config.observability_wave1_enabled else str(uuid.uuid4())
             try:
                 self.server.store.record_event(
                     "body_read_error",
@@ -2255,7 +2372,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 # The primary alias's capacity must not widen the destination
                 # lane (Qwen has one request slot, even though DeepSeek has six).
                 max_concurrent = max(1, min(max_concurrent, self._policy_for(record).max_concurrent_requests))
-            request_id = f"{context.trace_id}:{context.ordinal}"
+            request_id = f"{trace.get('request_instance_id', context.trace_id)}:{context.ordinal}"
             fairness_payload = {
                 "request_id": request_id,
                 "traffic_class": trace.get("traffic_class", "interactive"),
@@ -2288,7 +2405,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     ),
                     status_code=400,
                 )
-            request_id = f"{context.trace_id}:{context.ordinal}"
+            request_id = f"{trace.get('request_instance_id', context.trace_id)}:{context.ordinal}"
             lease = attempt_leases.get(request_id)
             if lease is None:
                 return AttemptResult(
@@ -3397,7 +3514,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 },
             )
         finally:
-            self.server.store.end_request(record["id"], ok=ok, error=error, request_id=trace["trace_id"])
+            self.server.store.end_request(record["id"], ok=ok, error=error, request_id=trace.get("request_instance_id", trace["trace_id"]))
             trace.update({
                 "status": trace.get("status") or (200 if ok else 502),
                 "ok": ok,
@@ -3774,7 +3891,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 },
             )
         finally:
-            self.server.store.end_request(record["id"], ok=ok, error=error, request_id=trace["trace_id"])
+            self.server.store.end_request(record["id"], ok=ok, error=error, request_id=trace.get("request_instance_id", trace["trace_id"]))
             trace.update({
                 "status": trace.get("status") or (200 if ok else 502),
                 "ok": ok,
