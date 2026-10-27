@@ -30,6 +30,7 @@ from .http_failover import HttpFailoverBoundary, HttpFailoverDecision
 from .ram import evaluate_ram_gate, macos_memory_status
 from .residency import ensure_ready_in_scope, health_check, is_ollama_record, load_model, records_in_unload_scope, unload_record, unload_scope_key, warm_model
 from .state import StateStore
+from .usage_ledger import LedgerWriter, RequestLedger, ObservedResponse, current_ledger
 
 
 TRACE_ID_MAX_BYTES = 128
@@ -231,15 +232,22 @@ def _sse_response(handler: "BaseHTTPRequestHandler", events: list[dict[str, Any]
             handler.send_header(key, value)
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
+    ledger = getattr(handler, "_ledger", None)
+    if ledger is not None:
+        ledger.mark_served()
     try:
         handler.wfile.write(body)
         handler.wfile.flush()
+        if ledger is not None:
+            ledger.downstream_finished('completed')
     except (BrokenPipeError, ConnectionResetError):
         # Client disconnected mid-stream. The response is already past the
         # end_headers boundary so the request side is satisfied; mark the
         # handler so the trace-update `finally` block can downgrade the
         # error to a non-failure status.
         setattr(handler, "_client_disconnected", True)
+        if ledger is not None:
+            ledger.downstream_finished("client_closed", "disconnect")
 
 
 def _sse_stream_response(
@@ -284,6 +292,9 @@ def _sse_stream_response(
     # Do not send Content-Length: the HTTP/1.0 connection close delimits the
     # response, allowing the first event to reach the client immediately.
     handler.end_headers()
+    ledger = getattr(handler, "_ledger", None)
+    if ledger is not None:
+        ledger.mark_served()
 
     digest = hashlib.sha256() if trace_payload_hashes else None
     if digest is not None:
@@ -309,8 +320,12 @@ def _sse_stream_response(
             digest.update(b"]")
         handler.wfile.write(b"data: [DONE]\n\n")
         handler.wfile.flush()
+        if ledger is not None:
+            ledger.downstream_finished('completed')
     except (BrokenPipeError, ConnectionResetError):
         setattr(handler, "_client_disconnected", True)
+        if ledger is not None:
+            ledger.downstream_finished("client_closed", "disconnect")
         return {}
     if digest is None:
         return {}
@@ -333,15 +348,22 @@ def _relay_stream_response(handler: "BaseHTTPRequestHandler", upstream: Any, hea
         for key, value in headers.items():
             handler.send_header(key, value)
     handler.end_headers()
+    ledger = getattr(handler, "_ledger", None)
+    if ledger is not None:
+        ledger.mark_served()
     try:
         while True:
             chunk = upstream.read(4096)
             if not chunk:
+                if ledger is not None:
+                    ledger.downstream_finished('completed')
                 break
             handler.wfile.write(chunk)
             handler.wfile.flush()
     except (BrokenPipeError, ConnectionResetError):
         setattr(handler, "_client_disconnected", True)
+        if ledger is not None:
+            ledger.downstream_finished("client_closed", "disconnect")
 
 
 def _html_response(handler: BaseHTTPRequestHandler, status: int, body: str) -> None:
@@ -1424,10 +1446,21 @@ class LMOHandler(BaseHTTPRequestHandler):
             return super().handle_one_request()
         self._boundary_identity = None
         self._identity_token = None
+        self._ledger = None
+        self._ledger_token = None
+        self._client_disconnected = False
         self._raw_header_reader = _RawHeaderReader(self.rfile)
         try:
             super().handle_one_request()
         finally:
+            if self._ledger is not None:
+                error = 'client_closed' if self._client_disconnected else ('server_interrupted' if sys.exc_info()[0] else None)
+                try:
+                    self._ledger.finish_pending(error=error)
+                except Exception:
+                    logging.getLogger(__name__).warning('attempt_ledger_observer_failed reason=finalization')
+            if self._ledger_token is not None:
+                current_ledger.reset(self._ledger_token)
             if self._identity_token is not None:
                 request_identity.reset(self._identity_token)
             self._boundary_identity = None
@@ -1601,6 +1634,11 @@ class LMOHandler(BaseHTTPRequestHandler):
         }
         if self.server.config.observability_wave1_enabled:
             trace["request_instance_id"] = self._boundary_identity[1]
+            try:
+                self._ledger = RequestLedger(self.server.ledger_writer, trace)
+                self._ledger_token = current_ledger.set(self._ledger)
+            except Exception:
+                logging.getLogger(__name__).warning('attempt_ledger_observer_failed reason=request_context')
         if self.server.config.trace_payload_hashes:
             trace["prompt_hash"] = _sha256_json(body.get("messages") if "messages" in body else body.get("prompt"))
         return trace
@@ -1644,6 +1682,75 @@ class LMOHandler(BaseHTTPRequestHandler):
             }
         return headers
 
+    def _write_buffered_upstream(self, upstream: Any, response: bytes) -> None:
+        ledger = getattr(self, '_ledger', None)
+        served_stream = ledger is not None and 200 <= upstream.status < 300 and 'event-stream' in str(upstream.headers.get('Content-Type', ''))
+        if served_stream:
+            ledger.mark_served()
+        try:
+            self.wfile.write(response)
+        except (BrokenPipeError, ConnectionResetError):
+            if served_stream:
+                ledger.downstream_finished('client_closed', 'disconnect')
+            raise
+        except Exception:
+            if served_stream:
+                ledger.downstream_finished('failed', 'send_error')
+            raise
+        if served_stream:
+            ledger.downstream_finished('completed')
+
+    def _observed_open(self, request: Any, *, opener: Any = None, timeout: float | None = None,
+                       endpoint: EndpointConfig | None = None, trace: dict[str, Any] | None = None,
+                       model: str | None = None, account_id: str | None = None,
+                       record: dict[str, Any] | None = None) -> Any:
+        open_request = opener or urllib.request.urlopen
+        ledger = getattr(self, '_ledger', None)
+        if ledger is None:
+            return open_request(request, timeout=timeout)
+        try:
+            trace = trace or {}
+            record = record or self._find_record(str(trace.get('model_resolved') or '')) or {}
+            kind = (endpoint.kind if endpoint else 'openai').lower()
+            protocol = 'openai-responses/v1' if '/responses' in request.full_url else kind + '/v1'
+            local = bool(endpoint and endpoint.local_inference)
+            attempt = ledger.begin(provider=str(record.get('provider') or (endpoint.name if endpoint else 'unknown')),
+                route_id=str(record.get('id') or trace.get('model_resolved') or (endpoint.name if endpoint else 'unknown')),
+                protocol_adapter=protocol, model_requested=trace.get('model_requested'),
+                model_resolved=record.get('id') or trace.get('model_resolved'), upstream_model=model or record.get('route_model'),
+                account_id_snapshot=account_id,
+                principal_id_snapshot=('local:' + str(record.get('id') or endpoint.name)) if local else None, local=local)
+        except Exception:
+            logging.getLogger(__name__).warning('attempt_ledger_observer_failed reason=dispatch_snapshot')
+            return open_request(request, timeout=timeout)
+        try:
+            response = open_request(request, timeout=timeout)
+        except BaseException as exc:
+            attempt.http_status = getattr(exc, 'code', None)
+            if isinstance(exc, urllib.error.HTTPError):
+                attempt.response_mode = 'nonstream'
+                attempt.applicability = 'not_forwarded'
+                original_read = exc.read
+                def observed_error_read(*args: Any, **kwargs: Any) -> bytes:
+                    data = original_read(*args, **kwargs)
+                    try:
+                        attempt.observe(json.loads(data))
+                    except (ValueError, TypeError, UnicodeError):
+                        pass
+                    return data
+                exc.read = observed_error_read
+            else:
+                attempt.finish(error='dispatch_failed', downstream_applicability='not_forwarded')
+            raise
+        try:
+            attempt.http_status = getattr(response, 'status', getattr(response, 'code', None))
+            content_type = str(response.headers.get('Content-Type', ''))
+            attempt.response_mode = 'stream' if 'event-stream' in content_type else 'nonstream'
+            return ObservedResponse(response, attempt)
+        except Exception:
+            logging.getLogger(__name__).warning('attempt_ledger_observer_failed reason=response_wrapper')
+            return response
+
     def _open_upstream(
         self,
         endpoint: EndpointConfig | None,
@@ -1676,7 +1783,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 # Re-apply static headers with `{model}` expanded; same keys,
                 # so the resolved auth header survives.
                 headers.update(self._endpoint_headers(endpoint, model=model))
-            return open_request(make_request(headers), timeout=timeout)
+            return self._observed_open(make_request(headers), opener=open_request, timeout=timeout, endpoint=endpoint, trace=trace, model=model)
 
         assert endpoint is not None
         tried: list[str] = []
@@ -1697,7 +1804,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             headers = self._endpoint_headers(endpoint, model=model)
             headers[endpoint.auth_header_name] = f"{endpoint.auth_header_prefix}{token}"
             try:
-                response = open_request(make_request(headers), timeout=timeout)
+                response = self._observed_open(make_request(headers), opener=open_request, timeout=timeout, endpoint=endpoint, trace=trace, model=model, account_id=account.account_id)
             except urllib.error.HTTPError as exc:
                 body = exc.read()
                 outcome = classify_http_failure(int(exc.code), body)
@@ -2437,8 +2544,8 @@ class LMOHandler(BaseHTTPRequestHandler):
                 # Local lanes cannot redirect a request (or use an ambient
                 # HTTP proxy) to a cloud endpoint after admission.
                 open_request = _local_http_opener().open if local_only else urllib.request.urlopen
-                with open_request(
-                    req,
+                with self._observed_open(
+                    req, opener=open_request, endpoint=endpoint, trace=trace, record=record, model=record.get("route_model"),
                     # Timeout replay is prohibited: reserving half for a
                     # fallback that cannot run would only truncate healthy work.
                     timeout=context.timeout_seconds or self.server.proxy_timeout,
@@ -2448,6 +2555,9 @@ class LMOHandler(BaseHTTPRequestHandler):
                     else:
                         raw = response.read()
                     payload = json.loads(raw.decode("utf-8", "ignore") or "{}")
+                    observed_attempt = getattr(response, 'attempt', None)
+                    if observed_attempt is not None:
+                        observed_attempt.observe(payload)
                 if not isinstance(payload, dict) or (local_only and not (
                     isinstance(payload.get("choices"), list) and payload["choices"]
                     and all(isinstance(c, dict) and isinstance(c.get("message"), dict) for c in payload["choices"])
@@ -3044,7 +3154,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                                 self.send_header(key, value)
                             self.send_header("Content-Length", str(len(response)))
                             self.end_headers()
-                            self.wfile.write(response)
+                            self._write_buffered_upstream(r, response)
                 except urllib.error.HTTPError as exc:
                     # Passthrough fidelity: forward the Anthropic error
                     # envelope and status verbatim instead of reshaping it
@@ -3232,7 +3342,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     upstream_body["generationConfig"] = generation_config
                 url = record["endpoint"].rstrip("/") + f"/models/{record['route_model']}:generateContent?" + urlencode({"key": key})
                 req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                with self._observed_open(req, timeout=self.server.proxy_timeout, endpoint=endpoint, trace=trace, record=record, model=record.get("route_model")) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 ok = True
                 response_obj = _openai_chat_response(record, _extract_google_text(payload), payload.get("usageMetadata") or {})
@@ -3302,7 +3412,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     upstream_body["system_instruction"] = system_instruction
                 url = record["endpoint"].rstrip("/") + "/interactions"
                 req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
-                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                with self._observed_open(req, timeout=self.server.proxy_timeout, endpoint=endpoint, trace=trace, record=record, model=record.get("route_model")) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 texts: list[str] = []
                 for step in payload.get("steps") or []:
@@ -3336,7 +3446,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 }
                 url = record["endpoint"].rstrip("/") + f"/models/{record['route_model']}:predictLongRunning"
                 req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
-                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                with self._observed_open(req, timeout=self.server.proxy_timeout, endpoint=endpoint, trace=trace, record=record, model=record.get("route_model")) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 op_name = str(payload.get("name") or "")
                 response_obj = _openai_chat_response(record, json.dumps({"operation": op_name, "status": "started", "poll": f"{record['endpoint'].rstrip('/')}/{op_name}"}) if op_name else json.dumps(payload))
@@ -3474,7 +3584,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                         self.send_header("X-Citadel-Token-Warning", "; ".join(token_warnings))
                     self.send_header("Content-Length", str(len(response)))
                     self.end_headers()
-                    self.wfile.write(response)
+                    self._write_buffered_upstream(r, response)
         except urllib.error.HTTPError as exc:
             response = exc.read()
             if endpoint and exc.code in {401, 403}:
@@ -3849,7 +3959,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                             self.send_header(key, value)
                         self.send_header("Content-Length", str(len(response)))
                         self.end_headers()
-                        self.wfile.write(response)
+                        self._write_buffered_upstream(r, response)
             except urllib.error.HTTPError as exc:
                 # Passthrough fidelity: forward the upstream error envelope
                 # and status verbatim instead of reshaping it.
@@ -3906,6 +4016,7 @@ class LMOHTTPServer(ThreadingHTTPServer):
         super().__init__(addr, LMOHandler)
         self.config = config
         self.store = store
+        self.ledger_writer = LedgerWriter(store) if config.observability_wave1_enabled else None
         self.verbose = verbose
         self.proxy_timeout = proxy_timeout
         self.auth_cache = auth_cache or AuthCache()
@@ -4000,6 +4111,8 @@ class LMOHTTPServer(ThreadingHTTPServer):
             closer = getattr(self.codex_runtime, "close", None)
             if callable(closer):
                 closer()
+        if self.ledger_writer is not None:
+            self.ledger_writer.close()
         super().server_close()
 
     def _idle_reaper_loop(self) -> None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 import inspect
@@ -29,6 +30,23 @@ from .codex_chat import dynamic_tools, messages_input
 
 
 LOGGER = logging.getLogger(__name__)
+# Pool selection is metadata only. The provider allocates after thread setup,
+# immediately before dispatching inference, rather than on pool selection.
+codex_dispatch_snapshot: ContextVar[dict[str, Any] | None] = ContextVar("codex_dispatch_snapshot", default=None)
+
+
+def _observe_attempt_event(attempt: Any, event: Any) -> None:
+    if attempt is None or not isinstance(event, Mapping):
+        return
+    params = _nested_params(event)
+    payload = dict(event)
+    if isinstance(params.get("usage"), Mapping):
+        payload["usage"] = dict(params["usage"])
+    try:
+        attempt.observe(payload)
+    except Exception:
+        attempt.record.update(observation_status="error", observation_reason="usage_observer_error")
+        LOGGER.warning("attempt_ledger_observation_failed provider=codex")
 
 
 class CodexProviderError(RuntimeError):
@@ -861,8 +879,9 @@ def _nested_params(event: Mapping[str, Any]) -> Mapping[str, Any]:
 class _StreamingResponse:
     """Closable iterator owning one accepted app-server turn."""
 
-    def __init__(self, adapter: "CodexProviderAdapter", events: Iterable[Any], *, model: str, thread_id: str, turn_id: str, release_turn: Any = None) -> None:
+    def __init__(self, adapter: "CodexProviderAdapter", events: Iterable[Any], *, model: str, thread_id: str, turn_id: str, release_turn: Any = None, usage_attempt: Any = None) -> None:
         self.adapter = adapter
+        self._usage_attempt = usage_attempt
         self.transport = adapter.transport
         self.model = model
         self.thread_id = thread_id
@@ -925,6 +944,7 @@ class _StreamingResponse:
         try:
             while True:
                 event = next(self._events)
+                _observe_attempt_event(self._usage_attempt, event)
                 if not isinstance(event, Mapping):
                     continue
                 call = self.adapter._client_tool_call(event, self.thread_id, self.turn_id)
@@ -934,6 +954,8 @@ class _StreamingResponse:
                     self._terminal = True
                     self._closed = True
                     self._release_once()
+                    if self._usage_attempt is not None:
+                        self._usage_attempt.record.update(upstream_stream_outcome="completed", provider_terminal_kind="completed")
                     return {
                         "id": "codex-turn", "object": "chat.completion.chunk", "model": self.model,
                         "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, **call}]}, "finish_reason": "tool_calls"}],
@@ -948,6 +970,10 @@ class _StreamingResponse:
                     raise ToolExecutionError()
                 failure = _classify_turn_failure(event)
                 if failure is not None:
+                    if self._usage_attempt is not None:
+                        self._usage_attempt.record.update(upstream_stream_outcome="failed", provider_terminal_kind="failed")
+                        if not self._output_seen:
+                            self._usage_attempt.finish(error=failure.code, downstream_applicability="not_forwarded")
                     self._close_events_once()
                     self._terminal = True
                     self._closed = True
@@ -963,6 +989,13 @@ class _StreamingResponse:
                     if self._terminal_chunk_sent:
                         raise StopIteration
                     self._terminal_chunk_sent = True
+                    if self._usage_attempt is not None:
+                        turn = _nested_params(event).get("turn")
+                        status = turn.get("status") if isinstance(turn, Mapping) else None
+                        outcome = "failed" if status == "failed" else "incomplete" if status in {"interrupted", "cancelled", "incomplete"} else "completed"
+                        self._usage_attempt.record.update(upstream_stream_outcome=outcome, provider_terminal_kind=outcome)
+                        if outcome != "completed":
+                            self._usage_attempt.record["upstream_termination_reason"] = "provider_reported_" + outcome
                     return {
                         "id": "codex-turn",
                         "object": "chat.completion.chunk",
@@ -979,6 +1012,8 @@ class _StreamingResponse:
                         "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
                     }
         except StopIteration:
+            if self._usage_attempt is not None:
+                self._usage_attempt.record.update(upstream_stream_outcome="truncated", upstream_termination_reason="missing_terminal_event")
             self._closed = True
             self._close_events_once()
             self._cancel_once()
@@ -998,7 +1033,9 @@ class _StreamingResponse:
             self._close_events_once()
             self._release_once()
             raise
-        except Exception:
+        except Exception as error:
+            if self._usage_attempt is not None:
+                self._usage_attempt.record.update(upstream_stream_outcome="upstream_error", upstream_termination_reason=type(error).__name__)
             self._closed = True
             self._close_events_once()
             self._cancel_once()
@@ -1009,6 +1046,9 @@ class _StreamingResponse:
         if self._closed and (self._terminal or self._cancelled):
             return
         self._closed = True
+        if self._usage_attempt is not None and not self._terminal:
+            if self._usage_attempt.record.get("upstream_stream_outcome") is None:
+                self._usage_attempt.record.update(upstream_stream_outcome="incomplete", upstream_termination_reason="server_interruption")
         # The transport iterator owns its RLock while suspended at a yield.
         # Close it before cancellation or turn-release can run.
         self._close_events_once()
@@ -1572,29 +1612,57 @@ class CodexProviderAdapter:
         if not self._active_turn_lock.acquire(blocking=False):
             raise CodexProviderError("provider operation failed")
         model = request.get("model", "")
+        attempt = None
         try:
             self._ensure_initialized()
             self._client_tools = tools
             self._requested_reasoning_effort(request, model)
             thread_id = self.create_thread(model, request.get("messages", ()))
+            try:
+                from .usage_ledger import current_ledger
+                ledger = current_ledger.get()
+                if ledger is not None:
+                    snapshot = dict(codex_dispatch_snapshot.get() or {
+                        "provider": "codex", "route_id": str(model),
+                        "model_requested": model, "model_resolved": model,
+                    })
+                    snapshot["model_requested"] = ledger.trace.get("model_requested") or snapshot.get("model_requested")
+                    attempt = ledger.begin(**snapshot, protocol_adapter="codex-app-server-v2", upstream_model=str(model))
+            except Exception:
+                LOGGER.warning("attempt_ledger_admission_failed provider=codex")
             turn = self.start_turn(thread_id, request)
-        except Exception:
+            if attempt is not None:
+                attempt.response_mode = "stream" if stream else "nonstream"
+        except BaseException as error:
+            if attempt is not None:
+                attempt.finish(error=type(error).__name__, downstream_applicability="not_forwarded")
             self._active_turn_lock.release()
             raise
         turn_record = turn.get("turn")
         turn_id = turn_record.get("id") if isinstance(turn_record, Mapping) else turn.get("id")
         if not isinstance(turn_id, str) or not turn_id:
             self._active_turn_lock.release()
+            if attempt is not None:
+                attempt.finish(error="turn_identifier_unavailable", downstream_applicability="not_forwarded")
             raise ProtocolError("turn identifier unavailable")
         try:
             events = self._official_turn_events(turn, thread_id, turn_id)
-        except Exception:
+        except BaseException as error:
+            if attempt is not None:
+                attempt.finish(error=type(error).__name__, downstream_applicability="not_forwarded")
             self._active_turn_lock.release()
             raise
         if stream:
-            return self._stream_response(events, model=model, thread_id=thread_id, turn_id=turn_id, release_turn=self._active_turn_lock.release)
+            return self._stream_response(events, model=model, thread_id=thread_id, turn_id=turn_id, release_turn=self._active_turn_lock.release, usage_attempt=attempt)
         try:
-            return self._buffer_response(events, model=model, thread_id=thread_id, turn_id=turn_id)
+            response = self._buffer_response(events, model=model, thread_id=thread_id, turn_id=turn_id, usage_attempt=attempt)
+            if attempt is not None:
+                attempt.finish()
+            return response
+        except BaseException as error:
+            if attempt is not None:
+                attempt.finish(error=type(error).__name__, downstream_applicability="not_forwarded")
+            raise
         finally:
             self._active_turn_lock.release()
 
@@ -1653,6 +1721,7 @@ class CodexProviderAdapter:
         thread_id: str,
         turn_id: str,
         release_turn: Any = None,
+        usage_attempt: Any = None,
     ) -> _StreamingResponse:
         return _StreamingResponse(
             self,
@@ -1661,6 +1730,7 @@ class CodexProviderAdapter:
             thread_id=thread_id,
             turn_id=turn_id,
             release_turn=release_turn,
+            usage_attempt=usage_attempt,
         )
 
     def _buffer_response(
@@ -1670,12 +1740,14 @@ class CodexProviderAdapter:
         model: str,
         thread_id: str,
         turn_id: str,
+        usage_attempt: Any = None,
     ) -> dict[str, Any]:
         content: list[str] = []
         usage: Mapping[str, Any] | None = None
         terminal = False
         try:
             for event in events:
+                _observe_attempt_event(usage_attempt, event)
                 if isinstance(event, Mapping):
                     call = self._client_tool_call(event, thread_id, turn_id)
                     if call is not None:
