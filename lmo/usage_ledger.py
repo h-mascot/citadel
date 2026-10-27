@@ -252,6 +252,13 @@ class RequestLedger:
                 attempt.applicability = 'served'
                 return
 
+    def mark_delivery_failed(self) -> None:
+        """Conservative attribution when no complete response reached the client."""
+        for attempt in reversed(self.attempts):
+            if attempt._sealed is None:
+                attempt.applicability = 'not_forwarded'
+                return
+
     def downstream_finished(self, outcome: str, reason: str | None = None) -> None:
         for attempt in reversed(self.attempts):
             if attempt._sealed is None and attempt.applicability == 'served':
@@ -260,7 +267,7 @@ class RequestLedger:
 
     def finish_pending(self, error: str | None = None) -> None:
         for attempt in self.attempts:
-            if attempt.applicability == 'served' and attempt.record['downstream_stream_outcome'] is None:
+            if attempt.applicability == 'served' and attempt.response_mode == 'stream' and attempt.record['downstream_stream_outcome'] is None:
                 attempt.record.update(downstream_stream_outcome='client_closed' if error == 'client_closed' else 'incomplete', downstream_termination_reason=error or 'server_interrupted')
             attempt.finish(error=error, downstream_applicability=attempt.applicability)
 

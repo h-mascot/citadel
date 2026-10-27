@@ -74,7 +74,14 @@ def test_codex_native_usage_is_cumulative_and_snapshotted(ledger):
     pooled = pool_adapter({'profile-a': adapter})
     pooled.chat_completions({'model': 'requested', 'messages': []})
     assert transport.dispatched == 1
+    # Non-stream success seals only after the request owner records delivery.
+    assert writer.rows == []
+    owner.mark_served()
+    owner.finish_pending()
     row, = writer.rows
+    assert row['downstream_applicability'] == 'served'
+    assert row['response_mode'] == 'nonstream'
+    assert row['downstream_stream_outcome'] is None
     assert row['account_id_snapshot'] == 'profile-a'
     assert row['model_requested'] == 'requested'
     assert row['upstream_model'] == 'gpt-6-astra'
@@ -93,9 +100,14 @@ def test_codex_rejected_dispatch_retry_has_separate_profile_row(ledger):
     accepted, second = provider([COMPLETED])
     pool_adapter({'a': rejected, 'b': accepted}).chat_completions({'model': 'requested', 'messages': []})
     assert first.dispatched == second.dispatched == 1
+    assert [row['attempt_ordinal'] for row in writer.rows] == [1]
+    owner.mark_served()
+    owner.finish_pending()
     assert [row['attempt_ordinal'] for row in writer.rows] == [1, 2]
     assert [row['account_id_snapshot'] for row in writer.rows] == ['a', 'b']
     assert writer.rows[0]['response_mode'] == 'no_response'
+    assert writer.rows[0]['downstream_applicability'] == 'not_forwarded'
+    assert writer.rows[1]['downstream_applicability'] == 'served'
     assert all(row['input_tokens'] is None for row in writer.rows)
 
 

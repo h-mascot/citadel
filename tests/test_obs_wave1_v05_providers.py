@@ -121,6 +121,9 @@ def test_actual_configured_provider_dispatch(provider_path, provider, kind, payl
         assert row['upstream_model'] == 'wire-model'
         assert (row['input_tokens'], row['output_tokens']) == (12, 4)
         assert row['response_mode'] == 'nonstream'
+        # Non-stream delivery is attributed at the actual JSON write site.
+        assert row['downstream_applicability'] == 'served'
+        assert row['downstream_stream_outcome'] is None
         assert row['attribution_status'] == ('local' if local else 'unknown')
         if local:
             assert row['principal_id_snapshot'] == 'local:' + provider + '/model'
@@ -141,6 +144,7 @@ def test_failed_account_usage_distinct_from_success_and_removed_registry(provide
         assert [r['output_tokens'] for r in rows] == [0, 4]
         assert len({r['account_id_snapshot'] for r in rows}) == 2
         assert all(r['attribution_status'] == 'known' for r in rows)
+        assert [r['downstream_applicability'] for r in rows] == ['not_forwarded', 'served']
         server.credential_pools = None
         assert store.attempts_by_correlation_id('v05') == rows
         assert len(upstream.calls) == 2

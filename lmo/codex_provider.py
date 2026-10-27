@@ -1656,8 +1656,8 @@ class CodexProviderAdapter:
             return self._stream_response(events, model=model, thread_id=thread_id, turn_id=turn_id, release_turn=self._active_turn_lock.release, usage_attempt=attempt)
         try:
             response = self._buffer_response(events, model=model, thread_id=thread_id, turn_id=turn_id, usage_attempt=attempt)
-            if attempt is not None:
-                attempt.finish()
+            # Successful sealing is owned by the request finalizer so the
+            # delivery site can first record downstream applicability.
             return response
         except BaseException as error:
             if attempt is not None:

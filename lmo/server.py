@@ -193,7 +193,7 @@ def _auth_error(handler: BaseHTTPRequestHandler, scope: str) -> None:
     _json_response(handler, 401, {"error": {"type": "unauthorized", "scope": scope}})
 
 
-def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None) -> None:
+def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None, *, served: bool = False) -> None:
     body = json.dumps(payload, sort_keys=True).encode()
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json")
@@ -207,6 +207,24 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[s
         handler.wfile.flush()
     except (BrokenPipeError, ConnectionResetError):
         setattr(handler, "_client_disconnected", True)
+        if served:
+            ledger = getattr(handler, "_ledger", None)
+            if ledger is not None:
+                # No complete response reached the client; do not claim served.
+                ledger.mark_delivery_failed()
+    except Exception:
+        if served:
+            ledger = getattr(handler, "_ledger", None)
+            if ledger is not None:
+                ledger.mark_delivery_failed()
+        raise
+    else:
+        # A successful inference JSON write is downstream delivery of the
+        # latest dispatched attempt; the request finalizer seals it as served.
+        if served:
+            ledger = getattr(handler, "_ledger", None)
+            if ledger is not None:
+                ledger.mark_served()
 
 
 class _StreamFinalFlushWriter:
@@ -1906,7 +1924,8 @@ class LMOHandler(BaseHTTPRequestHandler):
 
     def _write_buffered_upstream(self, upstream: Any, response: bytes) -> None:
         ledger = getattr(self, '_ledger', None)
-        served_stream = ledger is not None and 200 <= upstream.status < 300 and 'event-stream' in str(upstream.headers.get('Content-Type', ''))
+        served = ledger is not None and 200 <= upstream.status < 300
+        served_stream = served and 'event-stream' in str(upstream.headers.get('Content-Type', ''))
         if served_stream:
             ledger.mark_served()
         try:
@@ -1914,13 +1933,21 @@ class LMOHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             if served_stream:
                 ledger.downstream_finished('client_closed', 'disconnect')
+            elif served and ledger is not None:
+                ledger.mark_delivery_failed()
             raise
         except Exception:
             if served_stream:
                 ledger.downstream_finished('failed', 'send_error')
+            elif served and ledger is not None:
+                ledger.mark_delivery_failed()
             raise
         if served_stream:
             ledger.downstream_finished('completed')
+        elif served and ledger is not None:
+            # Buffered JSON delivery still identifies the serving attempt; the
+            # stream-outcome columns stay NULL because no stream applies.
+            ledger.mark_served()
 
     def _observed_open(self, request: Any, *, opener: Any = None, timeout: float | None = None,
                        endpoint: EndpointConfig | None = None, trace: dict[str, Any] | None = None,
@@ -3345,6 +3372,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                         200,
                         response_obj,
                         headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+                        served=True,
                     )
             elif inbound == "anthropic":
                 # Passthrough: client and upstream both speak Anthropic
@@ -3523,7 +3551,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                     if token_warnings:
                         response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
-                    _json_response(self, 200, response_obj, headers=response_headers)
+                    _json_response(self, 200, response_obj, headers=response_headers, served=True)
             elif kind == "google-generative-ai":
                 key = self.server.auth_cache.resolve_api_key(endpoint) if endpoint else None
                 if not key:
@@ -3610,7 +3638,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                         chunks[-1]["usage"] = response_obj["usage"]
                     _sse_response(self, chunks, headers=response_headers)
                 else:
-                    _json_response(self, 200, response_obj, headers=response_headers)
+                    _json_response(self, 200, response_obj, headers=response_headers, served=True)
             elif kind == "google-interactions":
                 # Gemini Interactions API (e.g. gemini-omni-1.1-flash), which
                 # rejects generateContent ("This model only supports
@@ -3659,7 +3687,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                 if token_warnings:
                     response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
-                _json_response(self, 200, response_obj, headers=response_headers)
+                _json_response(self, 200, response_obj, headers=response_headers, served=True)
             elif kind == "google-veo-predict":
                 # Veo 3.1 video generation via predictLongRunning. Text-prompt
                 # chat requests start an operation; the operation name is
@@ -3682,7 +3710,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                 if token_warnings:
                     response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
-                _json_response(self, 200, response_obj, headers=response_headers)
+                _json_response(self, 200, response_obj, headers=response_headers, served=True)
             elif kind == "anthropic-messages":
                 messages = []
                 system_text = []
@@ -3793,7 +3821,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                         stop_chunk["usage"] = response_obj["usage"]
                     _sse_response(self, [base_chunk, *intermediate_chunks, stop_chunk], headers=response_headers)
                 else:
-                    _json_response(self, 200, response_obj, headers=response_headers)
+                    _json_response(self, 200, response_obj, headers=response_headers, served=True)
             else:
                 upstream_body = self._prepare_upstream_body(body, record, endpoint)
                 url = record["endpoint"].rstrip("/") + "/" + upstream_path
