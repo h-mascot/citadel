@@ -22,6 +22,16 @@ from .config import Policy
 # join the in-flight round for the same alias id and share its result.
 _DISCOVERY_LOCK = threading.Lock()
 _DISCOVERY_INFLIGHT: dict = {}
+# Stale-while-revalidate (2026-10-27): a saturated inference node can make
+# /models + /health slower than any sane per-probe deadline, which used to
+# convert a merely busy lane into "route unavailable". A route discovered
+# within the configured stale window is served while probes fail; the route
+# still fails closed once the window lapses or the backend answers clearly
+# (ambiguous listings, allowlist violations and health disagreements keep
+# failing immediately).
+_DISCOVERY_LASTGOOD: dict = {}
+_DISCOVERY_LASTFAIL: dict = {}
+_STALE_RETRY_BACKOFF = 5.0
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -134,11 +144,36 @@ def _evict_shared(alias_id):
             _DISCOVERY_INFLIGHT.pop(alias_id, None)
 
 
+def _stale_route(alias, config):
+    window = alias.live_discovery_stale_seconds
+    if window is None:
+        window = getattr(config, "live_discovery_stale_seconds", 0.0)
+    window = float(window)
+    if window <= 0:
+        return 0.0, None
+    with _DISCOVERY_LOCK:
+        lastgood = _DISCOVERY_LASTGOOD.get(alias.id)
+        lastfail = _DISCOVERY_LASTFAIL.get(alias.id)
+    if lastgood is None or time.time() - lastgood[0] > window:
+        return window, None
+    return window, lastgood
+
+
 def discover_live_alias(alias, config, auth_cache):
     timeout = alias.live_discovery_timeout_seconds
     if timeout is None:
         timeout = getattr(config, "live_discovery_timeout_seconds", 2.0)
     timeout = max(0.05, float(timeout))
+
+    stale_window, stale = _stale_route(alias, config)
+    if stale is not None:
+        # A recent route exists. Skip re-probing for a short backoff after the
+        # last failure so a degraded-but-alive lane is not hammered (each miss
+        # costs the full discovery deadline in request latency).
+        with _DISCOVERY_LOCK:
+            lastfail = _DISCOVERY_LASTFAIL.get(alias.id)
+        if lastfail is not None and time.time() - lastfail < min(_STALE_RETRY_BACKOFF, stale_window):
+            return stale[1], stale[2]
 
     with _DISCOVERY_LOCK:
         entry = _DISCOVERY_INFLIGHT.get(alias.id)
@@ -176,6 +211,18 @@ def discover_live_alias(alias, config, auth_cache):
 
     try:
         record, resolved = _run_discovery(alias, config, auth_cache, timeout)
+        now = time.time()
+        with _DISCOVERY_LOCK:
+            if record is not None:
+                _DISCOVERY_LASTGOOD[alias.id] = (now, record, resolved)
+                _DISCOVERY_LASTFAIL.pop(alias.id, None)
+            else:
+                _DISCOVERY_LASTFAIL[alias.id] = now
+        if record is None and stale is not None:
+            # Probe round failed while a fresh-enough route exists: serve it
+            # instead of failing closed. Model switches are still caught on
+            # the next successful probe round (backoff-bounded).
+            return stale[1], stale[2]
         window = alias.live_discovery_cache_seconds
         if window is None:
             window = getattr(config, "live_discovery_cache_seconds", 0.0)

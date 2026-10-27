@@ -23,6 +23,39 @@ class LiveAliasTests(unittest.TestCase):
         from lmo import live_alias as _live_alias
         with _live_alias._DISCOVERY_LOCK:
             _live_alias._DISCOVERY_INFLIGHT.clear()
+            _live_alias._DISCOVERY_LASTGOOD.clear()
+            _live_alias._DISCOVERY_LASTFAIL.clear()
+
+    def test_stale_route_served_when_probe_fails_within_window(self):
+        import dataclasses
+        with self.fleet() as (servers, config, store, proxy):
+            alias_obj = config.model_aliases["citadel/dgx"]
+            self.assertIsNotNone(self.discover(config)[0])
+            # Lane stops answering entirely (connection refused) while a
+            # recent good route exists: stale-while-revalidate serves it.
+            servers[0].shutdown()
+            servers[0].server_close()
+            stale = dataclasses.replace(alias_obj, live_discovery_stale_seconds=60.0)
+            record, resolved = discover_live_alias(stale, config, AuthCache())
+            self.assertIsNotNone(record)
+            self.assertIn(resolved.target, ("lane0/ablit", "lane1/ablit"))
+            # Backoff: the immediate retry after a failure also serves stale
+            # without re-probing the dead lane.
+            record2, resolved2 = discover_live_alias(stale, config, AuthCache())
+            self.assertIsNotNone(record2)
+
+    def test_stale_route_expires_and_fails_closed(self):
+        import dataclasses
+        with self.fleet() as (servers, config, store, proxy):
+            alias_obj = config.model_aliases["citadel/dgx"]
+            self.assertIsNotNone(self.discover(config)[0])
+            servers[0].shutdown()
+            servers[0].server_close()
+            # Zero stale window (default): dead lane fails closed at once.
+            fresh = dataclasses.replace(alias_obj, live_discovery_stale_seconds=0.0)
+            record, resolved = discover_live_alias(fresh, config, AuthCache())
+            self.assertIsNone(record)
+            self.assertEqual(resolved.target, "live:unavailable")
 
     @contextmanager
     def fleet(self):

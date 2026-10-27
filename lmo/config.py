@@ -279,6 +279,7 @@ class ModelAlias:
     # inherit the LMOConfig defaults above.
     live_discovery_timeout_seconds: float | None = None
     live_discovery_cache_seconds: float | None = None
+    live_discovery_stale_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.live_endpoints, list) or any(
@@ -328,6 +329,11 @@ class LMOConfig:
     # shared discovery window so concurrent requests join one probe round.
     live_discovery_timeout_seconds: float = 2.0
     live_discovery_cache_seconds: float = 0.0
+    # Stale-while-revalidate window for live aliases: when a discovery round
+    # fails or times out, a previously discovered route younger than this many
+    # seconds is served instead of failing the route closed. 0 disables it
+    # (library default: fail closed immediately).
+    live_discovery_stale_seconds: float = 0.0
     # Fable 5 hardening (2026-06-17): fleet-wide concurrency floor and
     # 429-storm drain thresholds. When a model has emitted >= 429_storm_threshold
     # 429s in 429_storm_window_seconds, the proxy synthesises a 503 with
@@ -1103,6 +1109,7 @@ def load_config(path: str | Path | None) -> LMOConfig:
         canaries=_parse_canaries(data.get("canaries")),
         live_discovery_timeout_seconds=float(data.get("live_discovery_timeout_seconds", 2.0)),
         live_discovery_cache_seconds=float(data.get("live_discovery_cache_seconds", 0.0)),
+        live_discovery_stale_seconds=float(data.get("live_discovery_stale_seconds", 0.0)),
         canary_interval_seconds=float(data.get("canary_interval_seconds", 0.0)),
         openclaw_config_path=_optional_path(data.get("openclaw_config_path")),
         fleet_sync=data.get("fleet_sync", {}) or {},
