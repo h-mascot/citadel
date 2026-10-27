@@ -173,3 +173,124 @@ approval, push, restart, shared-checkout edit, dependency upgrade, reset,
 stash, or discarded work occurred. Existing untracked `.lane/` launcher
 artifacts were preserved; the launcher uses
 `--output-last-message .lane/last-message-resume2.md` for the final status.
+
+## G3 — terminal stream taxonomy (2026-10-27)
+
+This section records the G3 lane; the earlier G2 history above is preserved.
+
+- Worktree: `/Users/enterprise/Code/citadel-worktrees/obs-wave1-g3`.
+- Branch: `feat/obs-wave1-stream-taxonomy`; base: merge `17a614d`.
+- Implementation: `a0cb9b138a39135d050eb0e77b8f6b1a10c08dff`.
+- Host readback: `mac.lan`. The user explicitly authorized the default engine.
+- Read the authoritative SPEC sections 10.4, 10.5, 10.7, 10.8, edge cases,
+  V02/V09 and relevant V04/V06 requirements before implementation.
+- Retrieved hardening recipe:
+  `/Users/enterprise/.hermes/skills/citadel-hardening-recipe/SKILL.md`, version
+  1.2.1. The user's worktree-only, local-commit, no-restart scope controls this
+  assignment; no deployment, fleet sweep, configuration rewrite, or CI repair
+  was performed.
+
+### Implemented and covered
+
+- Pure bounded incremental SSE/JSON selected-field observer. Versioned Chat,
+  Responses, Messages, Google, and accepted Codex-event contracts; unknown
+  protocols explicitly degrade. No raw body/event retention or per-chunk rows.
+  UTF-8, CRLF, comments, multiline data, large discarded content, partial tails,
+  duplicate/conflicting evidence, state limits, and malformed UTF-8 are tested
+  under equivalent chunk partitions.
+- Independent upstream/provider/downstream facts. Completion followed by a
+  reader error retains provider evidence; proven disconnect, unrelated
+  cancellation, reader failure, and sender failure have distinct causality.
+  Final body execution and flush precede delivery success. Buffered raw chat
+  captures the inherited final flush, including swallowed TimeoutError. Native
+  relays already flush each body chunk; generated streams flush their final
+  frame. Later empty flushes do not rewrite completed body delivery.
+- Observation follows the existing body writes. Parsed Codex events are reused.
+  Initial buffered `IncompleteRead.partial` evidence survives the transport
+  error without another read. Existing buffering, bytes, body order, status,
+  cancellation, and dispatch behavior are preserved. Observer construction,
+  feed/event, finish, writer initialization, and admission failures fail open.
+- Additive `request_stream_outcomes` schema, instance-keyed immutable summaries,
+  enum/reason constraints, targeted conflict handling, and parameterized reads.
+  Fixed asynchronous SQLite writer: 4,096 retained envelopes including retry
+  ownership, 32 MiB payload accounting, batches of at most 128, retry ownership
+  at most 30 seconds, backoff at most 1 second, drain at most 10 seconds.
+  Dropped/failed/pending accounting uses sanitized diagnostics outside SQLite.
+- Real loopback lifecycle tests cover gated bodies, context lifetime/cleanup,
+  actual client RST, exact sender failure seams, and flag-off/on body parity.
+  Provider matrix and explicit source-versus-simulated evidence are documented
+  in `docs/obs-wave1-stream-protocols.md`.
+
+### Verification and review
+
+- Initial restricted-sandbox combined tests: exit 1 because 127.0.0.1 bind was
+  denied; authorized loopback reruns used escalated test execution.
+- Iterative focused failures exposed fixture synchronization and internal Codex
+  alias setup issues, both fixed. A final focused result is recorded below.
+- First broad run started before files were frozen: exit 1, 846 passed,
+  2 failed, 2 skipped, 6 deselected, 287 subtests passed in 340.21s. Failures:
+  Codex incremental stream timed out; source inspection read an incoherent
+  function slice while server.py changed. Targeted frozen recheck of those
+  tests: exit 0, 3 passed in 3.11s. The final frozen broad result is below.
+- `python -m py_compile lmo/*.py`: exit 0.
+- `git diff --check`: exit 0.
+- Independent correctness review found and verified fixes for malformed-UTF-8
+  chunk dependence and inherited-final-flush TimeoutError. Final review returned
+  no findings. Writer review also cleared batch references before returning
+  retained-memory capacity, on success and retry expiry.
+- `codex-review` skill helper: initial sandbox exit 1 (local app-server client
+  initialization denied), escalated runs exit 0. Final command:
+  `/Users/enterprise/.codex/skills/codex-review/scripts/codex-review --mode local --output .lane/codex-review-final.txt`.
+  Its own focused execution passed all 79 tests. Two advisory findings were
+  consciously rejected after source/contract review: precommit reader failures
+  must not create request summaries (SPEC 10.7 limits summaries to committed
+  2xx downstream streams); a later empty inherited flush cannot invalidate
+  body bytes already accepted by the native/generated relay's final send.
+  The latter adjudication was independently confirmed. G4 owns attempt rows
+  for nonforwarded accepted upstream attempts.
+- Local staging/implementation commit: exit 0; explicit paths excluded `.lane/`.
+
+### Integration boundaries and deferred release proof
+
+G4 owns `attempt_usage_ledger`, per-dispatch usage/attribution, and insertion of
+the serving attempt with its summary. G3 exposes a transactional
+`insert_stream_outcome(summary, attempt_insert=...)` hook; the standalone G3
+writer does not claim that the absent G4 ledger is atomically persisted. An
+initial upstream failure before downstream commitment is finalized once and
+logged, but correctly has no request-summary row. No invented attempt ledger,
+usage extraction, or billing completeness claim is made here.
+
+The provider fixtures verify configured protocol routing and deterministic
+local behavior, not authenticated live-provider contracts. Full V05/G4 usage
+coverage, V07 performance measurements, V08 prior-executable rollback proof,
+crash durability, production enablement, and deployment remain outside this
+lane. Pending records can be lost on abrupt process exit or sustained storage
+failure, as specified. No GPT-6 Pro advisor evidence is claimed for this run.
+
+No shared-checkout or production edits, pushes, service restarts, dependency
+changes, resets, stashes, or discarded work occurred. `.lane/` stays untracked.
+
+### Final frozen G3 regression receipt
+
+Implementation `a0cb9b138a39135d050eb0e77b8f6b1a10c08dff`, exact requested
+regression command (only the six user-specified baseline exclusions):
+
+```sh
+python -m pytest -q \
+  --deselect=tests/test_benign_disconnect_logging.py::BenignDisconnectLoggingCase::test_genuine_handler_exception_still_reaches_default_handler \
+  --deselect=tests/test_codex_smoke.py::CodexCompatibilitySmokeTests::test_real_openai_compatible_chat_request_through_codex_adapter \
+  --deselect=tests/test_codex_transport.py::CodexTransportSecurityTests::test_duplicate_stale_id_terminates_child \
+  --deselect=tests/test_codex_transport.py::CodexTransportSecurityTests::test_environment_is_explicit_minimal_and_caller_allowlisted \
+  --deselect=tests/test_codex_transport.py::CodexTransportSecurityTests::test_long_host_path_is_normalized_to_bounded_absolute_entries \
+  --deselect=tests/test_codex_transport.py::CodexTransportSecurityTests::test_notification_is_demultiplexed_before_matching_response
+```
+
+Exit **0**: **852 passed, 2 skipped, 6 deselected, 287 subtests passed in
+353.82s**. The 773-pass stated baseline gains 79 G3 tests with zero new
+failures. Full output: `.lane/regression-final.log` (intentionally untracked).
+
+`python -m pytest tests/test_obs_wave1_v02*.py tests/test_obs_wave1_v09*.py -q`
+at the same implementation: exit **0**, **79 passed in 30.36s**. Full output:
+`.lane/focused-final.log`. Final `python -m py_compile lmo/*.py` and
+`git diff --check`: both exit **0**. The final receipt is committed separately
+with prefix `docs(obs-wave1-g3):`; implementation files remain unchanged.
