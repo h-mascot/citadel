@@ -576,7 +576,7 @@ class StateStore:
             count = int(payload.get("request_count", 0) or 0) + 1
             payload.update({"active_requests": active, "request_count": count, "last_request_started_at": now, "state": "busy"})
             self.conn.execute("update model_snapshots set payload=?, checked_at=? where model_id=?", (json.dumps(payload, sort_keys=True), now, model_id))
-            request_id = str(request_payload.get("trace_id") or request_payload.get("request_id") or uuid.uuid4())
+            request_id = str(request_payload.get("request_instance_id") or request_payload.get("trace_id") or request_payload.get("request_id") or uuid.uuid4())
             request_payload.update({"request_id": request_id, "model_id": model_id, "started_at": now})
             self.conn.execute(
                 "insert or replace into active_model_requests (request_id, ts, model_id, caller, payload) values (?, ?, ?, ?, ?)",
