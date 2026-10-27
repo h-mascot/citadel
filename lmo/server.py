@@ -7,6 +7,7 @@ import hmac
 import io
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -1473,6 +1474,38 @@ class LMOHandler(BaseHTTPRequestHandler):
         _auth_error(self, "proxy")
         return False
 
+    def _client_gone(self) -> bool:
+        """Best-effort check that the client socket is still connected.
+
+        Polls the request socket for readable data (MSG_DONTWAIT via select)
+        while admission-queued. A readable socket at this point means the
+        peer sent FIN/RST (no pipelined request body is possible: the full
+        body was consumed before queueing). Returns False when the probe
+        cannot run (non-socket connection, SSL, doubles in tests).
+        Queued-request disconnect cancellation (2026-10-27).
+        """
+        import select as _select
+
+        conn = getattr(self, "connection", None)
+        sock = getattr(conn, "sock", None) if conn is not None else None
+        if sock is None:
+            if conn is None:
+                return False
+            sock = conn
+        try:
+            readable, _, _ = _select.select([sock], [], [], 0)
+        except (OSError, ValueError, TypeError):
+            return False
+        if not readable:
+            return False
+        try:
+            data = sock.recv(1, socket.MSG_DONTWAIT | socket.MSG_PEEK)
+        except BlockingIOError:
+            return False
+        except (ConnectionResetError, OSError):
+            return True
+        return data == b""
+
     def _read_body(self) -> dict[str, Any]:
         raw_header = self.headers.get("Content-Length", "0") or "0"
         try:
@@ -2840,6 +2873,7 @@ class LMOHandler(BaseHTTPRequestHandler):
         queue_started = time.time()
         queue_attempts = 0
         queue_deadline = queue_started + queue_timeout_seconds
+        queue_client_gone = False
         begin_result: dict[str, Any] = {}
         while True:
             queue_attempts += 1
@@ -2854,11 +2888,30 @@ class LMOHandler(BaseHTTPRequestHandler):
                 break
             if queue_timeout_seconds <= 0 or time.time() >= queue_deadline:
                 break
+            # Queued-request disconnect cancellation (2026-10-27): the HTTP
+            # client that abandoned this request (e.g. idle-stream timeout
+            # kill + retry) must not leave this request queued only to be
+            # admitted into the engine after the peer is gone. Drop it now;
+            # no slot is held, so nothing is released.
+            if self._client_gone():
+                queue_client_gone = True
+                break
             time.sleep(min(queue_poll_seconds, max(0.0, queue_deadline - time.time())))
         queue_wait_ms = int((time.time() - queue_started) * 1000)
         if queue_attempts > 1 or queue_wait_ms > 0:
             trace["queue_attempts"] = queue_attempts
             trace["queue_wait_ms"] = queue_wait_ms
+        if queue_client_gone:
+            self._client_disconnected = True
+            trace.update({
+                "status": 499,
+                "ok": False,
+                "error_type": "client_disconnected_queued",
+                "latency_ms": int((time.time() - started) * 1000),
+            })
+            self._save_trace(trace)
+            self.close_connection = True
+            return
         if begin_result.get("reason") == "residency_changed":
             trace.update({"status": 503, "ok": False, "error_type": "residency_changed", "latency_ms": int((time.time() - started) * 1000)})
             self._save_trace(trace)
@@ -3978,6 +4031,7 @@ class LMOHandler(BaseHTTPRequestHandler):
         queue_started = time.time()
         queue_attempts = 0
         queue_deadline = queue_started + queue_timeout_seconds
+        queue_client_gone = False
         begin_result: dict[str, Any] = {}
         while True:
             queue_attempts += 1
@@ -3992,11 +4046,30 @@ class LMOHandler(BaseHTTPRequestHandler):
                 break
             if queue_timeout_seconds <= 0 or time.time() >= queue_deadline:
                 break
+            # Queued-request disconnect cancellation (2026-10-27): the HTTP
+            # client that abandoned this request (e.g. idle-stream timeout
+            # kill + retry) must not leave this request queued only to be
+            # admitted into the engine after the peer is gone. Drop it now;
+            # no slot is held, so nothing is released.
+            if self._client_gone():
+                queue_client_gone = True
+                break
             time.sleep(min(queue_poll_seconds, max(0.0, queue_deadline - time.time())))
         queue_wait_ms = int((time.time() - queue_started) * 1000)
         if queue_attempts > 1 or queue_wait_ms > 0:
             trace["queue_attempts"] = queue_attempts
             trace["queue_wait_ms"] = queue_wait_ms
+        if queue_client_gone:
+            self._client_disconnected = True
+            trace.update({
+                "status": 499,
+                "ok": False,
+                "error_type": "client_disconnected_queued",
+                "latency_ms": int((time.time() - started) * 1000),
+            })
+            self._save_trace(trace)
+            self.close_connection = True
+            return
         if begin_result.get("reason") == "residency_changed":
             trace.update({"status": 503, "ok": False, "error_type": "residency_changed", "latency_ms": int((time.time() - started) * 1000)})
             self._save_trace(trace)
