@@ -6,12 +6,22 @@ from dataclasses import replace
 import json
 import http.client
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
 
 from .catalog import _record
 from .config import Policy
+
+# Single-flight discovery (2026-10-27): concurrent requests resolving the same
+# live alias previously each ran their own /models + /health probe round over
+# the lane transport (an SSH port forward for the DGX lanes). Under queue
+# pressure every caller re-probed simultaneously, multiplying tunnel latency
+# past the per-probe deadline and failing the whole route closed. Callers now
+# join the in-flight round for the same alias id and share its result.
+_DISCOVERY_LOCK = threading.Lock()
+_DISCOVERY_INFLIGHT: dict = {}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -23,9 +33,9 @@ class _LaneUnavailable(Exception):
     """Transport-level failure on one lane; only that lane is skipped."""
 
 
-def _read(url, headers):
+def _read(url, headers, timeout: float = 2.0):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-    with opener.open(urllib.request.Request(url, headers=headers), timeout=2) as response:
+    with opener.open(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
         raw = response.read(262145)
         declared = response.headers.get("Content-Length")
     if len(raw) > 262144:
@@ -43,10 +53,10 @@ def _read(url, headers):
     return payload
 
 
-def _probe(endpoint, auth_cache):
+def _probe(endpoint, auth_cache, timeout: float = 2.0):
     headers = auth_cache.auth_headers(endpoint)
     try:
-        payload = _read(endpoint.base_url.rstrip("/") + "/models", headers)
+        payload = _read(endpoint.base_url.rstrip("/") + "/models", headers, timeout)
     except _LaneUnavailable:
         return []
     except urllib.error.HTTPError:
@@ -72,7 +82,7 @@ def _probe(endpoint, auth_cache):
         health_url = health_url[:-3]
     capacity, source = 1, "conservative"
     try:
-        health = _read(health_url + "/health", headers)
+        health = _read(health_url + "/health", headers, timeout)
     except urllib.error.HTTPError as exc:
         if exc.code not in (404, 405):
             raise ValueError("live health unavailable") from exc
@@ -97,13 +107,13 @@ def _probe(endpoint, auth_cache):
     return [(endpoint, model, capacity, source)]
 
 
-def discover_live_alias(alias, config, auth_cache):
+def _run_discovery(alias, config, auth_cache, timeout):
     endpoints = {endpoint.name: endpoint for endpoint in config.endpoints}
     selected = [endpoints[name] for name in alias.live_endpoints]
     unavailable = replace(alias, target="live:unavailable", max_concurrent_requests=1)
     try:
         with ThreadPoolExecutor(max_workers=len(selected)) as pool:
-            candidates = [candidate for batch in pool.map(lambda endpoint: _probe(endpoint, auth_cache), selected) for candidate in batch]
+            candidates = [candidate for batch in pool.map(lambda endpoint: _probe(endpoint, auth_cache, timeout), selected) for candidate in batch]
     except (OSError, ValueError, http.client.HTTPException):
         return None, unavailable
     if len(candidates) != 1 or candidates[0][1] is None:
@@ -115,3 +125,75 @@ def discover_live_alias(alias, config, auth_cache):
                      error=None, now=time.time()).to_dict()
     record.update(live_capacity=limit, capacity_source=source)
     return record, replace(alias, target=record["id"], max_concurrent_requests=limit)
+
+
+def _evict_shared(alias_id):
+    with _DISCOVERY_LOCK:
+        entry = _DISCOVERY_INFLIGHT.get(alias_id)
+        if entry is not None and isinstance(entry[1], tuple) and entry[1][0] == "_shared_result":
+            _DISCOVERY_INFLIGHT.pop(alias_id, None)
+
+
+def discover_live_alias(alias, config, auth_cache):
+    timeout = alias.live_discovery_timeout_seconds
+    if timeout is None:
+        timeout = getattr(config, "live_discovery_timeout_seconds", 2.0)
+    timeout = max(0.05, float(timeout))
+
+    with _DISCOVERY_LOCK:
+        entry = _DISCOVERY_INFLIGHT.get(alias.id)
+        done = None
+        if entry is not None:
+            done = entry[0]
+            shared = entry[1]
+        else:
+            shared = None
+    if done is not None:
+        # Either a probe round is in flight (join it) or a shared result is
+        # still inside its cache window (reuse it verbatim).
+        if isinstance(shared, tuple) and shared[0] == "_shared_result":
+            return shared[1], shared[2]
+        done.wait()
+
+    with _DISCOVERY_LOCK:
+        entry = _DISCOVERY_INFLIGHT.get(alias.id)
+        if entry is not None:
+            done = entry[0]
+            shared = entry[1]
+        else:
+            done = threading.Event()
+            _DISCOVERY_INFLIGHT[alias.id] = (done, None)
+            leader = True
+        leader = entry is None
+    if not leader:
+        done.wait()
+        with _DISCOVERY_LOCK:
+            entry = _DISCOVERY_INFLIGHT.get(alias.id)
+        if entry is not None and isinstance(entry[1], tuple) and entry[1][0] == "_shared_result":
+            shared = entry[1]
+            return shared[1], shared[2]
+        return _run_discovery(alias, config, auth_cache, timeout)
+
+    try:
+        record, resolved = _run_discovery(alias, config, auth_cache, timeout)
+        window = alias.live_discovery_cache_seconds
+        if window is None:
+            window = getattr(config, "live_discovery_cache_seconds", 0.0)
+        window = float(window)
+        if window > 0 and record is not None:
+            _DISCOVERY_INFLIGHT[alias.id] = (done, ("_shared_result", record, resolved))
+            done.set()
+            timer = threading.Timer(window, _evict_shared, args=(alias.id,))
+            timer.daemon = True
+            timer.start()
+        else:
+            _DISCOVERY_INFLIGHT.pop(alias.id, None)
+            done.set()
+        return record, resolved
+    except BaseException:
+        with _DISCOVERY_LOCK:
+            entry = _DISCOVERY_INFLIGHT.get(alias.id)
+            if entry is not None and entry[0] is done:
+                _DISCOVERY_INFLIGHT.pop(alias.id, None)
+                done.set()
+        raise

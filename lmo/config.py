@@ -275,6 +275,10 @@ class ModelAlias:
     max_concurrent_requests: int | None = None
     failover: FailoverPolicy | None = None
     live_endpoints: list[str] = field(default_factory=list)
+    # Per-alias overrides for the fleet-wide live-discovery knobs; None means
+    # inherit the LMOConfig defaults above.
+    live_discovery_timeout_seconds: float | None = None
+    live_discovery_cache_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.live_endpoints, list) or any(
@@ -317,6 +321,13 @@ class LMOConfig:
     canary_interval_seconds: float = 0.0
     openclaw_config_path: Path | None = None
     fleet_sync: dict[str, Any] = field(default_factory=dict)
+    # Live-alias discovery tuning (2026-10-27): lanes reached over SSH port
+    # forwards can take >2s for /models + /health under load, which the old
+    # hard-coded 2s deadline classified as "lane unavailable" -> 404
+    # model_not_routeable. These knobs widen that deadline and allow a short
+    # shared discovery window so concurrent requests join one probe round.
+    live_discovery_timeout_seconds: float = 2.0
+    live_discovery_cache_seconds: float = 0.0
     # Fable 5 hardening (2026-06-17): fleet-wide concurrency floor and
     # 429-storm drain thresholds. When a model has emitted >= 429_storm_threshold
     # 429s in 429_storm_window_seconds, the proxy synthesises a 503 with
@@ -1090,6 +1101,8 @@ def load_config(path: str | Path | None) -> LMOConfig:
         trace_payload_hashes=bool(data.get("trace_payload_hashes", True)),
         trace_retention_limit=int(data.get("trace_retention_limit", 10_000)),
         canaries=_parse_canaries(data.get("canaries")),
+        live_discovery_timeout_seconds=float(data.get("live_discovery_timeout_seconds", 2.0)),
+        live_discovery_cache_seconds=float(data.get("live_discovery_cache_seconds", 0.0)),
         canary_interval_seconds=float(data.get("canary_interval_seconds", 0.0)),
         openclaw_config_path=_optional_path(data.get("openclaw_config_path")),
         fleet_sync=data.get("fleet_sync", {}) or {},

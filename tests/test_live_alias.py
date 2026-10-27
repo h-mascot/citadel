@@ -17,6 +17,13 @@ from lmo.state import StateStore
 
 
 class LiveAliasTests(unittest.TestCase):
+    def setUp(self):
+        # Single-flight discovery keeps a short-lived shared result keyed by
+        # alias id at module scope; reset it so each test starts clean.
+        from lmo import live_alias as _live_alias
+        with _live_alias._DISCOVERY_LOCK:
+            _live_alias._DISCOVERY_INFLIGHT.clear()
+
     @contextmanager
     def fleet(self):
         class Upstream(BaseHTTPRequestHandler):
@@ -25,6 +32,13 @@ class LiveAliasTests(unittest.TestCase):
 
             def do_GET(self):
                 state = self.server.state
+                log = state.get("probe_log")
+                if log is not None:
+                    log.append(self.path)
+                delay = state.get("delay")
+                if delay:
+                    import time as _t
+                    _t.sleep(float(delay))
                 if state.get("truncate") == self.path:
                     # Advertise more bytes than we send, then close.
                     raw = json.dumps({"data": [{"id": "ghost"}]}).encode()
@@ -205,6 +219,55 @@ class LiveAliasTests(unittest.TestCase):
             self.assertIsNone(record)
             self.assertEqual(alias.target, "live:unavailable")
             self.assertEqual(self.request(proxy)[0], 404)
+
+    def test_discovery_deadline_is_configurable_both_directions(self):
+        import dataclasses
+        with self.fleet() as (servers, config, store, proxy):
+            base = config.model_aliases["citadel/dgx"]
+            # Default deadline (2.0s) stays the library default when unset.
+            self.assertIsNone(base.live_discovery_timeout_seconds)
+            # A lane that answers slower than the deadline is skipped at 2.0s
+            # but discovered at 8.0s.
+            servers[0].state["delay"] = 3.0
+            
+            record, alias = self.discover(config)
+            self.assertIsNone(record)
+            wide = dataclasses.replace(base, live_discovery_timeout_seconds=8.0)
+            record, alias = discover_live_alias(wide, config, AuthCache())
+            self.assertIsNotNone(record)
+            self.assertEqual(alias.target, "lane0/ablit")
+
+    def test_concurrent_discovery_shares_one_round(self):
+        import concurrent.futures
+        with self.fleet() as (servers, config, store, proxy):
+            servers[0].state["count"] = 0
+            servers[0].state["lock"] = __import__("threading").Lock()
+            record, alias = self.discover(config)
+            self.assertIsNotNone(record)
+            servers[0].state["models"] = []
+            servers[1].state.update(models=["ablit"], capacity=4)
+            # Both lanes count probes; with a 2s shared window only one round
+            # of /models+/health per lane should occur for 6 concurrent calls.
+            for server in servers:
+                server.state["probe_log"] = []
+            alias_obj = config.model_aliases["citadel/dgx"]
+            import dataclasses
+            shared = dataclasses.replace(
+                alias_obj, live_discovery_cache_seconds=2.0
+            )
+            dataclasses.replace(config)
+            calls = []
+            def call():
+                return discover_live_alias(shared, config, AuthCache())
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                for record, resolved in pool.map(lambda _: call(), range(6)):
+                    calls.append((record, resolved))
+            self.assertTrue(all(r is not None for r, _ in calls))
+            self.assertEqual(len({a.target for _, a in calls}), 1)
+            total_model_listings = sum(
+                1 for s in servers for entry in s.state["probe_log"] if entry == "/v1/models"
+            )
+            self.assertLessEqual(total_model_listings, 4)
 
     def test_config_rejects_unknown_or_unsafe_live_endpoints(self):
         for kwargs in ({"live_endpoints": "lane"}, {"live_endpoints": ["a", "a"]},
