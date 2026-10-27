@@ -9,6 +9,7 @@ import uuid
 from typing import Any
 
 from .catalog import ModelRecord
+from .stream_outcome_store import SCHEMA as STREAM_OUTCOME_SCHEMA, StreamOutcomeWriter, insert_summary
 
 SCHEMA = """
 create table if not exists model_snapshots (
@@ -104,10 +105,41 @@ class StateStore:
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
-        self.conn.executescript(SCHEMA)
+        self.conn.executescript(SCHEMA + STREAM_OUTCOME_SCHEMA)
+        self._stream_outcome_writer = None
         self.conn.commit()
 
+    def start_stream_outcome_writer(self) -> StreamOutcomeWriter:
+        with self._lock:
+            if self._stream_outcome_writer is None:
+                self._stream_outcome_writer = StreamOutcomeWriter(self.path)
+            return self._stream_outcome_writer
+
+    def admit_stream_outcome(self, summary: dict[str, Any]) -> bool:
+        return self.start_stream_outcome_writer().admit(summary)
+
+    def drain_stream_outcomes(self, timeout: float = 10.0) -> bool:
+        writer = self._stream_outcome_writer
+        return writer is None or writer.drain(timeout)
+
+    def insert_stream_outcome(self, summary: dict[str, Any], attempt_insert=None) -> str:
+        """Atomic serving-attempt/summary hook for the attempt-ledger lane."""
+        with self._lock, self.conn:
+            return insert_summary(self.conn, summary, attempt_insert)
+
+    def request_stream_outcomes(self, correlation_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            sql = "SELECT * FROM request_stream_outcomes"
+            params = ()
+            if correlation_id is not None:
+                sql += " WHERE correlation_id=?"
+                params = (correlation_id,)
+            sql += " ORDER BY request_instance_id, attempt_ordinal"
+            return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
     def close(self) -> None:
+        if self._stream_outcome_writer is not None:
+            self._stream_outcome_writer.close()
         with self._lock:
             self.conn.close()
 
