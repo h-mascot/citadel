@@ -121,6 +121,8 @@ def test_provider_route_terminal_summary_and_body_parity(tmp_path, monkeypatch, 
                                          headers=[('X-Citadel-Trace-Id', 'provider-fixture')], body=json.dumps(body).encode())
             assert status == 200, result
             assert finished.wait(5)
+            if enabled:
+                assert server.ledger_writer.drain(timeout=10)
             assert store.drain_stream_outcomes(timeout=10)
             rows = store.request_stream_outcomes()
             assert len(rows) == int(enabled)

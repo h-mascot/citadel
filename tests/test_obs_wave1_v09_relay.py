@@ -82,11 +82,15 @@ def test_codex_summary_uses_native_incomplete_turn_evidence():
     from lmo.usage_ledger import RequestLedger
 
     class Writer:
+        def __init__(self):
+            self.submissions = []
+
         def submit(self, record, request_summary=None):
-            pass
+            self.submissions.append((record, request_summary))
 
     handler = Handler()
-    owner = RequestLedger(Writer(), {'request_instance_id': 'instance', 'trace_id': 'public'})
+    writer = Writer()
+    owner = RequestLedger(writer, {'request_instance_id': 'instance', 'trace_id': 'public'})
     handler._ledger = owner
     attempt = owner.begin(
         provider='codex',
@@ -109,8 +113,9 @@ def test_codex_summary_uses_native_incomplete_turn_evidence():
         handler,
         iter([{'choices': [{'delta': {}, 'finish_reason': 'stop'}]}]),
     )
+    owner.finish_pending()
 
-    [summary] = handler.server.store.rows
+    [summary] = [summary for _, summary in writer.submissions if summary is not None]
     assert summary['upstream_stream_outcome'] == 'incomplete'
 
 
@@ -119,11 +124,15 @@ def test_codex_summary_uses_serving_ledger_ordinal_after_retry():
     from lmo.usage_ledger import RequestLedger
 
     class Writer:
+        def __init__(self):
+            self.submissions = []
+
         def submit(self, record, request_summary=None):
-            pass
+            self.submissions.append((record, request_summary))
 
     handler = Handler()
-    owner = RequestLedger(Writer(), {'request_instance_id': 'instance', 'trace_id': 'public'})
+    writer = Writer()
+    owner = RequestLedger(writer, {'request_instance_id': 'instance', 'trace_id': 'public'})
     handler._ledger = owner
     rejected = owner.begin(
         provider='codex',
@@ -160,9 +169,55 @@ def test_codex_summary_uses_serving_ledger_ordinal_after_retry():
         'observation_reason': None,
     }
     observation.finish('completed', 'final_send_completed')
+    owner.finish_pending()
 
-    [summary] = handler.server.store.rows
+    [summary] = [summary for _, summary in writer.submissions if summary is not None]
     assert summary['attempt_ordinal'] == 2
+
+
+def test_stream_summary_is_submitted_atomically_with_serving_attempt():
+    from lmo.server import _StreamLifecycle
+    from lmo.usage_ledger import RequestLedger
+
+    class Writer:
+        def __init__(self):
+            self.submissions = []
+
+        def submit(self, record, request_summary=None):
+            self.submissions.append((record, request_summary))
+
+    writer = Writer()
+    handler = Handler()
+    owner = RequestLedger(writer, {'request_instance_id': 'instance', 'trace_id': 'public'})
+    handler._ledger = owner
+    attempt = owner.begin(
+        provider='codex',
+        route_id='route',
+        protocol_adapter='codex-app-server-v2',
+        model_requested='requested',
+        model_resolved='resolved',
+        upstream_model='wire',
+    )
+    attempt.http_status = 200
+    attempt.response_mode = 'stream'
+    owner.mark_served()
+    owner.downstream_finished('completed')
+
+    observation = _StreamLifecycle(handler, 'codex-generated-chat-v1')
+    observation.upstream = {
+        'upstream_stream_outcome': 'completed',
+        'provider_terminal_kind': 'completed',
+        'upstream_termination_reason': None,
+        'observation_status': 'complete',
+        'observation_reason': None,
+    }
+    observation.finish('completed', 'final_send_completed')
+    owner.finish_pending()
+
+    assert handler.server.store.rows == []
+    [(record, summary)] = writer.submissions
+    assert summary is not None
+    assert summary['attempt_ordinal'] == record['attempt_ordinal'] == 1
 
 
 def test_non_disconnect_send_failure_is_failed():
@@ -184,6 +239,8 @@ def test_real_responses_path_byte_parity_and_single_summary(boundary):
         with boundary(enabled=enabled, endpoint_kind='openai-responses') as (server, store, upstream):
             status, _, data = request(server, method='POST', path='/v1/responses', body=payload)
             results.append((status, data))
+            if enabled:
+                assert server.ledger_writer.drain(timeout=10)
             assert store.drain_stream_outcomes()
             rows = store.request_stream_outcomes()
             assert len(rows) == int(enabled)
@@ -238,10 +295,9 @@ def test_cancellation_propagates_without_claiming_client_disconnect():
 def test_real_summary_waits_for_body_and_retains_context(boundary, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     import threading
-    from lmo.server import request_identity
     with boundary(endpoint_kind='openai-responses') as (server, store, upstream):
         upstream.body_gate = threading.Event()
-        admitted = []
+        persisted = []
         from lmo.server import LMOHandler
         committed = threading.Event()
         original_headers = LMOHandler.end_headers
@@ -250,25 +306,27 @@ def test_real_summary_waits_for_body_and_retains_context(boundary, monkeypatch):
             if handler.path == '/v1/responses':
                 committed.set()
         monkeypatch.setattr(LMOHandler, 'end_headers', end_headers)
-        original = store.admit_stream_outcome
-        def capture(row):
-            admitted.append((row, request_identity.get()))
-            return original(row)
-        monkeypatch.setattr(store, 'admit_stream_outcome', capture)
+        original = store.insert_attempt_usage
+        def capture(record, *, request_summary=None):
+            result = original(record, request_summary=request_summary)
+            persisted.append((record, request_summary))
+            return result
+        monkeypatch.setattr(store, 'insert_attempt_usage', capture)
         with ThreadPoolExecutor() as pool:
             pending = pool.submit(request, server, method='POST', path='/v1/responses', body=b'{"model":"test/model","stream":true,"input":"hello"}')
             # Receiving headers proves the downstream stream is committed,
             # while the gated upstream body cannot yet have finalized.
             assert committed.wait(timeout=5)
             assert not pending.done()
-            assert admitted == []
+            assert persisted == []
             upstream.body_gate.set()
             assert pending.result(timeout=5)[0] == 200
-        assert store.drain_stream_outcomes()
-        assert len(admitted) == 1
-        row, context = admitted[0]
-        assert context == (row['correlation_id'], row['request_instance_id'])
-        assert request_identity.get() is None
+        assert server.ledger_writer.drain(timeout=10)
+        assert len(persisted) == 1
+        record, row = persisted[0]
+        assert row is not None
+        assert row['correlation_id'] == record['correlation_id']
+        assert row['request_instance_id'] == record['request_instance_id']
 
 
 def test_real_client_reset_stops_unfinished_upstream(boundary, monkeypatch):
@@ -282,12 +340,12 @@ def test_real_client_reset_stops_unfinished_upstream(boundary, monkeypatch):
     with boundary(endpoint_kind='openai-responses') as (server, store, upstream):
         upstream.body_gate = threading.Event()
         finalized = threading.Event()
-        original = store.admit_stream_outcome
-        def capture(row):
-            result = original(row)
+        original = store.insert_attempt_usage
+        def capture(record, *, request_summary=None):
+            result = original(record, request_summary=request_summary)
             finalized.set()
             return result
-        monkeypatch.setattr(store, 'admit_stream_outcome', capture)
+        monkeypatch.setattr(store, 'insert_attempt_usage', capture)
         connection = socket.create_connection(('127.0.0.1', server.server_port), timeout=5)
         body = b'{"model":"test/model","stream":true,"input":"hi"}'
         connection.sendall(b'POST /v1/responses HTTP/1.0\r\nHost: localhost\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body)
@@ -298,7 +356,7 @@ def test_real_client_reset_stops_unfinished_upstream(boundary, monkeypatch):
         connection.close()
         upstream.body_gate.set()
         assert finalized.wait(timeout=5)
-        assert store.drain_stream_outcomes()
+        assert server.ledger_writer.drain(timeout=10)
         [row] = store.request_stream_outcomes()
         assert row['upstream_stream_outcome'] == 'client_closed'
         assert row['downstream_stream_outcome'] == 'client_closed'
@@ -306,6 +364,7 @@ def test_real_client_reset_stops_unfinished_upstream(boundary, monkeypatch):
 
 def test_buffered_chat_observation_follows_existing_body_send(boundary, monkeypatch):
     from lmo import server as module
+    from lmo.server import LMOHandler
     original_feed = module._StreamLifecycle.feed
     calls = []
     def feed(observer, data):
@@ -331,16 +390,17 @@ def test_buffered_chat_observation_follows_existing_body_send(boundary, monkeypa
     with boundary(endpoint_kind='openai') as (server, store, upstream):
         import threading
         finalized = threading.Event()
-        admit = store.admit_stream_outcome
-        def capture(row):
-            result = admit(row)
-            finalized.set()
-            return result
-        monkeypatch.setattr(store, 'admit_stream_outcome', capture)
+        original_handle = LMOHandler.handle_one_request
+        def handle(handler):
+            try:
+                return original_handle(handler)
+            finally:
+                finalized.set()
+        monkeypatch.setattr(LMOHandler, 'handle_one_request', handle)
         status, _, data = request(server, method='POST', path='/v1/chat/completions', body=b'{"model":"test/model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
         assert finalized.wait(timeout=5)
         assert status == 200
-        assert store.drain_stream_outcomes()
+        assert server.ledger_writer.drain(timeout=10)
         assert len(calls) == 1
         assert calls[0] == data
         assert store.request_stream_outcomes()[0]['upstream_stream_outcome'] == 'completed'
@@ -392,18 +452,19 @@ def test_inherited_final_flush_timeout_cannot_be_completed(boundary, monkeypatch
     with boundary(endpoint_kind='openai') as (server, store, upstream):
         import threading
         finalized = threading.Event()
-        admit = store.admit_stream_outcome
-        def capture(row):
-            result = admit(row)
-            finalized.set()
-            return result
-        monkeypatch.setattr(store, 'admit_stream_outcome', capture)
+        original_handle = LMOHandler.handle_one_request
+        def handle(handler):
+            try:
+                return original_handle(handler)
+            finally:
+                finalized.set()
+        monkeypatch.setattr(LMOHandler, 'handle_one_request', handle)
         status, _, data = request(server, method='POST', path='/v1/chat/completions', body=b'{"model":"test/model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
         assert finalized.wait(timeout=5)
         assert status == 200
         # The handler may swallow TimeoutError, but the exact flush observer
         # records failure before that existing exception handling runs.
-        assert store.drain_stream_outcomes()
+        assert server.ledger_writer.drain(timeout=10)
         rows = store.request_stream_outcomes()
         [row] = rows
         assert row['upstream_stream_outcome'] == 'completed'

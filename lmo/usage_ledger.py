@@ -295,11 +295,28 @@ class RequestLedger:
                 return attempt.ordinal
         return None
 
+    def attach_stream_summary(self, summary: dict[str, Any]) -> bool:
+        fields = (
+            'upstream_stream_outcome',
+            'provider_terminal_kind',
+            'upstream_termination_reason',
+            'observation_status',
+            'observation_reason',
+            'downstream_stream_outcome',
+            'downstream_termination_reason',
+        )
+        for attempt in reversed(self.attempts):
+            if attempt._sealed is None and attempt.applicability == 'served':
+                attempt.request_summary = dict(summary)
+                attempt.record.update({field: summary[field] for field in fields if summary.get(field) is not None})
+                return True
+        return False
+
     def finish_pending(self, error: str | None = None) -> None:
         for attempt in self.attempts:
             if attempt.applicability == 'served' and attempt.response_mode == 'stream' and attempt.record['downstream_stream_outcome'] is None:
                 attempt.record.update(downstream_stream_outcome='client_closed' if error == 'client_closed' else 'incomplete', downstream_termination_reason=error or 'server_interrupted')
-            attempt.finish(error=error, downstream_applicability=attempt.applicability)
+            attempt.finish(error=error, downstream_applicability=attempt.applicability, request_summary=attempt.request_summary)
 
 
 class Attempt:
@@ -310,6 +327,7 @@ class Attempt:
         self._sealed: dict[str, Any] | None = None
         self.http_status: int | None = None
         self.response_mode = 'no_response'
+        self.request_summary: dict[str, Any] | None = None
         # Ordinary JSON delivery has no downstream stream classification.
         # A response helper explicitly marks converted or native SSE served.
         self.applicability = 'not_applicable'

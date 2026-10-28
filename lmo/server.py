@@ -333,6 +333,8 @@ class _StreamLifecycle:
                 "finalized_at_utc": datetime.now(timezone.utc).isoformat(),
                 "record_schema_version": 1,
             }
+            if ledger is not None and ledger.attach_stream_summary(row):
+                return
             self.handler.server.store.admit_stream_outcome(row)
         except Exception:
             logging.getLogger(__name__).warning("stream_outcome_admission_failed")
