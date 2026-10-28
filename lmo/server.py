@@ -321,11 +321,12 @@ class _StreamLifecycle:
                 ledger.attach_stream_evidence(self.upstream)
             public, instance = self.handler._boundary_identity
             trace = getattr(self.handler, "_stream_trace", {})
+            serving_ordinal = ledger.serving_attempt_ordinal() if ledger is not None else None
             row = {
                 "request_instance_id": instance,
                 "correlation_id": public,
                 "trace_id": trace.get("trace_id"),
-                "attempt_ordinal": max(1, getattr(self.handler, "_stream_attempt_ordinal", 1)),
+                "attempt_ordinal": serving_ordinal or max(1, getattr(self.handler, "_stream_attempt_ordinal", 1)),
                 **self.upstream,
                 "downstream_stream_outcome": downstream,
                 "downstream_termination_reason": reason,

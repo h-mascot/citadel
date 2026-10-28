@@ -289,6 +289,12 @@ class RequestLedger:
                     return evidence
         return None
 
+    def serving_attempt_ordinal(self) -> int | None:
+        for attempt in reversed(self.attempts):
+            if attempt._sealed is None and attempt.applicability == 'served':
+                return attempt.ordinal
+        return None
+
     def finish_pending(self, error: str | None = None) -> None:
         for attempt in self.attempts:
             if attempt.applicability == 'served' and attempt.response_mode == 'stream' and attempt.record['downstream_stream_outcome'] is None:

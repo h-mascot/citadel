@@ -114,6 +114,57 @@ def test_codex_summary_uses_native_incomplete_turn_evidence():
     assert summary['upstream_stream_outcome'] == 'incomplete'
 
 
+def test_codex_summary_uses_serving_ledger_ordinal_after_retry():
+    from lmo.server import _StreamLifecycle
+    from lmo.usage_ledger import RequestLedger
+
+    class Writer:
+        def submit(self, record, request_summary=None):
+            pass
+
+    handler = Handler()
+    owner = RequestLedger(Writer(), {'request_instance_id': 'instance', 'trace_id': 'public'})
+    handler._ledger = owner
+    rejected = owner.begin(
+        provider='codex',
+        route_id='first-profile',
+        protocol_adapter='codex-app-server-v2',
+        model_requested='requested',
+        model_resolved='resolved',
+        upstream_model='wire',
+        account_id_snapshot='first-profile',
+    )
+    rejected.http_status = 429
+    rejected.response_mode = 'stream'
+    rejected.finish(error='rate_limited', downstream_applicability='not_forwarded')
+    serving = owner.begin(
+        provider='codex',
+        route_id='second-profile',
+        protocol_adapter='codex-app-server-v2',
+        model_requested='requested',
+        model_resolved='resolved',
+        upstream_model='wire',
+        account_id_snapshot='second-profile',
+    )
+    serving.http_status = 200
+    serving.response_mode = 'stream'
+    owner.mark_served()
+    handler._stream_attempt_ordinal = 0
+
+    observation = _StreamLifecycle(handler, 'codex-generated-chat-v1')
+    observation.upstream = {
+        'upstream_stream_outcome': 'completed',
+        'provider_terminal_kind': 'completed',
+        'upstream_termination_reason': None,
+        'observation_status': 'complete',
+        'observation_reason': None,
+    }
+    observation.finish('completed', 'final_send_completed')
+
+    [summary] = handler.server.store.rows
+    assert summary['attempt_ordinal'] == 2
+
+
 def test_non_disconnect_send_failure_is_failed():
     class BadWriter:
         def write(self, data):
