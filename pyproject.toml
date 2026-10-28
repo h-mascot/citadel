@@ -1,0 +1,14 @@
+[project]
+name = "citadel"
+version = "0.1.0"
+description = "Local model control plane for Enterprise."
+requires-python = ">=3.11"
+dependencies = ["PyYAML>=6.0"]
+
+[project.scripts]
+citadel = "lmo.cli:main"
+lmo = "lmo.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["lmo*"]
+exclude = ["config*", "packaging*", "tests*", "docs*", "scripts*", "output*"]

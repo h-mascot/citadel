@@ -1,0 +1,50 @@
+{
+  "timestamp_utc": "2026-10-03T10:48:09.707833+00:00",
+  "environment": {
+    "python": "3.14.7",
+    "endpoint": "loopback fake OpenAI upstream only",
+    "models": 104,
+    "sequential_trials": 40,
+    "concurrency": 8,
+    "concurrent_trials_per_worker": 8
+  },
+  "sequential_nonstream": {
+    "trials": 40,
+    "statuses": {
+      "200": 40
+    },
+    "p50_ms": 7.802,
+    "p95_ms": 9.37,
+    "mean_ms": 7.857
+  },
+  "sequential_stream": {
+    "trials": 40,
+    "statuses": {
+      "200": 40
+    },
+    "p50_ms": 7.818,
+    "p95_ms": 10.207,
+    "mean_ms": 7.842
+  },
+  "concurrent_nonstream": {
+    "trials": 64,
+    "statuses": {
+      "200": 64
+    },
+    "p50_ms": 64.033,
+    "p95_ms": 72.046,
+    "mean_ms": 60.463,
+    "wall_ms": 496.128
+  },
+  "cold_unknown_model": {
+    "status": 404,
+    "latency_ms": 21.678,
+    "upstream_request_delta": 0
+  },
+  "upstream_failure": {
+    "status": 502,
+    "latency_ms": 5.65
+  },
+  "upstream_requests": 155,
+  "network": "none outside 127.0.0.1"
+}

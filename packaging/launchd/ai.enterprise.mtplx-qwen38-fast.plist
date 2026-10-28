@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/enterprise</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+  <key>ExitTimeOut</key>
+  <integer>15</integer>
+  <key>KeepAlive</key>
+  <false/>
+  <key>Label</key>
+  <string>ai.enterprise.mtplx-qwen38-fast</string>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/enterprise/Code/citadel/scripts/mtplx-qwen38-leased-server.py</string>
+    <string>--lease-name</string>
+    <string>qwen38-mtp-fast</string>
+    <string>--model-id</string>
+    <string>qwen3.8-27b-mtp-fast</string>
+    <string>--model-dir</string>
+    <string>/Users/enterprise/.mtplx/models/Youssofal--Qwen3.8-27B-MTPLX-Bare-Speed</string>
+    <string>--manifest</string>
+    <string>/Users/enterprise/Code/citadel/config/mtplx-qwen38-fast-manifest.json</string>
+    <string>--min-free-gb</string>
+    <string>16.0</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>18086</string>
+    <string>--server-bin</string>
+    <string>/Users/enterprise/.local/bin/mtplx</string>
+    <string>--state-dir</string>
+    <string>/Users/enterprise/.citadel/leases</string>
+    <string>--status-url</string>
+    <string>http://100.104.229.62:18100/admin/status</string>
+  </array>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardErrorPath</key>
+  <string>/Users/enterprise/Library/Logs/mtplx-qwen38-fast.err.log</string>
+  <key>StandardOutPath</key>
+  <string>/Users/enterprise/Library/Logs/mtplx-qwen38-fast.out.log</string>
+  <key>WorkingDirectory</key>
+  <string>/Users/enterprise</string>
+</dict>
+</plist>
