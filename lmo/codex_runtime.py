@@ -97,7 +97,7 @@ class _LeasedStream:
                 if (
                     not self._output_seen
                     and not error.accepted
-                    and getattr(error, "code", "") in {"rate_limited", "usage_limit"}
+                    and getattr(error, "code", "") in {"rate_limited", "usage_limit", "protocol_error"}
                     and callable(self._retry_factory)
                 ):
                     replacement = self._retry_factory(error, self._profile_id)
@@ -234,11 +234,14 @@ class PooledCodexAdapter:
 
     @staticmethod
     def _account_failure(error: CodexProviderError) -> AccountFailure:
-        return (
-            AccountFailure.USAGE_LIMIT
-            if getattr(error, "code", "") == "usage_limit"
-            else AccountFailure.RATE_LIMITED
-        )
+        code = getattr(error, "code", "")
+        if code == "usage_limit":
+            return AccountFailure.USAGE_LIMIT
+        if code == "protocol_error":
+            # Pre-acceptance startup failure: bounded-unavailable with the
+            # existing five-second metadata-refresh retry, never rate-limited.
+            return AccountFailure.UNAVAILABLE
+        return AccountFailure.RATE_LIMITED
 
     def _selection_attempt_limit(self) -> int:
         """Bound one request's account-selection work to the pool size."""
@@ -346,10 +349,25 @@ class PooledCodexAdapter:
             except CodexProviderError as error:
                 self._record_auth_failure(selection.profile_id, error)
                 lease.release(error)
-                if not error.accepted and getattr(error, "code", "") in {"rate_limited", "usage_limit"}:
-                    self.pool.record_failure(selection.profile_id, self._account_failure(error))
-                    exclude_profile_id = selection.profile_id
-                    continue
+                if not error.accepted and not error.output_seen:
+                    code = getattr(error, "code", "")
+                    if code in {"rate_limited", "usage_limit"}:
+                        self.pool.record_failure(selection.profile_id, self._account_failure(error))
+                        exclude_profile_id = selection.profile_id
+                        continue
+                    if code == "protocol_error":
+                        # Confirmed pre-acceptance startup failure (initialize,
+                        # thread/start, or a zero-byte turn/start write). The
+                        # transport already closed its child and cached the
+                        # failure, so this profile cannot serve this request.
+                        # Mark it unavailable for bounded metadata-refresh
+                        # recovery and fail over to another healthy account
+                        # inside the same capacity window. Ambiguous or
+                        # accepted turns (accepted=True, or any output seen)
+                        # never reach this branch and are never replayed.
+                        self.pool.record_failure(selection.profile_id, AccountFailure.UNAVAILABLE)
+                        exclude_profile_id = selection.profile_id
+                        continue
                 raise
             except Exception as error:
                 lease.release(error)
