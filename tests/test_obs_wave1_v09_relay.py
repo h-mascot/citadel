@@ -78,6 +78,42 @@ def test_codex_final_send_failure_keeps_completed_upstream():
     assert row['downstream_stream_outcome'] == 'client_closed'
 
 
+def test_codex_summary_uses_native_incomplete_turn_evidence():
+    from lmo.usage_ledger import RequestLedger
+
+    class Writer:
+        def submit(self, record, request_summary=None):
+            pass
+
+    handler = Handler()
+    owner = RequestLedger(Writer(), {'request_instance_id': 'instance', 'trace_id': 'public'})
+    handler._ledger = owner
+    attempt = owner.begin(
+        provider='codex',
+        route_id='route',
+        protocol_adapter='codex-app-server-v2',
+        model_requested='requested',
+        model_resolved='resolved',
+        upstream_model='wire',
+    )
+    attempt.http_status = 200
+    attempt.response_mode = 'stream'
+    attempt.record.update(
+        upstream_stream_outcome='incomplete',
+        provider_terminal_kind='incomplete',
+        upstream_termination_reason='provider_reported_incomplete',
+    )
+    owner.mark_served()
+
+    _sse_stream_response(
+        handler,
+        iter([{'choices': [{'delta': {}, 'finish_reason': 'stop'}]}]),
+    )
+
+    [summary] = handler.server.store.rows
+    assert summary['upstream_stream_outcome'] == 'incomplete'
+
+
 def test_non_disconnect_send_failure_is_failed():
     class BadWriter:
         def write(self, data):

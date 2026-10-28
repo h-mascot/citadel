@@ -268,9 +268,26 @@ class RequestLedger:
     def attach_stream_evidence(self, evidence: dict[str, Any]) -> bool:
         for attempt in reversed(self.attempts):
             if attempt._sealed is None and attempt.applicability == 'served':
-                attempt.record.update(evidence)
+                for field, value in evidence.items():
+                    if value is not None and attempt.record.get(field) is None:
+                        attempt.record[field] = value
                 return True
         return False
+
+    def serving_stream_evidence(self) -> dict[str, Any] | None:
+        fields = (
+            'upstream_stream_outcome',
+            'provider_terminal_kind',
+            'upstream_termination_reason',
+            'observation_status',
+            'observation_reason',
+        )
+        for attempt in reversed(self.attempts):
+            if attempt._sealed is None and attempt.applicability == 'served':
+                evidence = {field: attempt.record.get(field) for field in fields}
+                if evidence['upstream_stream_outcome'] is not None or evidence['provider_terminal_kind'] is not None:
+                    return evidence
+        return None
 
     def finish_pending(self, error: str | None = None) -> None:
         for attempt in self.attempts:

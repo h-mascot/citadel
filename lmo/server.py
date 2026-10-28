@@ -315,6 +315,9 @@ class _StreamLifecycle:
             from datetime import datetime, timezone
             ledger = getattr(self.handler, "_ledger", None)
             if ledger is not None:
+                native = ledger.serving_stream_evidence()
+                if native is not None:
+                    self.upstream.update({key: value for key, value in native.items() if value is not None})
                 ledger.attach_stream_evidence(self.upstream)
             public, instance = self.handler._boundary_identity
             trace = getattr(self.handler, "_stream_trace", {})
