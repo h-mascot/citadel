@@ -259,6 +259,36 @@ def test_buffered_chat_observation_follows_existing_body_send(boundary, monkeypa
         assert store.request_stream_outcomes()[0]['upstream_stream_outcome'] == 'completed'
 
 
+def test_native_http_terminal_evidence_attaches_to_serving_attempt(boundary, monkeypatch):
+    import threading
+    from lmo.server import LMOHandler
+    finalized = threading.Event()
+    original_handle = LMOHandler.handle_one_request
+
+    def handle(handler):
+        try:
+            return original_handle(handler)
+        finally:
+            finalized.set()
+
+    monkeypatch.setattr(LMOHandler, 'handle_one_request', handle)
+    with boundary(endpoint_kind='openai') as (server, store, upstream):
+        status, _, _ = request(
+            server,
+            method='POST',
+            path='/v1/chat/completions',
+            body=b'{"model":"test/model","stream":true,"messages":[{"role":"user","content":"hi"}]}',
+        )
+        assert status == 200
+        assert finalized.wait(timeout=5)
+        assert server.ledger_writer.drain()
+        assert store.drain_stream_outcomes()
+        [summary] = store.request_stream_outcomes()
+        [attempt] = store.attempts_by_correlation_id(summary['correlation_id'])
+        assert summary['upstream_stream_outcome'] == 'completed'
+        assert attempt['upstream_stream_outcome'] == 'completed'
+
+
 def test_inherited_final_flush_timeout_cannot_be_completed(boundary, monkeypatch):
     from lmo.server import LMOHandler
     original = LMOHandler._open_upstream

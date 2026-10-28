@@ -265,6 +265,13 @@ class RequestLedger:
                 attempt.record.update(downstream_stream_outcome=outcome, downstream_termination_reason=reason)
                 return
 
+    def attach_stream_evidence(self, evidence: dict[str, Any]) -> bool:
+        for attempt in reversed(self.attempts):
+            if attempt._sealed is None and attempt.applicability == 'served':
+                attempt.record.update(evidence)
+                return True
+        return False
+
     def finish_pending(self, error: str | None = None) -> None:
         for attempt in self.attempts:
             if attempt.applicability == 'served' and attempt.response_mode == 'stream' and attempt.record['downstream_stream_outcome'] is None:

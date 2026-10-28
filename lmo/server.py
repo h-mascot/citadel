@@ -313,6 +313,9 @@ class _StreamLifecycle:
         self.end_upstream("client_closed" if downstream == "client_closed" else "cancelled")
         try:
             from datetime import datetime, timezone
+            ledger = getattr(self.handler, "_ledger", None)
+            if ledger is not None:
+                ledger.attach_stream_evidence(self.upstream)
             public, instance = self.handler._boundary_identity
             trace = getattr(self.handler, "_stream_trace", {})
             row = {
