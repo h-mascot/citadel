@@ -67,9 +67,70 @@ def proxy_auth_env(config_path: str) -> None:
     print(server_env)
 
 
+def discover_runtime_config(plist_path: str, app_dir: str, service_root: str, tree: str) -> None:
+    bundled = Path(app_dir) / "config/enterprise.example.json"
+    plist = Path(plist_path)
+    if plist.is_file():
+        with plist.open("rb") as handle:
+            args = plistlib.load(handle).get("ProgramArguments") or []
+        if args and args[0] == str(Path(app_dir) / "scripts/run-with-proxy-secret.sh"):
+            if args.count("--config") != 1:
+                raise SystemExit("installed LaunchAgent must specify exactly one --config")
+            index = args.index("--config") + 1
+            if index >= len(args) or not Path(args[index]).is_absolute():
+                raise SystemExit("installed LaunchAgent config path must be absolute")
+            config = Path(args[index])
+            print(Path(tree) / "config/enterprise.example.json" if config == bundled else config)
+            return
+    external = Path(service_root) / "runtime/enterprise.example.json"
+    print(external if external.is_file() else Path(tree) / "config/enterprise.example.json")
+
+
+def smoke_model(config_path: str, requested: str = "") -> None:
+    with open(config_path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    aliases = {**data.get("model_aliases", {}), **data.get("aliases", {})}
+    candidates = {
+        name: value.get("target", "")
+        for name, value in aliases.items()
+        if isinstance(value, dict) and value.get("expose", True)
+        and value.get("enabled", True)
+        and str(value.get("target", "")).startswith("openai-codex/")
+    }
+    if requested.startswith("openai-codex/"):
+        matches = sorted(name for name, target in candidates.items() if target == requested)
+        if not matches:
+            raise SystemExit("Codex smoke requires an exposed alias for " + requested)
+        print("citadel/gpt61-sol" if "citadel/gpt61-sol" in matches else matches[0])
+    elif requested:
+        print(requested)
+    elif data.get("providers", {}).get("openai-codex", {}).get("enabled", False):
+        if not candidates:
+            raise SystemExit("enabled Codex provider has no exposed alias for deployment smoke")
+        print("citadel/gpt61-sol" if "citadel/gpt61-sol" in candidates else sorted(candidates)[0])
+
+
+def smoke_ready(model: str) -> None:
+    for row in json.load(sys.stdin).get("data", []):
+        if row.get("id") != model:
+            continue
+        metadata = row.get("metadata") or {}
+        if any(source.get(key) is False for source in (row, metadata)
+               for key in ("routeable", "target_routeable", "healthy")):
+            break
+        return
+    raise SystemExit(1)
+
+
 def main() -> None:
     command = sys.argv[1]
-    if command == "validate-launch-agents":
+    if command == "discover-runtime-config":
+        discover_runtime_config(*sys.argv[2:])
+    elif command == "smoke-model":
+        smoke_model(*sys.argv[2:])
+    elif command == "smoke-ready":
+        smoke_ready(sys.argv[2])
+    elif command == "validate-launch-agents":
         validate_launch_agents(sys.argv[2:])
     elif command == "proxy-auth-env":
         proxy_auth_env(sys.argv[2])

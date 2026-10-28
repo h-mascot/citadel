@@ -43,13 +43,14 @@ usage() {
     '  promote     Test, archive, install, restart, and smoke the selected commit.' \
     '  rollback    Switch back to PREVIOUS_APP, or to a supplied release SHA.' \
     '  status      Show source/deployment identity and live listener health.' \
+    '  verify      Check config and run a routed generation smoke without restart.' \
     '' \
     'Options for check/promote:' \
     '  --ref REF             Git ref to promote (default: HEAD).' \
     '  --service-root DIR    Runtime root (default: ~/Services/Citadel).' \
-    '  --runtime-config PATH Absolute runtime config (default: app/config/enterprise.example.json).' \
+    '  --runtime-config PATH Absolute runtime config (default: installed LaunchAgent, then runtime/config).' \
     '                        Also accepts absolute CITADEL_RUNTIME_CONFIG.' \
-    '  --smoke-model MODEL   Also send a small real chat request after restart.' \
+    '  --smoke-model MODEL   Override the automatic Codex alias generation smoke.' \
     '  --skip-tests          Skip pytest; compile and config validation still run.' \
     '  -h, --help            Show this help.' \
     '' \
@@ -148,7 +149,8 @@ runtime_config_for_tree() {
   if [[ -n "$RUNTIME_CONFIG" ]]; then
     printf '%s\n' "$RUNTIME_CONFIG"
   else
-    printf '%s/config/enterprise.example.json\n' "$tree"
+    "$PYTHON_BIN" "$SCRIPT_DIR/deploy_to_services.py" discover-runtime-config \
+      "$PLIST" "$APP_DIR" "$SERVICE_ROOT" "$tree"
   fi
 }
 
@@ -384,21 +386,40 @@ wait_for_models() {
   return 1
 }
 
+prepare_chat_smoke() {
+  local config
+  config="$(runtime_config_for_tree "$APP_DIR")" || return 1
+  SMOKE_MODEL="$("$PYTHON_BIN" "$SCRIPT_DIR/deploy_to_services.py" smoke-model "$config" "$SMOKE_MODEL")" || return 1
+}
+
+wait_for_smoke_model() {
+  local deadline=$((SECONDS + WAIT_SECONDS)) body
+  while (( SECONDS < deadline )); do
+    if body="$(curl_citadel -fsS --max-time 5 "$BASE_URL/v1/models" 2>/dev/null)" &&
+       printf '%s' "$body" | "$PYTHON_BIN" "$SCRIPT_DIR/deploy_to_services.py" smoke-ready "$SMOKE_MODEL"; then
+      return 0
+    fi
+    sleep 1
+  done
+  die "smoke alias $SMOKE_MODEL did not become ready within $WAIT_SECONDS seconds"
+}
+
 run_chat_smoke() {
   [[ -n "$SMOKE_MODEL" ]] || return 0
+  wait_for_smoke_model
   local request response
-  request="$($PYTHON_BIN -c '
+  request="$("$PYTHON_BIN" -c '
 import json, sys
-print(json.dumps({"model": sys.argv[1], "messages": [{"role": "user", "content": "Reply with exactly: CITADEL_DEPLOY_OK"}], "max_tokens": 64, "thinking": {"type": "disabled"}}))
+print(json.dumps({"model": sys.argv[1], "messages": [{"role": "user", "content": "Reply with exactly: CITADEL_DEPLOY_OK"}], "max_tokens": 2048, "tool_choice": "none", "thinking": {"type": "disabled"}}))
 ' "$SMOKE_MODEL")"
+  # Send generation once only. An accepted turn must never be replayed.
   response="$(curl_citadel -fsS --max-time 90 -X POST "$BASE_URL/v1/chat/completions" -H 'Content-Type: application/json' --data "$request")" || die "chat smoke request failed for model $SMOKE_MODEL"
   printf '%s' "$response" | "$PYTHON_BIN" -c '
 import json, sys
-data = json.load(sys.stdin)
-content = data["choices"][0]["message"]["content"]
-if not content:
-    raise SystemExit("chat smoke returned empty content")
-print(f"chat smoke OK: {content!r}")
+content = json.load(sys.stdin)["choices"][0]["message"]["content"]
+if not isinstance(content, str) or content.strip() != "CITADEL_DEPLOY_OK":
+    raise SystemExit("chat smoke did not return the expected marker")
+print("chat smoke OK: CITADEL_DEPLOY_OK")
 '
 }
 
@@ -424,6 +445,7 @@ promote() {
   make_release "$sha"
   release_dir="$RELEASES_DIR/$sha"
   validate_installed_launch_agents
+  prepare_chat_smoke
 
   if [[ "$old_sha" == "$sha" && -L "$APP_DIR" && "$(readlink "$APP_DIR")" == "$release_dir" ]]; then
     info "already deployed: $sha"
@@ -584,6 +606,16 @@ main() {
         esac
       done
       rollback "$local_requested"
+      ;;
+    verify)
+      shift
+      parse_common_options "$@"
+      validate_installed_launch_agents
+      prepare_chat_smoke
+      configure_proxy_auth
+      wait_for_models || die "live models are unavailable"
+      run_chat_smoke
+      info "VERIFY OK"
       ;;
     status)
       shift
