@@ -20,6 +20,7 @@ caller parses that chunk inline rather than growing without limit.
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 from typing import Any, Callable
 
@@ -44,12 +45,19 @@ class _ObservableHandle:
         self.result: Any = None
         self.error: BaseException | None = None
         self._q = _TASKS[id(self) % len(_TASKS)] if _TASKS else None
+        # Tasks enqueued but not yet completed by a worker. Zero means the
+        # caller is the sole owner of the parser state (V07: lets finish()
+        # run inline without a handoff wakeup on the critical path).
+        self._pending = 0
+        self._pending_lock = threading.Lock()
 
     def _enqueue(self, task: tuple[Any, ...]) -> None:
         assert self._q is not None
         # Always enqueue: an inline fallback after prior enqueues would put
         # two threads on one parser. Backlog is bounded by finish-join
         # timeouts (callers degrade instead of parsing concurrently).
+        with self._pending_lock:
+            self._pending += 1
         self._q.put(task)
         with _STATS_LOCK:
             _STATS["queued"] += 1
@@ -64,6 +72,18 @@ class _ObservableHandle:
         """Run the finish task on the worker and return its result."""
         if self._q is None:
             raise _InlineFallback()
+        with self._pending_lock:
+            pending = self._pending
+        if pending == 0:
+            # No call ever reached a worker (or all completed): the caller
+            # is the only thread that can touch the parser, so finish runs
+            # inline with identical semantics and no scheduling hop.
+            if self.finish_method is None:
+                return None
+            if self.finish_uses_result:
+                return getattr(self.target, self.finish_method)(*args)
+            getattr(self.target, self.finish_method)(*args)
+            return None
         self.done.clear()
         self._enqueue(("finish", self, args))
         if not self.done.wait(timeout=30.0):
@@ -93,6 +113,8 @@ def _worker(q: "queue.Queue[tuple[Any, ...]]") -> None:
         except BaseException as exc:  # surface on the joining caller
             handle.error = exc
         finally:
+            with handle._pending_lock:
+                handle._pending -= 1
             with _STATS_LOCK:
                 _STATS["processed"] += 1
             if kind == "finish":
@@ -113,6 +135,15 @@ def start_pool(workers: int = 4) -> bool:
             queues.append(q)
         _TASKS = queues
         _STARTED = True
+        # The default 5 ms GIL switch interval makes every pool wakeup (and
+        # every finish join) wait multiple scheduler slices when the handler,
+        # writers, and workers are all runnable. A small interval keeps
+        # observation handoffs off the first-byte critical path (V07).
+        try:
+            if sys.getswitchinterval() > 0.0005:
+                sys.setswitchinterval(0.0005)
+        except Exception:
+            pass
         return True
 
 

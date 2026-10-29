@@ -10,8 +10,15 @@ import json
 import re
 from typing import Any
 
-_PLAIN_STRING_SCAN = re.compile(r'["\\\x00-\x1f]')
+_PLAIN_STRING_SCAN = re.compile(r'["\x5c\x00-\x1f]')
 _LINE_TERM = re.compile(r'\r\n|\r|\n')
+# V07 clean-skip scans (see _fast_collect): a payload without a backslash
+# serialises every key literally, so no wanted leaf literal proves the walk
+# collects nothing (values, including nulls, are collected only at wanted
+# paths whose leaf key must appear literally), and no long atom proves the
+# repr/MAX_TOKEN guards cannot fire.
+_WANT_LEAF_SCAN = re.compile(r'"(?:type|status|error|reason|finishReason|finish_reason)"')
+_LONG_ATOM_SCAN = re.compile(r'"[^"\x5c]{62,}|\d{63,}')
 
 ADAPTERS = frozenset({"openai-chat-v1", "openai-responses-v1", "anthropic-messages-v1", "google-generate-content-v1", "unknown-v1", "codex-generated-chat-v1"})
 MAX_DEPTH = 32
@@ -343,20 +350,29 @@ class StreamObserver:
 
     def _fast_feed(self, text):
         assert self._fast_segments is not None
-        self._fast_tail.append(text)
+        # Linear buffer: one pending string plus a scan position instead of
+        # re-joining and re-scanning the tail per line (V07 hot path).
+        # Consume lines BEFORE the oversize check: a bulk feed (>2 KiB of
+        # well-framed events) must stream through the fast path, not replay
+        # per-character. Only a single over-long line — or a terminator-less
+        # pending tail that outgrows the cap — falls back to the machine.
+        buf = self._fast_tail[0] + text if self._fast_tail else text
+        pos = 0
         while True:
-            buf = "".join(self._fast_tail)
-            if len(buf) > self._FAST_MAX_EVENT:
+            match = _LINE_TERM.search(buf, pos)
+            if match is None:
+                self._fast_tail = [buf[pos:]]
+                if len(buf) - pos > self._FAST_MAX_EVENT:
+                    self._fast_flush()
+                return
+            line, term = buf[pos:match.start()], match.group()
+            if len(line) > self._FAST_MAX_EVENT:
+                self._fast_tail = [buf[pos:]]
                 self._fast_flush()
                 return
-            match = _LINE_TERM.search(buf)
-            if match is None:
-                self._fast_tail = [buf]
-                return
-            line, term = buf[:match.start()], match.group()
-            consumed = match.end()
+            pos = match.end()
             if line == "":
-                self._fast_tail = [buf[consumed:]]
+                self._fast_tail = [buf[pos:]]
                 self._fast_commit()
                 if self._fast_segments is None:
                     rest = self._fast_tail[0] if self._fast_tail else ""
@@ -368,7 +384,6 @@ class StreamObserver:
             self._fast_segments.append((line, term))
             if not line.startswith("data:"):
                 self._fast_needs_replay = True
-            self._fast_tail = [buf[consumed:]]
 
     def _fast_commit(self):
         segments = self._fast_segments if self._fast_segments is not None else []
@@ -439,6 +454,17 @@ class StreamObserver:
             value = json.loads(payload)
         except ValueError:
             return None
+        # V07 clean-skip: for a parsed object, no wanted leaf literal (so no
+        # value, including null, is collected), no long atom (repr/MAX_TOKEN
+        # guards cannot fire), and a bounded container count (depth guard
+        # cannot fire) prove the recursive walk returns {} exactly. Invalid
+        # JSON still replays above (e.g. the [DONE] sentinel is machine
+        # evidence).
+        if ('\\' not in payload
+                and _WANT_LEAF_SCAN.search(payload) is None
+                and _LONG_ATOM_SCAN.search(payload) is None
+                and payload.count('{') + payload.count('[') <= MAX_DEPTH):
+            return {}
         fields: dict[tuple[str, ...], list[Any]] = {}
         try:
             self._fast_walk(value, (), fields)
@@ -455,7 +481,13 @@ class StreamObserver:
             for key, child in node.items():
                 if not isinstance(key, str) or len(key) > MAX_TOKEN:
                     raise self._FastReplay()
-                self._fast_walk(child, path + (key,), fields)
+                child_path = path + (key,)
+                if isinstance(child, (dict, list)) and child_path in self._FAST_WANTS:
+                    # A non-scalar at a wanted path (e.g. a top-level error
+                    # object) is terminal evidence for the machine; the walk
+                    # only replicates scalar collection, so replay exactly.
+                    raise self._FastReplay()
+                self._fast_walk(child, child_path, fields)
         elif isinstance(node, list):
             if len(path) > MAX_DEPTH:
                 raise self._FastReplay()

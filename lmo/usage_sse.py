@@ -10,8 +10,14 @@ from typing import Any, Callable
 # string: closing quote, escape introducer, or a forbidden control char.
 # Everything before it is content with no state transition, so feed() skips
 # it in bulk instead of paying one Python iteration per character (V07).
-_PLAIN_STRING_SCAN = re.compile(r'["\\\x00-\x1f]')
+_PLAIN_STRING_SCAN = re.compile(r'["\x5c\x00-\x1f]')
 _LINE_TERM = re.compile(r'\r\n|\r|\n')
+# V07 clean-skip scans (see _fast_scan_clean): a payload without a backslash
+# provably serialises every key/string literally, so the absence of these
+# literals proves no wanted path (or 'type') can occur, and the absence of a
+# long atom proves the walk's repr/MAX_KEY guards cannot fire.
+_USAGE_WANT_SCAN = re.compile(r'"(?:usage|usageMetadata|type)"')
+_LONG_ATOM_SCAN = re.compile(r'"[^"\x5c]{62,}|\d{63,}')
 
 
 class UsageSSEParser:
@@ -114,21 +120,30 @@ class UsageSSEParser:
     def _fast_feed(self, text: str) -> None:
         """Buffer text while the fast path holds; fully self-consuming."""
         assert self._fast_segments is not None
-        self._fast_tail.append(text)
+        # Linear buffer: one pending string plus a scan position instead
+        # of re-joining and re-scanning the tail per line (V07 hot path).
+        # Consume lines BEFORE the oversize check: a bulk feed (>2 KiB of
+        # well-framed events) must stream through the fast path, not
+        # replay per-character. Only a single over-long line — or a
+        # terminator-less pending tail that outgrows the cap — falls back.
+        buf = self._fast_tail[0] + text if self._fast_tail else text
+        pos = 0
         while True:
-            buf = ''.join(self._fast_tail)
-            if len(buf) > self._FAST_MAX_EVENT:
+            m = _LINE_TERM.search(buf, pos)
+            if m is None:
+                self._fast_tail = [buf[pos:]]
+                if len(buf) - pos > self._FAST_MAX_EVENT:
+                    self._fast_replay()
+                return
+            line, term = buf[pos:m.start()], m.group()
+            if len(line) > self._FAST_MAX_EVENT:
+                self._fast_tail = [buf[pos:]]
                 self._fast_replay()
                 return
-            m = _LINE_TERM.search(buf)
-            if m is None:
-                self._fast_tail = [buf]
-                return
-            line, term = buf[:m.start()], m.group()
-            consumed = m.end()
+            pos = m.end()
             if line == '':
                 # Blank line: the buffered event is complete.
-                self._fast_tail = [buf[consumed:]]
+                self._fast_tail = [buf[pos:]]
                 self._fast_commit()
                 if self._fast_segments is None:
                     # Replay consumed the event; feed the remainder in
@@ -145,7 +160,6 @@ class UsageSSEParser:
                 self._fast_needs_replay = True
             else:
                 self._fast_payloads.append(line[5:])
-            self._fast_tail = [buf[consumed:]]
 
     def _fast_commit(self) -> None:
         segments = self._fast_segments if self._fast_segments is not None else []
@@ -205,6 +219,16 @@ class UsageSSEParser:
             value = json.loads(payload)
         except ValueError:
             return False
+        # V07 clean-skip: for a parsed document, no wanted literal (no path
+        # collision, no 'type' key), no long atom (repr/MAX_KEY guards
+        # cannot fire), and bounded container count (depth guard cannot
+        # fire) prove the walk below returns True without walking it.
+        # Invalid JSON still replays above.
+        if ('\\' not in payload
+                and _USAGE_WANT_SCAN.search(payload) is None
+                and _LONG_ATOM_SCAN.search(payload) is None
+                and payload.count('{') + payload.count('[') <= self.MAX_DEPTH):
+            return True
         stack: list[tuple[Any, tuple[str, ...], Any]] = [(value, (), None)]
         while stack:
             node, path, key = stack.pop()
