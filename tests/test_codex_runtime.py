@@ -340,14 +340,14 @@ class PooledCodexAdapterTests(unittest.TestCase):
         )
         clock = [301.0]
 
-        def release_on_poll(seconds):
+        def release_on_poll(_version, seconds):
             account.active_turns = 0
             clock[0] += seconds
 
         with (
             patch("lmo.codex_runtime.time.monotonic", side_effect=lambda: clock[0]),
             patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]),
-            patch("lmo.codex_runtime.time.sleep", side_effect=release_on_poll),
+            patch.object(pool, "wait_for_change", side_effect=release_on_poll),
         ):
             response = adapter.chat_completions({"model": model})
 
@@ -396,14 +396,14 @@ class PooledCodexAdapterTests(unittest.TestCase):
         adapter.CAPACITY_WAIT_SECONDS = 0.2
         clock = [301.0]
 
-        def release_on_poll(seconds):
+        def release_on_poll(_version, seconds):
             account.active_turns = 0
             clock[0] += seconds
 
         with (
             patch("lmo.codex_runtime.time.monotonic", side_effect=lambda: clock[0]),
             patch("lmo.codex_accounts.time.monotonic", side_effect=lambda: clock[0]),
-            patch("lmo.codex_runtime.time.sleep", side_effect=release_on_poll),
+            patch.object(pool, "wait_for_change", side_effect=release_on_poll),
         ):
             with self.assertRaisesRegex(RuntimeError, "no_eligible_account"):
                 adapter.chat_completions({"model": model})

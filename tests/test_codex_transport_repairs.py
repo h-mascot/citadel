@@ -171,6 +171,22 @@ class TerminalValidationTests(unittest.TestCase):
 
 
 class StreamingHTTPTests(unittest.TestCase):
+    def test_pool_exhaustion_eligibility_detail_reaches_trace(self):
+        from lmo.codex_runtime import CodexAccountUnavailable
+        profile = AccountProfile("busy", "g", entitled_models={"m"}, active_turns=1)
+        pool = AccountPool("pool", "g", [profile])
+        error = CodexAccountUnavailable(pool.exhaustion_status("m"))
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming), patch.object(
+                PooledCodexAdapter, "chat_completions", side_effect=error,
+            ):
+                _, statuses, trace = self._run_proxy([], streaming=streaming)
+            self.assertEqual(statuses, [429])
+            self.assertEqual(trace["codex_pool_eligibility"], error.status.detail)
+            self.assertEqual(trace["codex_pool_eligibility"]["accounts"], [
+                {"account_hash": profile.account_hash, "reasons": ["busy"]},
+            ])
+
     def _run_proxy(self, events, *, disconnect=False, streaming=True):
         import io
         from unittest.mock import Mock

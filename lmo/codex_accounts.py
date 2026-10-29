@@ -233,7 +233,10 @@ class AccountPool:
         self.affinity = affinity if affinity is not None else affinity_store
         self._profiles: dict[str, AccountProfile] = {}
         self._lock = threading.RLock()
+        self._changed = threading.Condition(self._lock)
+        self._change_version = 0
         self._refreshing: dict[str, threading.Event] = {}
+        self._unavailable_since: dict[str, float] = {}
         self.refresh_count = 0
         self._refresh_retry_at: dict[str, float] = {}
         for profile in profiles:
@@ -248,6 +251,8 @@ class AccountPool:
             if profile.profile_id in self._profiles:
                 raise ValueError("duplicate profile")
             self._profiles[profile.profile_id] = profile
+            if profile.state is AccountState.UNAVAILABLE:
+                self._unavailable_since[profile.profile_id] = time.time()
 
     def get(self, profile_id: str) -> AccountProfile | None:
         with self._lock:
@@ -257,6 +262,21 @@ class AccountPool:
     def profiles(self) -> tuple[AccountProfile, ...]:
         with self._lock:
             return tuple(self._profiles.values())
+
+    @property
+    def change_version(self) -> int:
+        with self._lock:
+            return self._change_version
+
+    def wait_for_change(self, version: int, timeout: float) -> None:
+        """Wait without losing a release/refresh between selection and sleep."""
+        with self._changed:
+            self._changed.wait_for(lambda: self._change_version != version, timeout=max(0.0, timeout))
+
+    def _notify_changed(self) -> None:
+        # Call only while holding the pool lock, after publishing the change.
+        self._change_version += 1
+        self._changed.notify_all()
 
     def mark_stale(self, profile_id: str) -> None:
         with self._lock:
@@ -441,6 +461,7 @@ class AccountPool:
             profile = self._profiles.get(profile_id)
             if profile is not None:
                 profile.active_turns = max(0, profile.active_turns - 1)
+            self._notify_changed()
         if circuit_lease is not None and self.circuit_registry is not None:
             try:
                 self.circuit_registry.release(circuit_lease, result)
@@ -475,6 +496,10 @@ class AccountPool:
                 profile.state = AccountState.UNAVAILABLE
             elif failure is AccountFailure.SUCCESS:
                 profile.state = AccountState.HEALTHY
+            if profile.state is AccountState.UNAVAILABLE:
+                self._unavailable_since.setdefault(profile_id, time.time())
+            else:
+                self._unavailable_since.pop(profile_id, None)
 
     def refresh(
         self,
@@ -539,6 +564,7 @@ class AccountPool:
                 event = self._refreshing.pop(profile_id, None)
                 if event is not None:
                     event.set()
+                self._notify_changed()
 
     def _apply_refresh(self, profile_id: str, result: Any) -> None:
         if not isinstance(result, dict):
@@ -547,6 +573,10 @@ class AccountPool:
             profile = self._profiles[profile_id]
             state = result.get("state", AccountState.HEALTHY)
             profile.state = state if isinstance(state, AccountState) else AccountState(state)
+            if profile.state is AccountState.UNAVAILABLE:
+                self._unavailable_since.setdefault(profile_id, time.time())
+            else:
+                self._unavailable_since.pop(profile_id, None)
             entitled = result.get("entitled_models")
             if entitled is not None:
                 profile.entitled_models = frozenset(item for item in entitled if isinstance(item, str))
@@ -572,13 +602,67 @@ class AccountPool:
                 for profile in self._profiles.values()
             )
 
-    def exhaustion_status(self, model: str) -> ExhaustionStatus:
+    def _eligibility_detail(self, model: str, exclude_profile_id: str | None) -> dict[str, Any]:
+        """Bounded failure-only metadata; caller holds the pool lock."""
+        accounts = []
+        now = time.monotonic()
+        for profile in self._profiles.values():
+            if len(accounts) >= 64:
+                break
+            reasons = []
+            if profile.profile_id == exclude_profile_id:
+                reasons.append("excluded")
+            if not profile.enabled:
+                reasons.append("disabled")
+            if profile.authorization_group != self.authorization_group:
+                reasons.append("authorization")
+            if not profile.tools_disabled:
+                reasons.append("tools_enabled")
+            if profile.profile_id in self._refreshing:
+                reasons.append("refreshing")
+            if profile.state in {AccountState.AUTH_ERROR, AccountState.ENROLLMENT_REQUIRED}:
+                reasons.append("auth")
+            elif profile.state is not AccountState.HEALTHY:
+                reasons.append(profile.state.value)
+            if profile.quota.limited:
+                reasons.append("quota")
+            if profile.active_turns >= profile.max_concurrent_turns:
+                reasons.append("busy")
+            if model not in profile.entitled_models:
+                reasons.append("not_entitled")
+            if profile.stale or (profile.last_refresh is not None and self.state_ttl_seconds > 0
+                                 and now - profile.last_refresh > self.state_ttl_seconds):
+                reasons.append("stale_metadata")
+            entry = {"account_hash": profile.account_hash, "reasons": reasons}
+            if profile.state is AccountState.UNAVAILABLE:
+                # Unix seconds, comparable to trace.ts; admission uses monotonic time.
+                entry["unavailable_since"] = self._unavailable_since.get(profile.profile_id)
+            accounts.append(entry)
+        return {"accounts": accounts, "truncated": len(self._profiles) > len(accounts)}
+
+    def exhaustion_status(self, model: str, *, exclude_profile_id: str | None = None) -> ExhaustionStatus:
         """Classify exhaustion without exposing account or provider details."""
         with self._lock:
+            detail = self._eligibility_detail(model, exclude_profile_id)
+            # Only an in-progress refresh can justify recovery waiting. It may
+            # discover initial entitlement, but cannot repair disabled/auth/tool
+            # policy or a known entitlement to a different model.
+            refreshing = any(
+                profile.profile_id in self._refreshing
+                and profile.profile_id != exclude_profile_id
+                and profile.enabled and profile.tools_disabled
+                and profile.authorization_group == self.authorization_group
+                and profile.state in {AccountState.HEALTHY, AccountState.UNAVAILABLE,
+                                      AccountState.RATE_LIMITED, AccountState.CAPACITY_EXHAUSTED,
+                                      AccountState.COOLDOWN}
+                and (not profile.entitled_models or model in profile.entitled_models)
+                for profile in self._profiles.values()
+            )
             candidates = tuple(
                 profile
                 for profile in self._profiles.values()
                 if profile.enabled
+                and profile.profile_id != exclude_profile_id
                 and profile.authorization_group == self.authorization_group
                 and isinstance(model, str)
                 and model in profile.entitled_models
@@ -598,15 +682,20 @@ class AccountPool:
                 and profile.active_turns >= profile.max_concurrent_turns
                 for profile in candidates
             ):
-                return ExhaustionStatus(429, "accounts_busy")
+                return ExhaustionStatus(429, "accounts_busy", detail=detail, refreshing=refreshing)
             if candidates and len(rate_limited) == len(candidates):
                 resets = [
                     profile.quota.reset_at
                     for profile in rate_limited
                     if profile.quota.reset_at is not None and math.isfinite(float(profile.quota.reset_at))
                 ]
-                return ExhaustionStatus(429, "all_accounts_rate_limited", min(resets) if resets else None)
-        return ExhaustionStatus(503, "no_eligible_account")
+                return ExhaustionStatus(429, "all_accounts_rate_limited", min(resets) if resets else None,
+                                        detail=detail, refreshing=refreshing)
+            # Selection may have raced a release or successful refresh. Let
+            # admission reselect instead of reporting a spurious 503.
+            available = any(self._eligible(profile, model, time.monotonic()) for profile in candidates)
+            return ExhaustionStatus(503, "no_eligible_account", detail=detail,
+                                    refreshing=refreshing, available=available)
 
     # Short aliases keep adapter integration independent of the concrete pool
     # implementation while preserving one sanitized classification.
@@ -683,6 +772,9 @@ class ExhaustionStatus:
     status_code: int
     reason: str
     reset_at: float | None = None
+    detail: dict[str, Any] = field(default_factory=dict)
+    refreshing: bool = False
+    available: bool = False
 
     @property
     def code(self) -> int:

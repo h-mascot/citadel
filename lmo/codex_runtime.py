@@ -31,6 +31,7 @@ class CodexAccountUnavailable(CodexRuntimeError):
     def __init__(self, status: ExhaustionStatus) -> None:
         super().__init__(status.reason)
         self.status = status
+        self.diagnostics = {"codex_pool_eligibility": status.detail}
 
 
 class UnsupportedCodexTransport(CodexRuntimeError, ValueError):
@@ -132,6 +133,7 @@ class PooledCodexAdapter:
     """Select one entitled account for a configured canonical Codex model."""
 
     CAPACITY_WAIT_SECONDS = 30.0
+    CAPACITY_POLL_SECONDS = 0.1
     # One sick account must not consume the whole capacity window during
     # metadata refresh and starve healthy accounts (2026-10-26 wedge).
     METADATA_SLICE_SECONDS = 8.0
@@ -286,6 +288,7 @@ class PooledCodexAdapter:
             admission_refresh = self._admission_refresh(capacity_deadline, trace_id)
         positive_deadline = self.CAPACITY_WAIT_SECONDS > 0
         for _ in range(self._selection_attempt_limit()):
+            version = self.pool.change_version
             selection = self.pool.select(
                 self.route.upstream_model,
                 trace_id,
@@ -295,15 +298,22 @@ class PooledCodexAdapter:
                 exclude_profile_id=exclude_profile_id,
             )
             while selection is None:
-                status = self.pool.exhaustion_status(self.route.upstream_model)
+                status = self.pool.exhaustion_status(
+                    self.route.upstream_model, exclude_profile_id=exclude_profile_id,
+                )
                 remaining = capacity_deadline - time.monotonic()
-                if status.reason != "accounts_busy" or remaining <= 0:
+                if remaining <= 0 or (
+                    status.reason != "accounts_busy" and not status.refreshing and not status.available
+                ):
                     raise CodexAccountUnavailable(status)
                 # Wait only before a turn is accepted. Never replay a started
                 # generation or occupy an account lease while waiting for one.
-                time.sleep(min(0.1, remaining))
+                self.pool.wait_for_change(version, min(self.CAPACITY_POLL_SECONDS, remaining))
                 if time.monotonic() >= capacity_deadline:
-                    raise CodexAccountUnavailable(status)
+                    raise CodexAccountUnavailable(self.pool.exhaustion_status(
+                        self.route.upstream_model, exclude_profile_id=exclude_profile_id,
+                    ))
+                version = self.pool.change_version
                 selection = self.pool.select(
                     # Admission recovery may refresh only a profile that is
                     # idle at the pool lock boundary. The callback carries the
@@ -315,7 +325,9 @@ class PooledCodexAdapter:
                     exclude_profile_id=exclude_profile_id,
                 )
                 if time.monotonic() >= capacity_deadline:
-                    raise CodexAccountUnavailable(status)
+                    raise CodexAccountUnavailable(self.pool.exhaustion_status(
+                        self.route.upstream_model, exclude_profile_id=exclude_profile_id,
+                    ))
             if positive_deadline and time.monotonic() >= capacity_deadline:
                 raise CodexAccountUnavailable(
                     self.pool.exhaustion_status(self.route.upstream_model)
