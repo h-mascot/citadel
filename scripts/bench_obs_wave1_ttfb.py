@@ -516,6 +516,9 @@ class ModeRuntime:
         )
         self.config = config
         self.store = StateStore(db_path)
+        # Mirror the production flag-on wiring: the server routes wave-1
+        # observability to a sibling isolated SQLite file.
+        self.observability_path = db_path.with_name("observability.sqlite")
         self.store.save_catalog(
             [
                 ModelRecord(
@@ -533,18 +536,22 @@ class ModeRuntime:
                 )
             ]
         )
-        self.sqlite_pragmas_before = {
-            "state_store": sqlite_pragmas(self.store.conn),
-            "stream_outcome_writer_connection": (
-                sqlite_path_pragmas(db_path, timeout=0.05) if enabled else None
-            ),
-        }
         self.server = LMOHTTPServer(
             ("127.0.0.1", 0),
             config,
             self.store,
             proxy_timeout=10,
         )
+        # Snapshot after server init (the isolated observability file is
+        # created there with WAL) but before any measured traffic.
+        self.sqlite_pragmas_before = {
+            "state_store": sqlite_pragmas(self.store.conn),
+            "stream_outcome_writer_connection": (
+                sqlite_path_pragmas(self.observability_path, timeout=0.05)
+                if enabled
+                else None
+            ),
+        }
         self.thread = threading.Thread(
             target=self.server.serve_forever,
             name=f"v07-{'on' if enabled else 'off'}",
@@ -580,17 +587,34 @@ class ModeRuntime:
         sqlite_pragmas_after = {
             "state_store": sqlite_pragmas(self.store.conn),
             "stream_outcome_writer_connection": (
-                sqlite_path_pragmas(self.db_path, timeout=0.05)
+                sqlite_path_pragmas(self.observability_path, timeout=0.05)
                 if self.enabled
                 else None
             ),
         }
-        persisted_rows = {
-            table: int(
-                self.store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            )
-            for table in ("attempt_usage_ledger", "request_stream_outcomes", "traces")
-        }
+        # Observability rows live in the isolated file in enabled mode; the
+        # state database keeps the additive tables but no observability rows.
+        if self.enabled:
+            obs_probe = sqlite3.connect(self.observability_path, timeout=0.05)
+            try:
+                persisted_rows = {
+                    table: int(
+                        obs_probe.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    )
+                    for table in ("attempt_usage_ledger", "request_stream_outcomes")
+                }
+            finally:
+                obs_probe.close()
+        else:
+            persisted_rows = {
+                table: int(
+                    self.store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                )
+                for table in ("attempt_usage_ledger", "request_stream_outcomes")
+            }
+        persisted_rows["traces"] = int(
+            self.store.conn.execute("SELECT COUNT(*) FROM traces").fetchone()[0]
+        )
         ledger_after = after.get("ledger", {})
         stream_after = after.get("stream_outcome", {})
         persistence_issues = (
@@ -1032,6 +1056,22 @@ def run_mode_block(
         health_reasons.append("attempt_row_count_mismatch")
     if persisted_rows["request_stream_outcomes"] != expected_rows:
         health_reasons.append("stream_summary_row_count_mismatch")
+    # V07 isolation proof: in enabled mode every observability row lives in
+    # the isolated file and the state database keeps zero observability rows.
+    state_obs_rows = -1
+    if enabled:
+        state_probe = sqlite3.connect(runtime.db_path, timeout=0.05)
+        try:
+            state_obs_rows = int(
+                state_probe.execute(
+                    "SELECT (SELECT COUNT(*) FROM attempt_usage_ledger)"
+                    " + (SELECT COUNT(*) FROM request_stream_outcomes)"
+                ).fetchone()[0]
+            )
+        finally:
+            state_probe.close()
+        if state_obs_rows != 0:
+            health_reasons.append("observability_rows_leaked_into_state_db")
     health = {
         "healthy": not health_reasons,
         "reasons": health_reasons,
@@ -1040,6 +1080,7 @@ def run_mode_block(
         "expected_persisted_rows": expected_rows,
         "actual_ledger_committed": int(ledger_status.get("committed", 0)),
         "actual_persisted_rows": persisted_rows,
+        "state_db_observability_rows": state_obs_rows,
     }
     return {
         "block_number": block_number,

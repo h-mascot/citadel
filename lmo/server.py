@@ -4312,6 +4312,13 @@ class LMOHTTPServer(ThreadingHTTPServer):
         self.store = store
         if config.observability_wave1_enabled:
             try:
+                # V07 isolation: wave-1 observability rows go to a dedicated
+                # sibling SQLite file so background observability commits
+                # never contend with handler-thread writes on the state
+                # database. State file keeps the additive (empty) tables for
+                # migration/rollback compatibility.
+                store.enable_isolated_observability(
+                    config.state_path.with_name("observability.sqlite"))
                 store.start_stream_outcome_writer()
             except Exception:
                 logging.getLogger(__name__).warning("stream_outcome_writer_start_failed")
