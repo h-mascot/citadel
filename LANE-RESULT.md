@@ -264,3 +264,19 @@ The V05 provider matrix now asserts `downstream_applicability='served'` and a
 NULL stream outcome for all nine configured lanes (azure responses, anthropic,
 zai, xai, openrouter, groq, google native, mlx, vllm); the Codex retry test
 asserts attempt 1 `not_forwarded` and attempt 2 `served`.
+
+## G5 — P2 seam repair + manager verification (2026-10-29)
+
+- Fix lane (codex, 2026-10-28) landed four review-P2 fixes: d8879ca HTTP terminal
+  evidence into owning attempt; a087904 Codex native terminal evidence for
+  summaries; 4f5de73 serving ordinal from actual ledger attempt; 7836c64
+  (amended d0f0857) atomic summary+attempt via insert_attempt_usage hook.
+- Focused obs-wave1 suite: 201 passed in 185.43s, exit 0 (.lane/p2fix-focused.log).
+- Manager-run broad command (six documented deselections only):
+  941 passed, 1 skipped, 6 deselected, 287 subtests passed in 647.76s, exit 0
+  (.lane/p2fix-broad-manager.log). Includes the previously flaky
+  test_mtplx_qwen38_route launcher test (passes standalone in 176.92s; slow,
+  not broken — .lane/p2fix-mtplx-single.log).
+- Remaining G5 items dispatched to verification lane: V06 parity receipt,
+  V07 TTFB benchmark (added_p50_ms < 1.0 all scenarios), V08 migration
+  receipts (.lane/g5-v0678-brief.md, codex PID 81037).
