@@ -431,6 +431,7 @@ class ObservedResponse:
     def __init__(self, response: Any, attempt: Attempt):
         self.response, self.attempt = response, attempt
         self._parser: Any = None
+        self._parse_handle: Any = None
         self._eof = False
         self._closed = False
 
@@ -462,20 +463,27 @@ class ObservedResponse:
                 # This is the existing nonstream read result, never retained.
                 self.attempt.observe(json.loads(data))
             if not data or not args or args[0] in (None, -1):
+                # EOF finalization is deferred to _finish_parser so the
+                # parser is only ever touched by one thread at a time.
                 self._eof = True
-                if self._parser is not None:
-                    self._parser.finish()
-                    self._sync_parser_status()
         except Exception:
             self.attempt.record.update(observation_status='error', observation_reason='unrecognized_usage_schema')
         return data
 
     def _feed(self, data: bytes) -> None:
-        if self._parser is None:
+        if self._parse_handle is None:
             from .usage_sse import UsageSSEParser
+            from . import obs_workers
             self._parser = UsageSSEParser(self.attempt.observe)
-        self._parser.feed(data)
-        self._sync_parser_status()
+            # Parse off the handler thread: the per-character machines cost
+            # ~2 ms/KiB of SSE and must not delay forwarded bytes (V07).
+            self._parse_handle = obs_workers.bind(
+                self._parser, 'feed', finish_method='finish', finish_uses_result=False)
+        try:
+            self._parse_handle.call(data)
+        except Exception:
+            # Pool unavailable or saturated: parse inline (correct, slower).
+            self._parser.feed(data)
 
     def _sync_parser_status(self) -> None:
         if self._parser.status != 'complete':
@@ -485,6 +493,16 @@ class ObservedResponse:
                     self.attempt.usage.reasons[field] = 'observation_limited' if self._parser.status == 'limited' else 'unrecognized_usage_schema'
 
     def _finish_parser(self) -> None:
+        handle = getattr(self, '_parse_handle', None)
+        if handle is not None:
+            try:
+                # Joins the pool worker for this parser's queued feeds.
+                handle.finish()
+                self._sync_parser_status()
+                return
+            except Exception:
+                self.attempt.record.update(observation_status='error', observation_reason='usage_observer_error')
+                return
         if self._parser is not None:
             try:
                 self._parser.finish()

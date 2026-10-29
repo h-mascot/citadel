@@ -3,7 +3,15 @@ from __future__ import annotations
 
 import codecs
 import json
+import re
 from typing import Any, Callable
+
+# First char that changes parser state inside a plain (non-captured) JSON
+# string: closing quote, escape introducer, or a forbidden control char.
+# Everything before it is content with no state transition, so feed() skips
+# it in bulk instead of paying one Python iteration per character (V07).
+_PLAIN_STRING_SCAN = re.compile(r'["\\\x00-\x1f]')
+_LINE_TERM = re.compile(r'\r\n|\r|\n')
 
 
 class UsageSSEParser:
@@ -31,6 +39,13 @@ class UsageSSEParser:
         self._skip_space = False
         self._cr = False
         self._reset_event()
+        # Event-level fast path state (survives event resets; see feed()).
+        # _fast_segments None means "replay mode": buffered text is routed
+        # through the per-character machine until the next event boundary.
+        self._fast_segments: list[tuple[str, str]] | None = []
+        self._fast_payloads: list[str] = []
+        self._fast_tail: list[str] = []
+        self._fast_needs_replay = False
 
     def _reset_event(self) -> None:
         self._stack: list[dict[str, Any]] = []
@@ -55,7 +70,11 @@ class UsageSSEParser:
     @property
     def retained_bytes(self) -> int:
         """Conservative bound on retained observer state, excluding callback ownership."""
-        return 4096 + len(self._token) + (len(self._capture) if self._capture is not None else 0) + self._selected_size * 12 + len(self._stack) * 512
+        fast = 0
+        if self._fast_segments is not None:
+            fast = (sum(len(line) + len(term) for line, term in self._fast_segments)
+                    + sum(len(p) for p in self._fast_tail))
+        return 4096 + len(self._token) + (len(self._capture) if self._capture is not None else 0) + self._selected_size * 12 + len(self._stack) * 512 + fast
 
     def _fail(self, reason: str, limited: bool = False) -> None:
         self.status, self.reason = ('limited' if limited else 'error'), reason
@@ -72,7 +91,163 @@ class UsageSSEParser:
             self._fail('invalid_utf8')
             self._decoder.reset()
             return
-        for char in text:
+        if self._fast_segments is not None:
+            self._fast_feed(text)
+            return
+        self._feed_chars(text)
+
+    # ------------------------------------------------------------------
+    # Event-level fast path (V07): most SSE events are content chunks that
+    # select nothing. Buffering each event's lines and validating it with
+    # C-level json.loads plus a strict guard walk is ~10x cheaper than the
+    # per-character machine. The fast path COMMITS only when it can prove
+    # the machine would produce no observable effect; any doubt replays the
+    # buffered text through the original machine below, so behaviour is
+    # byte-identical.
+    # ------------------------------------------------------------------
+    _FAST_MAX_EVENT = 2048
+
+    def _fast_armed(self) -> bool:
+        return (self._fast_segments is not None and not self._bad
+                and self.status == 'complete')
+
+    def _fast_feed(self, text: str) -> None:
+        """Buffer text while the fast path holds; fully self-consuming."""
+        assert self._fast_segments is not None
+        self._fast_tail.append(text)
+        while True:
+            buf = ''.join(self._fast_tail)
+            if len(buf) > self._FAST_MAX_EVENT:
+                self._fast_replay()
+                return
+            m = _LINE_TERM.search(buf)
+            if m is None:
+                self._fast_tail = [buf]
+                return
+            line, term = buf[:m.start()], m.group()
+            consumed = m.end()
+            if line == '':
+                # Blank line: the buffered event is complete.
+                self._fast_tail = [buf[consumed:]]
+                self._fast_commit()
+                if self._fast_segments is None:
+                    # Replay consumed the event; feed the remainder in
+                    # char mode and stay there until the next event end.
+                    rest = self._fast_tail[0] if self._fast_tail else ''
+                    self._fast_tail = []
+                    if rest:
+                        self._feed_chars(rest)
+                    return
+                continue
+            self._fast_segments.append((line, term))
+            if not line.startswith('data:'):
+                # event:/garbage lines cannot be interpreted fast.
+                self._fast_needs_replay = True
+            else:
+                self._fast_payloads.append(line[5:])
+            self._fast_tail = [buf[consumed:]]
+
+    def _fast_commit(self) -> None:
+        segments = self._fast_segments if self._fast_segments is not None else []
+        payloads = self._fast_payloads
+        needs_replay = self._fast_needs_replay
+        self._fast_segments, self._fast_payloads = [], []
+        self._fast_needs_replay = False
+        if (needs_replay or not self._fast_armed() or not segments
+                or not payloads):
+            self._fast_replay_all(segments)
+            return
+        payload = '\n'.join(payloads)
+        if self._fast_scan_clean(payload):
+            # Provably no observable effect: reset exactly like _end_line.
+            self._reset_event()
+            self._fast_segments = []
+            return
+        self._fast_replay_all(segments)
+
+    def _fast_rearm(self) -> None:
+        """Re-arm the fast path at an event boundary after a fallback."""
+        if (self._fast_segments is None and self.status == 'complete'
+                and not self._bad):
+            self._fast_segments = []
+            self._fast_payloads = []
+            # Keep any tail bytes that belong to the next event.
+            self._fast_needs_replay = False
+
+    def _fast_replay_all(self, segments: list[tuple[str, str]]) -> None:
+        text = ''.join(line + term for line, term in segments)
+        self._fast_segments = None
+        self._fast_payloads = []
+        self._fast_needs_replay = False
+        # _fast_tail intentionally preserved: _fast_feed still owns the
+        # bytes that follow this event's blank line.
+        if text:
+            self._feed_chars(text)
+        # The blank terminator still has to run through the machine.
+        self._feed_chars('\n')
+
+    def _fast_replay(self) -> None:
+        # Flush mode switch without an event end; used on oversize buffers.
+        buf = ''.join(self._fast_tail)
+        segments = self._fast_segments
+        self._fast_segments = None
+        self._fast_payloads = []
+        self._fast_tail = []
+        text = ''.join(line + term for line, term in segments) + buf
+        if text:
+            self._feed_chars(text)
+
+    def _fast_scan_clean(self, payload: str) -> bool:
+        """True when the machine would observe nothing for this event."""
+        if not payload:
+            return False
+        try:
+            value = json.loads(payload)
+        except ValueError:
+            return False
+        stack: list[tuple[Any, tuple[str, ...], Any]] = [(value, (), None)]
+        while stack:
+            node, path, key = stack.pop()
+            if isinstance(node, dict):
+                if len(path) > self.MAX_DEPTH:
+                    return False
+                for k, v in node.items():
+                    if not isinstance(k, str) or len(k) > self.MAX_KEY:
+                        return False
+                    child = path + (k,)
+                    if child in self.PATHS or child == ('type',):
+                        return False
+                    stack.append((v, child, k))
+            elif isinstance(node, list):
+                if len(path) > self.MAX_DEPTH:
+                    return False
+                for v in node:
+                    stack.append((v, path + ('*',), None))
+            elif node is not None and not isinstance(node, bool):
+                text = repr(node)
+                if len(text) > 64:
+                    return False
+        return True
+
+    def _feed_chars(self, text: str) -> None:
+        i, n = 0, len(text)
+        while i < n:
+            # Bulk fast path: inside a data-line JSON string that is not
+            # being captured, plain content chars have no state transition.
+            # (Captured strings must flow through _json_char so the
+            # selection-size limit keeps firing per character.)
+            if (self._line_data and not self._skip_space and self._string
+                    and not self._token_kind and not self._escape
+                    and not self._unicode and not self._bad
+                    and self._capture is None):
+                m = _PLAIN_STRING_SCAN.search(text, i)
+                if m is None:
+                    break
+                if m.start() > i:
+                    i = m.start()
+                    continue
+            char = text[i]
+            i += 1
             if self._cr:
                 self._cr = False
                 if char == '\n':
@@ -117,6 +292,7 @@ class UsageSSEParser:
                 elif not self._bad and self._json_started:
                     self.status, self.reason = 'error', 'malformed_usage_event'
             self._reset_event()
+            self._fast_rearm()
         elif self._line_data:
             self._json_char('\n')
         elif self._line_event and not self._bad:
@@ -133,6 +309,16 @@ class UsageSSEParser:
             self._decoder.decode(b'', final=True)
         except UnicodeDecodeError:
             self._fail('invalid_utf8')
+        if self._fast_segments is not None and (self._fast_segments or self._fast_tail):
+            # Flush a trailing event that never reached its blank line so
+            # the machine (and this check) see the exact original bytes.
+            text = (''.join(line + term for line, term in self._fast_segments)
+                    + ''.join(self._fast_tail))
+            self._fast_segments = None
+            self._fast_payloads = []
+            self._fast_tail = []
+            self._fast_needs_replay = False
+            self._feed_chars(text)
         if self._has_data and not self._bad:
             self.status, self.reason = 'error', 'unfinished_sse_event'
 

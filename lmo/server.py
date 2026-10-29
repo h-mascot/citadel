@@ -255,12 +255,26 @@ class _StreamLifecycle:
             self.observer = StreamObserver(adapter)
         except Exception:
             self.observer = None
+        self._observe_handle = None
+        if self.observer is not None:
+            try:
+                from . import obs_workers
+                self._observe_handle = obs_workers.bind(
+                    self.observer, 'feed', finish_method='finish', finish_uses_result=True)
+            except Exception:
+                self._observe_handle = None
         self.upstream = None
         self.sealed = False
         self.degraded = self.observer is None
 
     def feed(self, data: bytes) -> None:
         try:
+            if self._observe_handle is not None:
+                try:
+                    self._observe_handle.call(data)
+                    return
+                except Exception:
+                    pass
             self.observer.feed(data)
         except Exception:
             self.degraded = True
@@ -275,7 +289,22 @@ class _StreamLifecycle:
         if self.upstream is not None:
             return
         try:
-            self.upstream = self.observer.finish(reason)
+            if self._observe_handle is not None:
+                try:
+                    self.upstream = self._observe_handle.finish(reason)
+                except Exception as exc:
+                    from .obs_workers import _InlineFallback
+                    if isinstance(exc, _InlineFallback):
+                        # Pool never started; no worker ever touched the
+                        # observer, so finishing inline is race-free.
+                        self._observe_handle = None
+                        self.upstream = self.observer.finish(reason)
+                    else:
+                        # Worker failed mid-parse: never touch the observer
+                        # from this thread; degrade honestly instead.
+                        raise
+            else:
+                self.upstream = self.observer.finish(reason)
         except Exception:
             self.degraded = True
             self.upstream = {

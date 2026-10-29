@@ -2,9 +2,16 @@
 
 No body or full event is retained. The JSON tokenizer keeps only short keys and
 terminal scalar fields; content strings are scanned and discarded incrementally.
++ Bulk skip of plain string content keeps the parser byte-identical while
+  avoiding one Python iteration per character (wave-1 first-byte budget).
 """
 import codecs
 import json
+import re
+from typing import Any
+
+_PLAIN_STRING_SCAN = re.compile(r'["\\\x00-\x1f]')
+_LINE_TERM = re.compile(r'\r\n|\r|\n')
 
 ADAPTERS = frozenset({"openai-chat-v1", "openai-responses-v1", "anthropic-messages-v1", "google-generate-content-v1", "unknown-v1", "codex-generated-chat-v1"})
 MAX_DEPTH = 32
@@ -168,6 +175,10 @@ class StreamObserver:
         self.skip_space = False
         self.pending_cr = False
         self.snapshot = None
+        # Event-level fast path state (see feed()); None = replay mode.
+        self._fast_segments: list[tuple[str, str]] | None = []
+        self._fast_tail: list[str] = []
+        self._fast_needs_replay = False
         if self.adapter == "unknown-v1":
             self._degrade("unsupported", "unsupported_protocol")
 
@@ -258,6 +269,7 @@ class StreamObserver:
     def _line_end(self):
         if not self.line_nonempty:
             self._end_event()
+            self._fast_rearm()
         self.line_prefix = ""
         self.line_mode = None
         self.line_nonempty = False
@@ -301,22 +313,212 @@ class StreamObserver:
                 try:
                     decoded = self.decoder.decode(data[offset:offset + 4096])
                 except UnicodeDecodeError as error:
-                    # IncrementalDecoder reports its buffered bytes together with
-                    # this slice. Preserve all valid prefix evidence before the
-                    # invalid sequence, just as an earlier feed call would.
+                    # Preserve all valid prefix evidence before invalid UTF-8.
+                    if self._fast_segments is not None:
+                        self._fast_flush()
                     for char in error.object[:error.start].decode("utf-8"):
                         self._char(char)
                     raise
-                for char in decoded:
-                    self._char(char)
+                if self._fast_segments is not None:
+                    self._fast_feed(decoded)
+                else:
+                    self._feed_chars(decoded)
         except OverflowError:
             self._degrade("limited", "observer_state_limit")
         except Exception:
             self._degrade("degraded", "parser_error")
 
+    # ------------------------------------------------------------------
+    # Event-level fast path (V07): most SSE events are content chunks that
+    # select nothing. Buffer each event's lines and validate with C-level
+    # json.loads plus a strict guard walk; commit only when the per-char
+    # machine provably observes nothing, else replay the buffered text
+    # through it unchanged. Behaviour stays byte-identical.
+    # ------------------------------------------------------------------
+    _FAST_MAX_EVENT = 2048
+    _FAST_WANTS = frozenset({("type",), ("status",), ("error",), ("response", "status"), ("response", "incomplete_details", "reason"), ("candidates", "*", "finishReason"), ("choices", "*", "finish_reason")})
+
+    def _fast_armed(self):
+        return self._fast_segments is not None and self.status == "complete"
+
+    def _fast_feed(self, text):
+        assert self._fast_segments is not None
+        self._fast_tail.append(text)
+        while True:
+            buf = "".join(self._fast_tail)
+            if len(buf) > self._FAST_MAX_EVENT:
+                self._fast_flush()
+                return
+            match = _LINE_TERM.search(buf)
+            if match is None:
+                self._fast_tail = [buf]
+                return
+            line, term = buf[:match.start()], match.group()
+            consumed = match.end()
+            if line == "":
+                self._fast_tail = [buf[consumed:]]
+                self._fast_commit()
+                if self._fast_segments is None:
+                    rest = self._fast_tail[0] if self._fast_tail else ""
+                    self._fast_tail = []
+                    if rest:
+                        self._feed_chars(rest)
+                    return
+                continue
+            self._fast_segments.append((line, term))
+            if not line.startswith("data:"):
+                self._fast_needs_replay = True
+            self._fast_tail = [buf[consumed:]]
+
+    def _fast_commit(self):
+        segments = self._fast_segments if self._fast_segments is not None else []
+        needs_replay = self._fast_needs_replay
+        self._fast_segments = []
+        self._fast_needs_replay = False
+        if needs_replay or not self._fast_armed() or not segments:
+            self._fast_replay(segments)
+            return
+        payloads = [line[5:] for line, _ in segments if line.startswith("data:")]
+        payload = "\n".join(payloads)
+        fields = self._fast_collect(payload)
+        if fields is not None:
+            # Equivalent to self._fields(self.parser.finish()): clear the
+            # event exactly like _end_event() would.
+            self._fields(fields)
+            self.parser = None
+            self.data_prefix = ""
+            self.event_data = False
+            return
+        self._fast_replay(segments)
+
+    def _fast_replay(self, segments):
+        text = "".join(line + term for line, term in segments)
+        self._fast_segments = None
+        self._fast_needs_replay = False
+        # _fast_tail stays owned by _fast_feed (post-event remainder).
+        if text:
+            self._feed_chars(text)
+        # The blank terminator still has to run through the machine.
+        self._feed_chars("\n")
+
+    def _fast_flush(self):
+        buf = "".join(self._fast_tail)
+        segments = self._fast_segments if self._fast_segments is not None else []
+        self._fast_segments = None
+        self._fast_tail = []
+        self._fast_needs_replay = False
+        text = "".join(line + term for line, term in segments) + buf
+        if text:
+            self._feed_chars(text)
+
+    def _fast_rearm(self):
+        if (self._fast_segments is None and self.status == "complete"
+                and self.snapshot is None):
+            self._fast_segments = []
+            self._fast_needs_replay = False
+
+    def _fast_scan_clean(self, payload):
+        """True when the per-char machine would observe nothing."""
+        return self._fast_collect(payload) == {}
+
+    class _FastReplay(Exception):
+        """Internal: a guard tripped; replay the event through the machine."""
+
+    def _fast_collect(self, payload):
+        """Collect wanted fields exactly like _JSONFields, or None to replay.
+
+        Walks the parsed document in source order replicating the machine's
+        selection (per-path ordered distinct values, 8-value cap), its token
+        and depth limits, and its string-keeping rules. Any case the walk
+        cannot decide exactly raises _FastReplay and the event replays
+        through the per-character machine unchanged.
+        """
+        if not payload:
+            return None
+        try:
+            value = json.loads(payload)
+        except ValueError:
+            return None
+        fields: dict[tuple[str, ...], list[Any]] = {}
+        try:
+            self._fast_walk(value, (), fields)
+        except self._FastReplay:
+            return None
+        except RecursionError:
+            return None
+        return fields
+
+    def _fast_walk(self, node, path, fields):
+        if isinstance(node, dict):
+            if len(path) > MAX_DEPTH:
+                raise self._FastReplay()
+            for key, child in node.items():
+                if not isinstance(key, str) or len(key) > MAX_TOKEN:
+                    raise self._FastReplay()
+                self._fast_walk(child, path + (key,), fields)
+        elif isinstance(node, list):
+            if len(path) > MAX_DEPTH:
+                raise self._FastReplay()
+            for child in node:
+                self._fast_walk(child, path + ("*",), fields)
+        elif isinstance(node, str):
+            if path in self._FAST_WANTS:
+                # Kept strings must stay under MAX_TOKEN in their RAW
+                # escaped form; only plain ASCII guarantees that bound.
+                # Non-wanted strings are discarded by the machine with no
+                # length rule, so they never need a guard.
+                if (len(node) > 96 or not node.isascii()
+                        or '"' in node or "\\" in node):
+                    raise self._FastReplay()
+                self._fast_scalar(node, path, fields)
+        elif node is not None and not isinstance(node, bool):
+            if len(repr(node)) > 64:
+                # Long/odd atoms: the machine enforces its token limit on
+                # the raw source text; replay decides exactly.
+                raise self._FastReplay()
+            self._fast_scalar(node, path, fields)
+        else:
+            # None / booleans are always representable atoms.
+            self._fast_scalar(node, path, fields)
+
+    def _fast_scalar(self, value, path, fields):
+        if path in self._FAST_WANTS:
+            values = fields.setdefault(path, [])
+            if value not in values:
+                if len(values) >= 8:
+                    raise self._FastReplay()
+                values.append(value)
+
+    def _feed_chars(self, decoded):
+        i = 0
+        while i < len(decoded):
+            # The observer only selects short terminal fields. Plain
+            # content inside a JSON string cannot alter its state, so
+            # skip it in C-level regex search rather than Python loops.
+            if (self.line_mode == "data" and self.parser is not None
+                    and self.parser.lex == "string"
+                    and not self.parser.keep and not self.parser.escape
+                    and not self.parser.unicode_remaining):
+                match = _PLAIN_STRING_SCAN.search(decoded, i)
+                if match is None:
+                    break
+                i = match.start()
+            self._char(decoded[i])
+            i += 1
+
     def finish(self, reason="eof"):
         if self.snapshot is not None:
             return dict(self.snapshot)
+        if self._fast_segments is not None and (self._fast_segments or self._fast_tail):
+            # A trailing event never reached its blank line; replay it so
+            # partial-frame detection sees the exact machine state. The
+            # replay follows feed()'s error semantics.
+            try:
+                self._fast_flush()
+            except OverflowError:
+                self._degrade("limited", "observer_state_limit")
+            except Exception:
+                self._degrade("degraded", "parser_error")
         partial = self.event_data or self.line_mode == "data"
         if self.status == "complete":
             try:
