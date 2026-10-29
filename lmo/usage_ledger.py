@@ -135,9 +135,25 @@ class Usage:
 
 
 class LedgerWriter:
-    """One bounded worker; retries retain their original queue ownership."""
+    """One bounded worker; retries retain their original queue ownership.
+
+    Batching: the worker drains up to ``_BATCH`` envelopes per store call so
+    the shared state store takes ONE transaction/commit and ONE lock hold per
+    batch instead of per record. Durability note: a batch still buffered in
+    this queue at hard-crash time is lost (bounded by admission limits), the
+    same fail-open contract as before batching; a persisted record is always
+    whole (exactly-once via PK conflict rules, never partially applied).
+    """
+
+    _BATCH = 64
+
     def __init__(self, store: Any, *, max_pending: int = 4096, max_bytes: int = 32 * 1024 * 1024):
         self.store, self.max_pending, self.max_bytes = store, max_pending, max_bytes
+        if hasattr(store, 'enable_wal'):
+            try:
+                store.enable_wal()
+            except Exception:
+                pass
         self._queue: deque[tuple[bytes, int, float]] = deque()
         self._condition = threading.Condition()
         self._bytes = self._pending = 0
@@ -201,34 +217,76 @@ class LedgerWriter:
                     self._oldest = None
                     self._condition.notify_all()
                     return
-                payload, size, admitted = self._queue.popleft()
-            record, summary = json.loads(payload)
-            delay = 0.01
-            while True:
-                if time.monotonic() - admitted >= 30:
-                    self.dropped += 1
-                    log.warning('attempt_ledger_drop reason=retry_expired')
-                    break
-                try:
-                    if summary is None:
-                        self.store.insert_attempt_usage(record)
-                    else:
-                        self.store.insert_attempt_usage(record, request_summary=summary)
-                    self.committed += 1
-                    break
-                except Exception as exc:
-                    self.write_failures += 1
-                    log.warning('attempt_ledger_write_failed reason=%s', type(exc).__name__)
-                    if time.monotonic() - admitted >= 30 or self._closing:
-                        self.dropped += 1
-                        break
-                    time.sleep(delay)
-                    delay = min(1, delay * 2)
+                batch = []
+                while self._queue and len(batch) < self._BATCH:
+                    batch.append(self._queue.popleft())
+            outcomes = self._persist(batch)
+            sizes = [size for _, size, _ in batch]
             with self._condition:
-                self._pending -= 1
-                self._bytes -= size
+                for size in sizes:
+                    self._pending -= 1
+                    self._bytes -= size
                 self._oldest = self._queue[0][2] if self._queue else None
                 self._condition.notify_all()
+
+    def _persist(self, batch: list[tuple[bytes, int, float]]) -> None:
+        """Persist one popped batch; only counters/metrics mutate here."""
+        decoded: list[tuple[Any, Any, float]] = []
+        expired: list[int] = []
+        for index, (payload, _size, admitted) in enumerate(batch):
+            if time.monotonic() - admitted >= 30:
+                expired.append(index)
+            else:
+                decoded.append((*json.loads(payload), admitted))
+        if expired:
+            with self._condition:
+                self.dropped += len(expired)
+            log.warning('attempt_ledger_drop reason=retry_expired count=%d', len(expired))
+        if not decoded:
+            return
+        if len(decoded) == 1:
+            record, summary, admitted = decoded[0]
+            self._persist_one(record, summary, admitted)
+            return
+        records = [(record, summary) for record, summary, _admitted in decoded]
+        try:
+            results = self.store.insert_attempt_usage_batch(records)
+        except Exception as exc:
+            self.write_failures += 1
+            log.warning('attempt_ledger_write_failed reason=%s_fallback_to_single', type(exc).__name__)
+            for record, summary, admitted in decoded:
+                self._persist_one(record, summary, admitted)
+            return
+        for (persisted, error), _admitted in zip(results, decoded):
+            if persisted:
+                self.committed += 1
+            else:
+                self.write_failures += 1
+                self.dropped += 1
+                log.warning('attempt_ledger_drop reason=batch_item_rejected error=%s', error)
+
+    def _persist_one(self, record: Any, summary: Any, admitted: float) -> None:
+        delay = 0.01
+        while True:
+            if time.monotonic() - admitted >= 30:
+                self.dropped += 1
+                log.warning('attempt_ledger_drop reason=retry_expired')
+                break
+            try:
+                if summary is None:
+                    self.store.insert_attempt_usage(record)
+                else:
+                    self.store.insert_attempt_usage(record, request_summary=summary)
+                self.committed += 1
+                break
+            except Exception as exc:
+                self.write_failures += 1
+                log.warning('attempt_ledger_write_failed reason=%s', type(exc).__name__)
+                if time.monotonic() - admitted >= 30 or self._closing:
+                    self.dropped += 1
+                    break
+                time.sleep(delay)
+                delay = min(1, delay * 2)
 
 
 class RequestLedger:

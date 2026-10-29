@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -177,6 +178,41 @@ class StateStore:
             sql += " ORDER BY request_instance_id, attempt_ordinal"
             return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
+    def _persist_attempt_locked(self, values: dict[str, Any], request_summary: dict[str, Any] | None) -> bool:
+        """Validate and insert one attempt (+optional summary) inside the
+        caller's open transaction. Caller must hold ``self._lock``. Raises
+        ValueError for invalid/consistent-conflict records; performs no commit.
+        """
+        if type(values.get('attempt_ordinal')) is not int:
+            raise ValueError('invalid_attempt_ordinal')
+        for field in ('input_tokens', 'output_tokens'):
+            if values.get(field) is not None and type(values[field]) is not int:
+                raise ValueError('invalid_attempt_token_value')
+        allowed = {row['name'] for row in self.conn.execute('pragma table_info(attempt_usage_ledger)')}
+        if set(values) != allowed:
+            raise ValueError('invalid_attempt_columns')
+        cursor = self.conn.execute(
+            'insert into attempt_usage_ledger (' + ','.join(values) + ') values (' + ','.join('?' for _ in values) + ') on conflict (request_instance_id,attempt_ordinal) do nothing',
+            [values[column] for column in values],
+        )
+        if not cursor.rowcount:
+            existing = self.conn.execute('select * from attempt_usage_ledger where request_instance_id=? and attempt_ordinal=?', (values['request_instance_id'], values['attempt_ordinal'])).fetchone()
+            if any(existing[key] != value for key, value in values.items() if key != 'recorded_at_utc'):
+                logging.getLogger(__name__).error('attempt_ledger_consistency_conflict')
+                raise ValueError('attempt_ledger_consistency_conflict')
+        if request_summary is not None:
+            callback = getattr(self, '_insert_request_stream_outcome_locked', None)
+            if callback is None:
+                raise ValueError('request_summary_writer_unavailable')
+            callback(request_summary)
+        return bool(cursor.rowcount)
+
+    def _attempt_busy_window(self, timeout: float) -> int | None:
+        """Snapshot current busy_timeout; widen it for one insert window."""
+        busy_timeout = self.conn.execute('pragma busy_timeout').fetchone()[0]
+        self.conn.execute(f'pragma busy_timeout={int(timeout)}')
+        return int(busy_timeout)
+
     def insert_attempt_usage(self, record: dict[str, Any], *, request_summary: dict[str, Any] | None = None) -> bool:
         """Insert an immutable attempt, optionally with a G3 summary transaction.
 
@@ -184,46 +220,82 @@ class StateStore:
         this transaction and must never commit independently.
         """
         from .usage_ledger import utc_now
-        import logging
         values = dict(record)
-        if type(values.get('attempt_ordinal')) is not int:
-            raise ValueError('invalid_attempt_ordinal')
-        for field in ('input_tokens', 'output_tokens'):
-            if values.get(field) is not None and type(values[field]) is not int:
-                raise ValueError('invalid_attempt_token_value')
         values.pop('recorded_at_utc', None)
         values['recorded_at_utc'] = utc_now()
         if not self._lock.acquire(timeout=0.1):
             raise sqlite3.OperationalError('attempt_ledger_store_busy')
         try:
-            busy_timeout = self.conn.execute('pragma busy_timeout').fetchone()[0]
-            self.conn.execute('pragma busy_timeout=100')
-            with self.conn:
-                allowed = {row['name'] for row in self.conn.execute('pragma table_info(attempt_usage_ledger)')}
-                if set(values) != allowed:
-                    raise ValueError('invalid_attempt_columns')
-                columns = list(values)
-                cursor = self.conn.execute(
-                    'insert into attempt_usage_ledger (' + ','.join(columns) + ') values (' + ','.join('?' for _ in columns) + ') on conflict (request_instance_id,attempt_ordinal) do nothing',
-                    [values[column] for column in columns],
-                )
-                if not cursor.rowcount:
-                    existing = self.conn.execute('select * from attempt_usage_ledger where request_instance_id=? and attempt_ordinal=?', (values['request_instance_id'], values['attempt_ordinal'])).fetchone()
-                    if any(existing[key] != value for key, value in values.items() if key != 'recorded_at_utc'):
-                        logging.getLogger(__name__).error('attempt_ledger_consistency_conflict')
-                        raise ValueError('attempt_ledger_consistency_conflict')
-                if request_summary is not None:
-                    callback = getattr(self, '_insert_request_stream_outcome_locked', None)
-                    if callback is None:
-                        raise ValueError('request_summary_writer_unavailable')
-                    callback(request_summary)
-                return bool(cursor.rowcount)
-        finally:
+            busy_timeout = self._attempt_busy_window(100)
             try:
-                if 'busy_timeout' in locals():
-                    self.conn.execute(f'pragma busy_timeout={int(busy_timeout)}')
+                with self.conn:
+                    return self._persist_attempt_locked(values, request_summary)
             finally:
-                self._lock.release()
+                self.conn.execute(f'pragma busy_timeout={busy_timeout}')
+        finally:
+            self._lock.release()
+
+    def insert_attempt_usage_batch(self, items: list[tuple[dict[str, Any], dict[str, Any] | None]]) -> list[tuple[bool, str | None]]:
+        """Persist many attempts (+optional summaries) in ONE transaction and
+        ONE lock acquisition, so the observability writer amortizes its commit
+        and lock hold over the whole batch instead of per record.
+
+        Returns one ``(persisted, error)`` per input item, in order. ValueError
+        items are reported as failures without aborting the rest of the batch
+        and without partial writes for the failing item itself. Exactly-once
+        semantics are unchanged (same conflict rules as the single-item path).
+        """
+        from .usage_ledger import utc_now
+        prepared: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        for record, summary in items:
+            values = dict(record)
+            values.pop('recorded_at_utc', None)
+            values['recorded_at_utc'] = utc_now()
+            prepared.append((values, summary))
+        results: list[tuple[bool, str | None]] = []
+        if not self._lock.acquire(timeout=5.0):
+            raise sqlite3.OperationalError('attempt_ledger_store_busy')
+        try:
+            busy_timeout = self._attempt_busy_window(100)
+            try:
+                with self.conn:
+                    for values, summary in prepared:
+                        try:
+                            results.append((self._persist_attempt_locked(values, summary), None))
+                        except ValueError as exc:
+                            results.append((False, str(exc) or type(exc).__name__))
+                return results
+            finally:
+                self.conn.execute(f'pragma busy_timeout={busy_timeout}')
+        finally:
+            self._lock.release()
+
+    def enable_wal(self) -> bool:
+        """Best-effort WAL journal for this database file. WAL removes the
+        exclusive database lock from commits, so background observability
+        commits stop blocking handler-thread state writes. Persistent file
+        property; old executables open WAL databases transparently (V08).
+        Called only from flag-on observability wiring. Never raises.
+
+        Failure mode guarded here: switching journal mode is rejected from
+        inside an open transaction, and this connection may hold an implicit
+        one from startup writes — flush it first, then switch, then VERIFY
+        (a silent no-op here is exactly the V07 regression we must avoid)."""
+        try:
+            with self._lock:
+                if self.conn.in_transaction:
+                    self.conn.commit()
+                mode = str(self.conn.execute('pragma journal_mode').fetchone()[0]).lower()
+                if mode != 'wal':
+                    self.conn.execute('pragma journal_mode=WAL').fetchone()
+                final = str(self.conn.execute('pragma journal_mode').fetchone()[0]).lower()
+                if final != 'wal':
+                    logging.getLogger(__name__).error('attempt_ledger_wal_enable_failed expected=wal actual=%s', final)
+                    return False
+                return True
+        except Exception as exc:
+            logging.getLogger(__name__).error('attempt_ledger_wal_enable_failed reason=%s', type(exc).__name__)
+            return False
 
     def attempts_by_correlation_id(self, correlation_id: str) -> list[dict[str, Any]]:
         with self._lock:

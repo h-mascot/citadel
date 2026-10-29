@@ -133,7 +133,10 @@ class StreamOutcomeWriter:
                     'oldest_pending_age': max(0.0, time.monotonic() - self._pending[0][2]) if self._pending else 0.0}
 
     def _connect(self):
-        return sqlite3.connect(self.path, timeout=0.05)
+        # Fail-fast-under-sustained-lock contract: 50ms produced spurious
+        # write failures under c16 delete-mode lock storms; 250ms rides out
+        # brief WAL write-lock bursts while still surfacing real contention.
+        return sqlite3.connect(self.path, timeout=0.25)
 
     def _run(self):
         conn = None

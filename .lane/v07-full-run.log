@@ -1,0 +1,2 @@
+{"commit": {"branch": "integration/obs-wave1-g5", "sha": "46e0891ea3a327261ab14dfe468c796a57b8ddf7", "tracked_worktree_dirty": false}, "out_json": "/Users/enterprise/Code/citadel-worktrees/obs-wave1-g5/.lane/v07-results.json", "out_report": "/Users/enterprise/Code/citadel-worktrees/obs-wave1-g5/.lane/v07-results.md", "verdict": "inconclusive"}
+rc=3
