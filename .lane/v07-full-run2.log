@@ -1,0 +1,1 @@
+{"commit": {"branch": "integration/obs-wave1-g5", "sha": "0c017b3eec5f4a3cdf1b04d9387c94a4a74b34de", "tracked_worktree_dirty": false}, "out_json": ".lane/v07-results.json", "out_report": ".lane/v07-results.md", "verdict": "inconclusive"}

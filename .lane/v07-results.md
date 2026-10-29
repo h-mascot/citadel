@@ -2,10 +2,10 @@
 
 Verdict: **INCONCLUSIVE**
 
-- Measured revision: `b7b810d4e2527b134372b5a8edba2b03e4dbeb54`
+- Measured revision: `0c017b3eec5f4a3cdf1b04d9387c94a4a74b34de`
 - Branch: `integration/obs-wave1-g5`
-- Started: `2026-10-29T13:17:02.452929+00:00`
-- Finished: `2026-10-29T13:42:29.209769+00:00`
+- Started: `2026-10-29T22:35:05.193840+00:00`
+- Finished: `2026-10-29T22:37:11.861789+00:00`
 - Network: `loopback only; no external network calls`
 - Storage: file-backed SQLite per mode/block; logging settings `{'root_level': 40, 'root_effective_level': 40, 'root_effective_name': 'ERROR', 'handlers': ['StreamHandler'], 'disable_level': 0}`
 
@@ -16,15 +16,15 @@ TTFB is measured from the return of `HTTPConnection.endheaders(body)` to the fir
 Warmup: `100` per mode/scenario/block. Measured: `1000` per mode/scenario, split across `5` off/on alternations (`10` mode blocks; five per mode in the required run).
 
 Spec-scale complete: `True`. Below-spec runs are always reported as `INCONCLUSIVE`.
-Fixture body: `32914` bytes, SHA-256 `152ce17643f5c00128063c28ebedd6c0c82857cf2d3bc2defeeef483dfd088d4`. Actual upstream write-size counts: `{'small': {'64': 2946762, '18': 5733}, 'large': {'8192': 23816, '146': 5954}}`.
+Fixture body: `32914` bytes, SHA-256 `152ce17643f5c00128063c28ebedd6c0c82857cf2d3bc2defeeef483dfd088d4`. Actual upstream write-size counts: `{'small': {'64': 3083486, '18': 5999}, 'large': {'8192': 24792, '146': 6198}}`.
 
 ## SQLite and logging settings
 
 The raw JSON records settings before and after every block. A representative block is shown here:
 
 - Logging: `{'root_level': 40, 'root_effective_level': 40, 'root_effective_name': 'ERROR', 'handlers': ['StreamHandler'], 'disable_level': 0}`
-- SQLite before block: `{'state_store': {'journal_mode': 'wal', 'synchronous': 2, 'synchronous_name': 'FULL', 'busy_timeout': 5000, 'wal_autocheckpoint': 1000}, 'stream_outcome_writer_connection': {'journal_mode': 'wal', 'synchronous': 2, 'synchronous_name': 'FULL', 'busy_timeout': 50, 'wal_autocheckpoint': 1000}}`
-- SQLite after block: `{'state_store': {'journal_mode': 'wal', 'synchronous': 2, 'synchronous_name': 'FULL', 'busy_timeout': 5000, 'wal_autocheckpoint': 1000}, 'stream_outcome_writer_connection': {'journal_mode': 'wal', 'synchronous': 2, 'synchronous_name': 'FULL', 'busy_timeout': 50, 'wal_autocheckpoint': 1000}}`
+- SQLite before block: `{'state_store': {'journal_mode': 'delete', 'synchronous': 2, 'synchronous_name': 'FULL', 'busy_timeout': 5000, 'wal_autocheckpoint': 1000}, 'stream_outcome_writer_connection': {'journal_mode': 'wal', 'synchronous': 2, 'synchronous_name': 'FULL', 'busy_timeout': 50, 'wal_autocheckpoint': 1000}}`
+- SQLite after block: `{'state_store': {'journal_mode': 'delete', 'synchronous': 2, 'synchronous_name': 'FULL', 'busy_timeout': 5000, 'wal_autocheckpoint': 1000}, 'stream_outcome_writer_connection': {'journal_mode': 'wal', 'synchronous': 2, 'synchronous_name': 'FULL', 'busy_timeout': 50, 'wal_autocheckpoint': 1000}}`
 
 ## Fleet discovery
 
@@ -34,13 +34,13 @@ The raw JSON records settings before and after every block. A representative blo
 
 | Scenario | Disabled p50/p95/p99 ms | Enabled p50/p95/p99 ms | Added p50 ms | Valid off/on | Block variation off/on ms | Verdict |
 |---|---:|---:|---:|---:|---:|---|
-| small-c1 | 9.716458/135.309107/223.142338 | 42.23525/209.392818/376.361147 | 32.518792 | 1000/1000 | 22.749146/70.515291 | inconclusive |
+| small-c1 | 6.731604/9.135684/13.621185 | 9.001729/17.831685/25.220875 | 2.270125 | 1000/1000 | 0.618438/2.179333 | inconclusive |
   Health gate: `failed`; reasons: `['healthy_writer_or_persistence_gate_failed', 'block_variation_exceeds_noise_threshold']`.
-| large-c1 | 12.106/85.631095/297.248324 | 61.503084/498.605396/1290.651645 | 49.397084 | 1000/1000 | 21.823041/118.468416 | inconclusive |
+| large-c1 | 3.697437/5.078548/6.521404 | 6.383104/11.468131/17.243814 | 2.685667 | 1000/1000 | 0.950521/2.006999 | inconclusive |
   Health gate: `failed`; reasons: `['healthy_writer_or_persistence_gate_failed', 'block_variation_exceeds_noise_threshold']`.
-| small-c16 | 171.177458/963.891864/1860.088886 | 708.583709/2509.182625/3754.219867 | 537.406251 | 926/861 | 169.834896/203.518146 | inconclusive |
-  Health gate: `failed`; reasons: `['valid_sample_count_below_requirement', 'invalid_or_failed_http_samples', 'healthy_writer_or_persistence_gate_failed', 'block_variation_exceeds_noise_threshold']`.
-| large-c16 | 85.490687/399.473688/688.903354 | 567.197667/2101.504263/3208.158729 | 481.70698 | 956/867 | 117.938374/218.456729 | inconclusive |
+| small-c16 | 98.088562/214.856675/282.774605 | 198.803876/399.401246/539.949556 | 100.715314 | 1000/1000 | 45.334354/68.654188 | inconclusive |
+  Health gate: `failed`; reasons: `['healthy_writer_or_persistence_gate_failed', 'block_variation_exceeds_noise_threshold']`.
+| large-c16 | 47.600291/110.366804/155.360764 | 104.9865/197.84568/267.703606 | 57.386209 | 1000/999 | 31.342855/40.352332 | inconclusive |
   Health gate: `failed`; reasons: `['valid_sample_count_below_requirement', 'invalid_or_failed_http_samples', 'healthy_writer_or_persistence_gate_failed', 'block_variation_exceeds_noise_threshold']`.
 
 Per-scenario block p50 variation is reported as disabled/enabled range in milliseconds. A noisy or incomplete scenario is inconclusive, not a pass.
@@ -48,24 +48,24 @@ Per-scenario block p50 variation is reported as disabled/enabled range in millis
 ## Writer, queue, and memory
 
 ### small-c1
-- disabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`0` records/`0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(40222720, 45875200), (51232768, 51232768), (51806208, 44056576), (46317568, 46317568), (46432256, 46432256)]`.
-- enabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`22.0` records/`450784.0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(45875200, 51232768), (51232768, 51806208), (44056576, 46317568), (46317568, 46465024), (46432256, 46481408)]`.
+- disabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`0` records/`0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(40812544, 46366720), (49954816, 49954816), (50446336, 50479104), (50593792, 50593792), (50741248, 50790400)]`.
+- enabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`1.0` records/`20496.0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(46366720, 49954816), (49954816, 50446336), (50479104, 50593792), (50593792, 50741248), (50790400, 50872320)]`.
 ### large-c1
-- disabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`0` records/`0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(46546944, 45629440), (47235072, 47251456), (45268992, 40239104), (42926080, 42319872), (6733824, 35192832)]`.
-- enabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`17.0` records/`348344.0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(45629440, 47235072), (47251456, 45219840), (40239104, 42926080), (42319872, 12500992), (35241984, 41435136)]`.
+- disabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`0` records/`0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(50872320, 50872320), (50954240, 50970624), (51052544, 51052544), (51167232, 51167232), (51314688, 51314688)]`.
+- enabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`1.0` records/`20496.0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(50872320, 50954240), (50970624, 51052544), (51052544, 51167232), (51167232, 51314688), (51314688, 51412992)]`.
 ### small-c16
-- disabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`0` records/`0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(41533440, 42221568), (45170688, 45170688), (45563904, 45563904), (45924352, 45940736), (46186496, 46186496)]`.
-- enabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`4.0` records/`82104.0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(42221568, 45170688), (45170688, 45563904), (45563904, 45924352), (45940736, 46186496), (46186496, 46252032)]`.
+- disabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`0` records/`0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(51429376, 52363264), (55705600, 55705600), (56016896, 56016896), (56786944, 56819712), (56950784, 56950784)]`.
+- enabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`11.0` records/`225784.0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(52363264, 55705600), (55705600, 56016896), (56016896, 56786944), (56819712, 56950784), (56950784, 57032704)]`.
 ### large-c16
-- disabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`0` records/`0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(46268416, 46268416), (46432256, 46432256), (46465024, 46465024), (46661632, 46678016), (46891008, 46891008)]`.
-- enabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`2.0` records/`41024.0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(46268416, 46432256), (46432256, 46465024), (46465024, 46661632), (46678016, 46891008), (46891008, 46891008)]`.
+- disabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`0` records/`0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(57065472, 57081856), (57147392, 57147392), (57196544, 57196544), (57376768, 57376768), (57376768, 57376768)]`.
+- enabled: drained=`True`, persistence-health=`healthy`, peak ledger queue=`2.0` records/`41048.0` charged bytes, write failures=`0`, drops=`0`, RSS before/after bytes=`[(57081856, 57147392), (57147392, 57196544), (57196544, 57376768), (57376768, 57376768), (57376768, 57589760)]`.
 
-Process max RSS observed: `52002816` bytes. Queue charged bytes are the retained persistence-memory measurement; the writer limits are 4,096 records and 32 MiB.
+Process max RSS observed: `59359232` bytes. Queue charged bytes are the retained persistence-memory measurement; the writer limits are 4,096 records and 32 MiB.
 
 ## Storage stress
 
-Representative `large-c16` enabled c16 run with a short SQLite `BEGIN IMMEDIATE` contention loop: `77/100` valid responses, p50/p95/p99 `5731.706708/9313.815725/9996.185905` ms, writer drained=`True`, persistence-health=`healthy`, writer status=`{'pending': 0, 'pending_bytes': 0, 'oldest_pending_age': 0, 'dropped': 0, 'write_failures': 0, 'committed': 172}`.
-Lock acquisitions/failures: `{'lock_acquisitions': 224, 'lock_failures': 0}`. Storage stress is diagnostic and is not included in the healthy-writer acceptance verdict.
+Representative `large-c16` enabled c16 run with a short SQLite `BEGIN IMMEDIATE` contention loop: `100/100` valid responses, p50/p95/p99 `851.789688/3222.459974/3291.555071` ms, writer drained=`True`, persistence-health=`healthy`, writer status=`{'pending': 0, 'pending_bytes': 0, 'oldest_pending_age': 0, 'dropped': 0, 'write_failures': 0, 'committed': 193}`.
+Lock acquisitions/failures: `{'lock_acquisitions': 49, 'lock_failures': 0}`. Storage stress is diagnostic and is not included in the healthy-writer acceptance verdict.
 
 ## Limitations
 
