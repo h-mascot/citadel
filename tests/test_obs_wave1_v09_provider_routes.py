@@ -98,6 +98,22 @@ CASES = [
 ]
 
 
+def _await_observation_rows(store, ledger_writer=None, expected=1, timeout=5.0):
+    """Deferred completion (V07): rows are sealed and submitted by the
+    last completing parse-worker callback after the handler returns."""
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if ledger_writer is not None:
+            ledger_writer.drain(timeout=10)
+        store.drain_stream_outcomes(timeout=10)
+        rows = store.request_stream_outcomes()
+        if len(rows) >= expected:
+            return rows
+        _time.sleep(0.002)
+    return store.request_stream_outcomes()
+
+
 @pytest.mark.parametrize('name,kind,path,payload,upstream_path', CASES)
 def test_provider_route_terminal_summary_and_body_parity(tmp_path, monkeypatch, name, kind, path, payload, upstream_path):
     # Freeze generated chat envelope timestamps/ids for exact parity comparison.
@@ -121,10 +137,7 @@ def test_provider_route_terminal_summary_and_body_parity(tmp_path, monkeypatch, 
                                          headers=[('X-Citadel-Trace-Id', 'provider-fixture')], body=json.dumps(body).encode())
             assert status == 200, result
             assert finished.wait(5)
-            if enabled:
-                assert server.ledger_writer.drain(timeout=10)
-            assert store.drain_stream_outcomes(timeout=10)
-            rows = store.request_stream_outcomes()
+            rows = _await_observation_rows(store, server.ledger_writer, expected=int(enabled))
             assert len(rows) == int(enabled)
             if enabled:
                 assert rows[0]['upstream_stream_outcome'] == 'completed'

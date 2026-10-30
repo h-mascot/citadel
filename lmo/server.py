@@ -266,6 +266,14 @@ class _StreamLifecycle:
         self.upstream = None
         self.sealed = False
         self.degraded = self.observer is None
+        # Deferred completion (V07): upstream finalization and the outcome
+        # row tail run on the parse worker behind this lifecycle's queued
+        # feeds; the handler only waits at the bounded ledger barrier.
+        self._upstream_started = False
+        self._upstream_ready = threading.Event()
+        self._finalized = threading.Event()
+        self._tail_lock = threading.Lock()
+        self._tail_started = False
 
     def feed(self, data: bytes) -> None:
         try:
@@ -286,25 +294,45 @@ class _StreamLifecycle:
             self.degraded = True
 
     def end_upstream(self, reason: str = "eof") -> None:
-        if self.upstream is not None:
+        if self._upstream_started or self.upstream is not None:
             return
+        self._upstream_started = True
+        handle = self._observe_handle
+        if handle is not None:
+            try:
+                # Deferred completion (V07): the worker drains this
+                # lifecycle's queued feeds, finishes the observer, and
+                # records the result in a continuation. The handler never
+                # blocks on the parse drain.
+                if handle.finish_async((reason,), lambda result: self._accept_upstream(result, reason)):
+                    return
+                # No task ever reached a worker: this thread is the sole
+                # owner of the observer state, so finishing inline is
+                # race-free and cheaper than a handoff.
+                self._accept_upstream(handle.finish(reason), reason)
+                return
+            except Exception as exc:
+                from .obs_workers import _InlineFallback
+                if isinstance(exc, _InlineFallback):
+                    # Pool never started; no worker ever touched the
+                    # observer, so finishing inline is race-free.
+                    self._observe_handle = None
+                else:
+                    # Worker failed mid-parse: never touch the observer
+                    # from this thread; degrade honestly instead.
+                    self._accept_upstream(None, reason)
+                    return
         try:
-            if self._observe_handle is not None:
-                try:
-                    self.upstream = self._observe_handle.finish(reason)
-                except Exception as exc:
-                    from .obs_workers import _InlineFallback
-                    if isinstance(exc, _InlineFallback):
-                        # Pool never started; no worker ever touched the
-                        # observer, so finishing inline is race-free.
-                        self._observe_handle = None
-                        self.upstream = self.observer.finish(reason)
-                    else:
-                        # Worker failed mid-parse: never touch the observer
-                        # from this thread; degrade honestly instead.
-                        raise
-            else:
-                self.upstream = self.observer.finish(reason)
+            self._accept_upstream(self.observer.finish(reason), reason)
+        except Exception:
+            self._accept_upstream(None, reason)
+
+    def _accept_upstream(self, result, reason: str) -> None:
+        """Record the upstream outcome (worker or caller thread)."""
+        try:
+            if result is None:
+                raise ValueError("observer_unavailable")
+            self.upstream = dict(result)
         except Exception:
             self.degraded = True
             self.upstream = {
@@ -324,6 +352,22 @@ class _StreamLifecycle:
             self.upstream.update(observation_status="error", observation_reason="observer_error")
             if self.upstream["upstream_stream_outcome"] in ("completed", "truncated"):
                 self.upstream["upstream_stream_outcome"] = "incomplete"
+        self._upstream_ready.set()
+
+    def upstream_now(self, timeout: float = 5e-3):
+        """Bounded wait for deferred upstream evidence (error paths only).
+
+        Reader/send failure classification consumes the upstream outcome
+        synchronously; with deferred completion that evidence lands on the
+        parse worker, so consumers wait briefly instead of classifying on
+        a stale None. Off the first-byte path by construction.
+        """
+        if self.upstream is None and self._upstream_started:
+            try:
+                self._upstream_ready.wait(timeout)
+            except Exception:
+                pass
+        return self.upstream
 
     def delivery_error(self, exc: BaseException, *, reader_failure: bool = False) -> None:
         if reader_failure:
@@ -340,33 +384,85 @@ class _StreamLifecycle:
             return
         self.sealed = True
         self.end_upstream("client_closed" if downstream == "client_closed" else "cancelled")
+        # Capture the handler context NOW, on the handler thread: the
+        # deferred tail runs after handle_one_request's finally has reset
+        # these attributes to None (V07 deferred completion).
+        ledger = getattr(self.handler, "_ledger", None)
+        store = getattr(getattr(self.handler, "server", None), "store", None)
+        identity = getattr(self.handler, "_boundary_identity", None)
+        trace = dict(getattr(self.handler, "_stream_trace", {}) or {})
+        ordinal_hint = getattr(self.handler, "_stream_attempt_ordinal", 1)
+        handle = self._observe_handle
+        if ledger is not None:
+            # Take the finalize-gate ref BEFORE enqueueing: a fast worker
+            # must never observe a negative ref count (V07).
+            ledger.begin_async_observation()
+        # Deferred completion (V07): the tail (row construction + ledger
+        # attach/admit) runs on the parse worker AFTER this lifecycle's
+        # queued finalization, same queue FIFO. The handler never blocks;
+        # the ledger seals when the LAST async observation completes.
+        if handle is not None and handle.run_async(
+                lambda: self._finish_tail(downstream, reason, ledger, store, identity, trace, ordinal_hint)):
+            return
+        # Inline tail (no pool): _finish_tail's finally releases the ref.
+        self._finish_tail(downstream, reason, ledger, store, identity, trace, ordinal_hint)
+
+    def wait_finalized(self, timeout: float = 5e-3) -> bool:
+        """Bounded barrier for the deferred tail (never raises)."""
         try:
-            from datetime import datetime, timezone
-            ledger = getattr(self.handler, "_ledger", None)
-            if ledger is not None:
-                native = ledger.serving_stream_evidence()
-                if native is not None:
-                    self.upstream.update({key: value for key, value in native.items() if value is not None})
-                ledger.attach_stream_evidence(self.upstream)
-            public, instance = self.handler._boundary_identity
-            trace = getattr(self.handler, "_stream_trace", {})
-            serving_ordinal = ledger.serving_attempt_ordinal() if ledger is not None else None
-            row = {
-                "request_instance_id": instance,
-                "correlation_id": public,
-                "trace_id": trace.get("trace_id"),
-                "attempt_ordinal": serving_ordinal or max(1, getattr(self.handler, "_stream_attempt_ordinal", 1)),
-                **self.upstream,
-                "downstream_stream_outcome": downstream,
-                "downstream_termination_reason": reason,
-                "finalized_at_utc": datetime.now(timezone.utc).isoformat(),
-                "record_schema_version": 1,
-            }
-            if ledger is not None and ledger.attach_stream_summary(row):
-                return
-            self.handler.server.store.admit_stream_outcome(row)
+            return self._finalized.wait(timeout)
         except Exception:
-            logging.getLogger(__name__).warning("stream_outcome_admission_failed")
+            return False
+
+    def _finish_tail(self, downstream: str, reason: str, ledger=None, store=None,
+                     identity=None, trace=None, ordinal_hint: int = 1) -> None:
+        """Persist the stream-outcome row exactly once (worker or caller)."""
+        with self._tail_lock:
+            if self._tail_started:
+                return
+            self._tail_started = True
+        try:
+            try:
+                from datetime import datetime, timezone
+                if self.upstream is None:
+                    # Upstream finalization produced no evidence (worker
+                    # failure or barrier timeout): persist an honest
+                    # degraded row so every finalized request keeps
+                    # exactly one outcome row.
+                    self._accept_upstream(None, "client_closed" if downstream == "client_closed" else reason)
+                if ledger is not None:
+                    native = ledger.serving_stream_evidence()
+                    if native is not None:
+                        self.upstream.update({key: value for key, value in native.items() if value is not None})
+                    ledger.attach_stream_evidence(self.upstream)
+                public, instance = identity if identity is not None else (None, None)
+                trace = trace or {}
+                serving_ordinal = ledger.serving_attempt_ordinal() if ledger is not None else None
+                row = {
+                    "request_instance_id": instance,
+                    "correlation_id": public,
+                    "trace_id": trace.get("trace_id"),
+                    "attempt_ordinal": serving_ordinal or max(1, ordinal_hint or 1),
+                    **self.upstream,
+                    "downstream_stream_outcome": downstream,
+                    "downstream_termination_reason": reason,
+                    "finalized_at_utc": datetime.now(timezone.utc).isoformat(),
+                    "record_schema_version": 1,
+                }
+                if ledger is not None and ledger.attach_stream_summary(row):
+                    return
+                if store is not None:
+                    store.admit_stream_outcome(row)
+            except Exception:
+                logging.getLogger(__name__).warning("stream_outcome_admission_failed")
+            finally:
+                # Deferred-completion finalize gate (V07): this tail is one
+                # async observation participant; release its ref wherever
+                # the tail exits (attach-return included).
+                if ledger is not None:
+                    ledger.observation_complete()
+        finally:
+            self._finalized.set()
 
 
 def _stream_lifecycle(handler: Any, adapter: str) -> _StreamLifecycle | None:
@@ -552,13 +648,13 @@ def _sse_stream_response(
     except (BrokenPipeError, ConnectionResetError) as exc:
         setattr(handler, "_client_disconnected", True)
         if observation:
-            observation.delivery_error(exc, reader_failure=bool(observation.upstream and observation.upstream["upstream_termination_reason"] == "upstream_error"))
+            observation.delivery_error(exc, reader_failure=bool(observation.upstream_now() and observation.upstream_now()["upstream_termination_reason"] == "upstream_error"))
         if ledger is not None:
             ledger.downstream_finished("client_closed", "disconnect")
         return {}
     except BaseException as exc:
         if observation:
-            observation.delivery_error(exc, reader_failure=bool(observation.upstream and observation.upstream["upstream_termination_reason"] in ("upstream_error", "cancelled")))
+            observation.delivery_error(exc, reader_failure=bool(observation.upstream_now() and observation.upstream_now()["upstream_termination_reason"] in ("upstream_error", "cancelled")))
         raise
     else:
         if observation:
@@ -615,12 +711,12 @@ def _relay_stream_response(handler: "BaseHTTPRequestHandler", upstream: Any, hea
         if observation:
             # A reader-side reset is an upstream error, even though the legacy
             # handler treats either side's reset as a benign disconnect.
-            observation.delivery_error(exc, reader_failure=bool(observation.upstream and observation.upstream["upstream_termination_reason"] == "upstream_error"))
+            observation.delivery_error(exc, reader_failure=bool(observation.upstream_now() and observation.upstream_now()["upstream_termination_reason"] == "upstream_error"))
         if ledger is not None:
             ledger.downstream_finished("client_closed", "disconnect")
     except BaseException as exc:
         if observation:
-            observation.delivery_error(exc, reader_failure=bool(observation.upstream and observation.upstream["upstream_termination_reason"] in ("upstream_error", "cancelled")))
+            observation.delivery_error(exc, reader_failure=bool(observation.upstream_now() and observation.upstream_now()["upstream_termination_reason"] in ("upstream_error", "cancelled")))
         raise
     else:
         if observation:

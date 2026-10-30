@@ -15,6 +15,55 @@ current_ledger: ContextVar[RequestLedger | None] = ContextVar('usage_ledger', de
 MAX_TOKEN = 2**63 - 1
 
 
+class _Unset:
+    """Sentinel distinguishing 'no deferred seal yet' from error=None."""
+
+
+_UNSET = _Unset()
+
+# Deferred-seal safety net (V07): a deferred seal whose async finalization
+# path was unwound past (e.g. an exception skipped response close) would
+# otherwise never fire. A single daemon reaper seals expired deferrals so
+# every request keeps exactly one row set; the normal path (worker callback
+# within milliseconds) never hits the grace period.
+_DEFERRED_SEAL_LOCK = threading.Lock()
+_DEFERRED_SEALS: dict[int, tuple["RequestLedger", float]] = {}
+_DEFERRED_SEAL_GRACE = 0.25
+_DEFERRED_REAPER: threading.Thread | None = None
+
+
+def _register_deferred_seal(ledger: "RequestLedger") -> None:
+    global _DEFERRED_REAPER
+    with _DEFERRED_SEAL_LOCK:
+        _DEFERRED_SEALS[id(ledger)] = (ledger, time.monotonic())
+        if _DEFERRED_REAPER is None:
+            _DEFERRED_REAPER = threading.Thread(
+                target=_reap_deferred_seals_loop, name='ledger-deferred-seal-reaper', daemon=True)
+            _DEFERRED_REAPER.start()
+
+
+def _unregister_deferred_seal(ledger: "RequestLedger") -> None:
+    with _DEFERRED_SEAL_LOCK:
+        _DEFERRED_SEALS.pop(id(ledger), None)
+
+
+def _reap_deferred_seals_loop() -> None:
+    while True:
+        time.sleep(0.05)
+        now = time.monotonic()
+        expired: list[RequestLedger] = []
+        with _DEFERRED_SEAL_LOCK:
+            for key, (ledger, registered) in list(_DEFERRED_SEALS.items()):
+                if now - registered >= _DEFERRED_SEAL_GRACE:
+                    expired.append(ledger)
+                    del _DEFERRED_SEALS[key]
+        for ledger in expired:
+            try:
+                ledger.seal_deferred_now()
+            except Exception:
+                log.warning('deferred_seal_reaper_failed')
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -294,6 +343,49 @@ class RequestLedger:
         self.writer, self.trace = writer, dict(trace)
         self.attempts: list[Attempt] = []
         self._lock = threading.Lock()
+        # Bounded teardown barriers (e.g. stream-lifecycle finalization)
+        # run once, before any attempt is sealed by finish_pending.
+        self._observation_waiters: list[Any] = []
+        # Deferred-completion finalize gate (V07): when observation work is
+        # still running on parse workers at teardown, finish_pending defers
+        # the seal; the LAST completing observation callback seals and
+        # submits the rows on the worker. The handler thread never waits
+        # for the parse drain (c1 first-byte budget).
+        self._async_observation_refs = 0
+        self._deferred_seal_error: Any = _UNSET
+
+    def register_observation_waiter(self, waiter: Any) -> None:
+        self._observation_waiters.append(waiter)
+
+    def begin_async_observation(self) -> None:
+        with self._lock:
+            self._async_observation_refs += 1
+
+    def observation_complete(self) -> None:
+        seal_now = False
+        error = None
+        with self._lock:
+            self._async_observation_refs -= 1
+            if self._async_observation_refs <= 0 and self._deferred_seal_error is not _UNSET:
+                seal_now = True
+                error = self._deferred_seal_error
+                self._deferred_seal_error = _UNSET
+        if seal_now:
+            _unregister_deferred_seal(self)
+            self._seal_pending_now(error, wait_observations=False)
+
+    def seal_deferred_now(self) -> None:
+        """Reaper path: seal an expired deferral with whatever is recorded
+        (an async finalization path was unwound past). Idempotent with the
+        normal last-callback seal; rows are never lost to a stuck ref."""
+        error = None
+        with self._lock:
+            if self._deferred_seal_error is _UNSET:
+                return
+            error = self._deferred_seal_error
+            self._deferred_seal_error = _UNSET
+        _unregister_deferred_seal(self)
+        self._seal_pending_now(error, wait_observations=False)
 
     def begin(self, *, provider: str, route_id: str, protocol_adapter: str, model_requested: str | None = None, model_resolved: str | None = None, upstream_model: str | None = None, account_id_snapshot: str | None = None, principal_id_snapshot: str | None = None, local: bool = False) -> Attempt:
         with self._lock:
@@ -371,10 +463,31 @@ class RequestLedger:
         return False
 
     def finish_pending(self, error: str | None = None) -> None:
+        with self._lock:
+            if self._async_observation_refs > 0:
+                # Observation finalization still runs on a parse worker:
+                # defer the seal to the last completing callback (V07
+                # deferred completion). The handler never blocks on the
+                # parse drain; rows still seal exactly once, and the
+                # reaper guarantees the seal even if a finalization path
+                # was unwound past.
+                if self._deferred_seal_error is _UNSET:
+                    self._deferred_seal_error = error
+                    _register_deferred_seal(self)
+                return
+        self._seal_pending_now(error)
+
+    def _seal_pending_now(self, error: str | None = None, wait_observations: bool = True) -> None:
+        if wait_observations:
+            for waiter in self._observation_waiters:
+                try:
+                    waiter()
+                except Exception:
+                    pass
         for attempt in self.attempts:
             if attempt.applicability == 'served' and attempt.response_mode == 'stream' and attempt.record['downstream_stream_outcome'] is None:
                 attempt.record.update(downstream_stream_outcome='client_closed' if error == 'client_closed' else 'incomplete', downstream_termination_reason=error or 'server_interrupted')
-            attempt.finish(error=error, downstream_applicability=attempt.applicability, request_summary=attempt.request_summary)
+            attempt.finish(error=error, downstream_applicability=attempt.applicability, request_summary=attempt.request_summary, wait_observations=wait_observations)
 
 
 class Attempt:
@@ -393,8 +506,15 @@ class Attempt:
         self.interrupted = False
         self.upstream_ended: tuple[float, str] | None = None
         self.usage = Usage(snapshot['provider'], snapshot['protocol_adapter'])
+        # Per-attempt bounded teardown barriers (usage-parser finalization)
+        # run once, before this attempt seals — including seals triggered
+        # mid-failover by RequestLedger.begin (V07 deferred completion).
+        self._observation_waiters: list[Any] = []
         known = bool(snapshot['account_id_snapshot'] or snapshot['principal_id_snapshot'])
         self.record = {**snapshot, 'request_instance_id': owner.trace['request_instance_id'], 'attempt_ordinal': ordinal, 'correlation_id': owner.trace['trace_id'], 'trace_id': owner.trace['trace_id'], 'started_at_utc': utc_now(), 'attribution_status': 'local' if local else 'known' if known else 'unknown', 'attribution_reason': None if local or known else 'no_stable_principal', 'upstream_stream_outcome': None, 'upstream_termination_reason': None, 'downstream_stream_outcome': None, 'downstream_termination_reason': None, 'provider_terminal_kind': None, 'provider_terminal_reason': None, 'observation_status': 'complete', 'observation_reason': None}
+
+    def register_observation_waiter(self, waiter: Any) -> None:
+        self._observation_waiters.append(waiter)
 
     def observe(self, payload: Any) -> None:
         with self._lock:
@@ -405,7 +525,19 @@ class Attempt:
                     self.record.update(observation_status='error', observation_reason='usage_observer_error')
                     log.warning('attempt_usage_observation_failed reason=observer_error')
 
-    def finish(self, error: str | None = None, downstream_applicability: str = 'not_applicable', request_summary: dict[str, Any] | None = None) -> dict[str, Any]:
+    def finish(self, error: str | None = None, downstream_applicability: str = 'not_applicable', request_summary: dict[str, Any] | None = None, wait_observations: bool = True) -> dict[str, Any]:
+        # Bounded observation barrier (V07): wait for deferred parser
+        # finalization BEFORE sealing so the row carries the observation
+        # status. On timeout the row seals with whatever is recorded —
+        # the documented degradation, never a first-byte stall. Skipped
+        # when the seal itself runs as the last observation callback on
+        # a parse worker (ordering already guarantees finalization).
+        if wait_observations:
+            for waiter in self._observation_waiters:
+                try:
+                    waiter()
+                except Exception:
+                    pass
         with self._lock:
             if self._sealed is not None:
                 return dict(self._sealed)
@@ -493,22 +625,58 @@ class ObservedResponse:
                     self.attempt.usage.reasons[field] = 'observation_limited' if self._parser.status == 'limited' else 'unrecognized_usage_schema'
 
     def _finish_parser(self) -> None:
+        if getattr(self, '_parser_finalized', False):
+            return
+        self._parser_finalized = True
         handle = getattr(self, '_parse_handle', None)
         if handle is not None:
+            owner = getattr(self.attempt, 'owner', None)
+            async_taken = False
+            if owner is not None:
+                # Take the finalize-gate ref BEFORE enqueueing: a fast
+                # worker must never observe a negative ref count.
+                owner.begin_async_observation()
             try:
-                # Joins the pool worker for this parser's queued feeds.
+                # Deferred completion (V07): the worker thread drains the
+                # queued feeds, runs the finish, and syncs the parser
+                # status in a continuation. The handler never blocks; the
+                # ledger seals when the LAST async observation completes.
+                async_taken = bool(handle.finish_async((), self._parser_finished))
+                if async_taken:
+                    self.attempt.register_observation_waiter(handle.wait_once)
+                    return
+                # No task ever reached a worker: this thread is the sole
+                # owner of the parser state.
                 handle.finish()
                 self._sync_parser_status()
-                return
             except Exception:
                 self.attempt.record.update(observation_status='error', observation_reason='usage_observer_error')
-                return
+            finally:
+                if not async_taken and owner is not None:
+                    # Inline/exception paths release the ref here; the
+                    # async path releases it in _parser_finished.
+                    owner.observation_complete()
+            return
         if self._parser is not None:
             try:
                 self._parser.finish()
                 self._sync_parser_status()
             except Exception:
                 self.attempt.record.update(observation_status='error', observation_reason='usage_observer_error')
+
+    def _parser_finished(self, _result: Any) -> None:
+        """Continuation for finish_async: runs on the worker thread."""
+        owner = getattr(self.attempt, 'owner', None)
+        try:
+            self._sync_parser_status()
+        except Exception:
+            try:
+                self.attempt.record.update(observation_status='error', observation_reason='usage_observer_error')
+            except Exception:
+                pass
+        finally:
+            if owner is not None:
+                owner.observation_complete()
 
     def close(self) -> None:
         if not self._closed:

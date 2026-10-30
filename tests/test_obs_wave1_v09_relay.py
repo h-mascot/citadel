@@ -28,6 +28,48 @@ class Handler:
         pass
 
 
+def _wait_rows(handler, timeout=5.0):
+    """Deferred completion (V07): the outcome row is finalized on the parse
+    worker; bounded-wait for it instead of racing the worker thread."""
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if handler.server.store.rows:
+            break
+        _time.sleep(0.002)
+    return handler.server.store.rows
+
+
+def _await_observation_rows(store, ledger_writer=None, expected=1, timeout=5.0):
+    """Deferred completion (V07): attempt/outcome rows are sealed and
+    submitted by the last completing parse-worker callback, after the
+    handler returns. Bounded-wait for them; drains alone no longer imply
+    rows are visible."""
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if ledger_writer is not None:
+            ledger_writer.drain(timeout=10)
+        store.drain_stream_outcomes(timeout=10)
+        rows = store.request_stream_outcomes()
+        if len(rows) >= expected:
+            return rows
+        _time.sleep(0.002)
+    return store.request_stream_outcomes()
+
+
+def _wait_submissions(writer, expected=1, timeout=5.0):
+    """Deferred completion (V07): the ledger seal+submit runs on the parse
+    worker; bounded-wait for the writer submissions."""
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if len(writer.submissions) >= expected:
+            break
+        _time.sleep(0.002)
+    return writer.submissions
+
+
 class Reader:
     status = 200
     headers = {}
@@ -47,7 +89,7 @@ def test_terminal_evidence_survives_actual_reader_failure():
     handler = Handler()
     with pytest.raises(OSError):
         _relay_stream_response(handler, Reader([DONE, OSError('read failed')]))
-    [row] = handler.server.store.rows
+    [row] = _wait_rows(handler)
     assert row['upstream_stream_outcome'] == 'upstream_error'
     assert row['provider_terminal_kind'] == 'completed'
     assert row['downstream_stream_outcome'] == 'incomplete'
@@ -60,7 +102,7 @@ def test_send_disconnect_is_not_an_upstream_transport_error():
             raise BrokenPipeError()
     handler = Handler(BrokenWriter())
     _relay_stream_response(handler, Reader([DONE]))
-    [row] = handler.server.store.rows
+    [row] = _wait_rows(handler)
     assert row['upstream_stream_outcome'] == 'client_closed'
     assert row['provider_terminal_kind'] == 'completed'
     assert row['downstream_stream_outcome'] == 'client_closed'
@@ -73,7 +115,7 @@ def test_codex_final_send_failure_keeps_completed_upstream():
                 raise BrokenPipeError()
     handler = Handler(FinalFlush())
     _sse_stream_response(handler, iter([{'choices':[{'finish_reason':'stop','delta':{}}]}]))
-    [row] = handler.server.store.rows
+    [row] = _wait_rows(handler)
     assert row['upstream_stream_outcome'] == 'completed'
     assert row['downstream_stream_outcome'] == 'client_closed'
 
@@ -114,6 +156,7 @@ def test_codex_summary_uses_native_incomplete_turn_evidence():
         iter([{'choices': [{'delta': {}, 'finish_reason': 'stop'}]}]),
     )
     owner.finish_pending()
+    _wait_submissions(writer)
 
     [summary] = [summary for _, summary in writer.submissions if summary is not None]
     assert summary['upstream_stream_outcome'] == 'incomplete'
@@ -170,6 +213,8 @@ def test_codex_summary_uses_serving_ledger_ordinal_after_retry():
     }
     observation.finish('completed', 'final_send_completed')
     owner.finish_pending()
+    # rejected + serving both seal: wait for both submissions, not just any.
+    _wait_submissions(writer, expected=2)
 
     [summary] = [summary for _, summary in writer.submissions if summary is not None]
     assert summary['attempt_ordinal'] == 2
@@ -213,6 +258,7 @@ def test_stream_summary_is_submitted_atomically_with_serving_attempt():
     }
     observation.finish('completed', 'final_send_completed')
     owner.finish_pending()
+    _wait_submissions(writer)
 
     assert handler.server.store.rows == []
     [(record, summary)] = writer.submissions
@@ -227,7 +273,7 @@ def test_non_disconnect_send_failure_is_failed():
     handler = Handler(BadWriter())
     with pytest.raises(ValueError):
         _relay_stream_response(handler, Reader([DONE]))
-    [row] = handler.server.store.rows
+    [row] = _wait_rows(handler)
     assert row['upstream_stream_outcome'] == 'incomplete'
     assert row['downstream_stream_outcome'] == 'failed'
 
@@ -239,10 +285,7 @@ def test_real_responses_path_byte_parity_and_single_summary(boundary):
         with boundary(enabled=enabled, endpoint_kind='openai-responses') as (server, store, upstream):
             status, _, data = request(server, method='POST', path='/v1/responses', body=payload)
             results.append((status, data))
-            if enabled:
-                assert server.ledger_writer.drain(timeout=10)
-            assert store.drain_stream_outcomes()
-            rows = store.request_stream_outcomes()
+            rows = _await_observation_rows(store, server.ledger_writer, expected=int(enabled))
             assert len(rows) == int(enabled)
             if enabled:
                 assert rows[0]['upstream_stream_outcome'] == 'truncated'
@@ -271,7 +314,7 @@ def test_observer_faults_do_not_change_stream_bytes(monkeypatch, fault):
     handler = Handler()
     _relay_stream_response(handler, Reader([DONE]))
     assert handler.wfile.getvalue() == DONE
-    [row] = handler.server.store.rows
+    [row] = _wait_rows(handler)
     assert row['observation_status'] == 'error'
     assert row['upstream_stream_outcome'] == 'incomplete'
     assert row['downstream_stream_outcome'] == 'completed'
@@ -285,7 +328,7 @@ def test_cancellation_propagates_without_claiming_client_disconnect():
     handler = Handler()
     with pytest.raises(asyncio.CancelledError):
         _sse_stream_response(handler, events())
-    [row] = handler.server.store.rows
+    [row] = _wait_rows(handler)
     assert row['upstream_stream_outcome'] == 'incomplete'
     assert row['downstream_stream_outcome'] == 'incomplete'
     assert not getattr(handler, '_client_disconnected', False)
@@ -321,7 +364,13 @@ def test_real_summary_waits_for_body_and_retains_context(boundary, monkeypatch):
             assert persisted == []
             upstream.body_gate.set()
             assert pending.result(timeout=5)[0] == 200
-        assert server.ledger_writer.drain(timeout=10)
+        # Deferred completion (V07): the seal+submit runs on the parse
+        # worker after the handler returns; bounded-wait for the capture.
+        import time as _t
+        _deadline = _t.monotonic() + 5.0
+        while _t.monotonic() < _deadline and len(persisted) < 1:
+            server.ledger_writer.drain(timeout=10)
+            _t.sleep(0.002)
         assert len(persisted) == 1
         record, row = persisted[0]
         assert row is not None
@@ -356,8 +405,7 @@ def test_real_client_reset_stops_unfinished_upstream(boundary, monkeypatch):
         connection.close()
         upstream.body_gate.set()
         assert finalized.wait(timeout=5)
-        assert server.ledger_writer.drain(timeout=10)
-        [row] = store.request_stream_outcomes()
+        [row] = _await_observation_rows(store, server.ledger_writer)
         assert row['upstream_stream_outcome'] == 'client_closed'
         assert row['downstream_stream_outcome'] == 'client_closed'
 
@@ -403,7 +451,7 @@ def test_buffered_chat_observation_follows_existing_body_send(boundary, monkeypa
         assert server.ledger_writer.drain(timeout=10)
         assert len(calls) == 1
         assert calls[0] == data
-        assert store.request_stream_outcomes()[0]['upstream_stream_outcome'] == 'completed'
+        assert _await_observation_rows(store)[0]['upstream_stream_outcome'] == 'completed'
 
 
 def test_native_http_terminal_evidence_attaches_to_serving_attempt(boundary, monkeypatch):
@@ -429,8 +477,7 @@ def test_native_http_terminal_evidence_attaches_to_serving_attempt(boundary, mon
         assert status == 200
         assert finalized.wait(timeout=5)
         assert server.ledger_writer.drain()
-        assert store.drain_stream_outcomes()
-        [summary] = store.request_stream_outcomes()
+        [summary] = _await_observation_rows(store)
         [attempt] = store.attempts_by_correlation_id(summary['correlation_id'])
         assert summary['upstream_stream_outcome'] == 'completed'
         assert attempt['upstream_stream_outcome'] == 'completed'
@@ -464,8 +511,7 @@ def test_inherited_final_flush_timeout_cannot_be_completed(boundary, monkeypatch
         assert status == 200
         # The handler may swallow TimeoutError, but the exact flush observer
         # records failure before that existing exception handling runs.
-        assert server.ledger_writer.drain(timeout=10)
-        rows = store.request_stream_outcomes()
+        rows = _await_observation_rows(store, server.ledger_writer)
         [row] = rows
         assert row['upstream_stream_outcome'] == 'completed'
         assert row['downstream_stream_outcome'] == 'failed'
@@ -493,7 +539,9 @@ def test_buffered_incomplete_read_preserves_available_terminal_evidence(boundary
     original_end = module._StreamLifecycle.end_upstream
     def end_upstream(observer, reason='eof'):
         original_end(observer, reason)
-        snapshots.append(dict(observer.upstream))
+        # Deferred completion (V07): upstream evidence lands on the parse
+        # worker; the bounded wait preserves this test's evidence contract.
+        snapshots.append(dict(observer.upstream_now()))
     monkeypatch.setattr(module._StreamLifecycle, 'end_upstream', end_upstream)
     class ShortResponse:
         status = 200

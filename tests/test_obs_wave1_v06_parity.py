@@ -187,6 +187,18 @@ class _WireWriter:
         self.events.append(("flush",))
 
 
+def _wait_rows(handler, timeout=5.0):
+    """Deferred completion (V07): the outcome row is finalized on the parse
+    worker; bounded-wait for it instead of racing the worker thread."""
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if handler.server.store.rows:
+            break
+        _time.sleep(0.002)
+    return handler.server.store.rows
+
+
 class _WireStore:
     def __init__(self):
         self.rows = []
@@ -252,7 +264,7 @@ def test_relay_writer_messages_and_chunks_are_exactly_unchanged():
         ("body", chunks[1]),
         ("flush",),
     ]
-    assert snapshots[1][0].server.store.rows
+    assert _wait_rows(snapshots[1][0])
 
 
 def test_messages_relay_uses_the_same_wire_transcript():
@@ -288,7 +300,7 @@ def test_codex_generated_relay_preserves_event_chunk_order():
     body_writes = [event[1] for event in transcripts[0][0].wfile.events if event[0] == "body"]
     assert body_writes[-1] == b"data: [DONE]\n\n"
     assert len(body_writes) == 3
-    assert transcripts[1][0].server.store.rows
+    assert _wait_rows(transcripts[1][0])
 
 
 def test_nonstream_json_writer_messages_are_exactly_unchanged():
@@ -329,7 +341,7 @@ def test_cancellation_decision_and_partial_wire_transcript_are_unchanged():
         for event in results[0][0].wfile.events
         if event[0] == "body"
     )
-    assert results[1][0].server.store.rows
+    assert _wait_rows(results[1][0])
 
 
 def test_retry_decision_and_final_body_are_unchanged(provider_path, monkeypatch):

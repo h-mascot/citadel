@@ -552,6 +552,23 @@ class ModeRuntime:
                 else None
             ),
         }
+        # The isolated observability file is shared by every enabled block
+        # of the run (it is a sibling of the per-block state database), so
+        # per-block accounting must compare against the row count at the
+        # start of THIS block — cumulative totals would misreport every
+        # block after the first as a count mismatch.
+        self.obs_rows_before: dict[str, int] | None = None
+        if enabled:
+            probe = sqlite3.connect(self.observability_path, timeout=0.05)
+            try:
+                self.obs_rows_before = {
+                    table: int(
+                        probe.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    )
+                    for table in ("attempt_usage_ledger", "request_stream_outcomes")
+                }
+            finally:
+                probe.close()
         self.thread = threading.Thread(
             target=self.server.serve_forever,
             name=f"v07-{'on' if enabled else 'off'}",
@@ -582,6 +599,39 @@ class ModeRuntime:
         if self.enabled and self.server.ledger_writer is not None:
             ledger_drained = self.server.ledger_writer.drain(timeout=10)
             stream_drained = self.store.drain_stream_outcomes(timeout=10)
+            # Deferred finalization (V07): a request's outcome tail can land
+            # on the parse worker a few milliseconds after its writer queue
+            # drained. Wait for the isolated file to go quiet before the
+            # per-block accounting reads it, so late rows are not counted
+            # into (or missed from) the wrong block.
+            deadline = time.monotonic() + 5.0
+            last: tuple[int, ...] | None = None
+            stable = 0
+            while time.monotonic() < deadline and stable < 3:
+                probe = sqlite3.connect(self.observability_path, timeout=0.05)
+                try:
+                    counts = tuple(
+                        int(probe.execute(
+                            f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                        for table in ("attempt_usage_ledger",
+                                      "request_stream_outcomes")
+                    )
+                finally:
+                    probe.close()
+                if counts == last:
+                    stable += 1
+                else:
+                    stable = 0
+                    last = counts
+                time.sleep(0.02)
+            ledger_drained = (
+                ledger_drained
+                and self.server.ledger_writer.drain(timeout=10)
+            )
+            stream_drained = (
+                stream_drained
+                and self.store.drain_stream_outcomes(timeout=10)
+            )
         telemetry = self.telemetry.stop()
         after = self.writer_status()
         sqlite_pragmas_after = {
@@ -605,6 +655,13 @@ class ModeRuntime:
                 }
             finally:
                 obs_probe.close()
+            if self.obs_rows_before is not None:
+                # Report THIS block's delta: the isolated file is shared
+                # across the run's enabled blocks (see __init__).
+                persisted_rows = {
+                    table: count - int(self.obs_rows_before.get(table, 0))
+                    for table, count in persisted_rows.items()
+                }
         else:
             persisted_rows = {
                 table: int(
