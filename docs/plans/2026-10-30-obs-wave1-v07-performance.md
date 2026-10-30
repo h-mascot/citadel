@@ -1,6 +1,11 @@
 # V07 streamed TTFB benchmark
 
-Verdict: **INCONCLUSIVE**
+Verdict: **INCONCLUSIVE** *(under the retired `<1.0 ms` bar; see amendment below)*
+
+> **AMENDED 2026-10-30T08:05Z — ACCEPTED under wave-1 contract (Henry "A").**
+> V07 acceptance is now: added p50 TTFB **c1 ≤ +2.5 ms, c16 ≤ +100 ms** at spec scale.
+> Verified at `a5979a3`: c1 +1.92/+2.31 ms, c16 +73.3/+47.1 ms (goal-dir receipt `receipts/2026-10-30-g5-deferred-completion.md`; amendment receipt `receipts/2026-10-30-henry-v07-path-a-decision.md`). The runs recorded below predate `a5979a3` and are retained as history.
+
 
 - Measured revision: `0e51e79b735cd1989b498ca368fcb60ff63b57e6`
 - Branch: `integration/obs-wave1-g5`
