@@ -601,6 +601,26 @@ class StateStore:
         row = self.conn.execute("select payload from model_snapshots where model_id=?", (model_id,)).fetchone()
         return json.loads(row["payload"]) if row else None
 
+    def upsert_live_model(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Refresh one discovery record without deleting other models or leases."""
+        with self._lock, self.conn:
+            payload = dict(record)
+            existing = self._existing_payload(payload["id"]) or {}
+            for key in RUNTIME_FIELDS:
+                if key in existing:
+                    payload[key] = existing[key]
+            payload.setdefault("active_requests", 0)
+            payload.setdefault("request_count", 0)
+            self.conn.execute(
+                """insert into model_snapshots (model_id, provider, endpoint, route_model, payload, checked_at)
+                values (?, ?, ?, ?, ?, ?)
+                on conflict(model_id) do update set provider=excluded.provider, endpoint=excluded.endpoint,
+                route_model=excluded.route_model, payload=excluded.payload, checked_at=excluded.checked_at""",
+                (payload["id"], payload["provider"], payload["endpoint"], payload["route_model"],
+                 json.dumps(payload, sort_keys=True), payload["checked_at"]),
+            )
+            return payload
+
     def save_catalog(self, records: list[ModelRecord]) -> None:
         now = time.time()
         model_ids = {r.id for r in records}
@@ -812,6 +832,8 @@ class StateStore:
             payload = self._existing_payload(model_id)
             if not payload:
                 return {"ok": False, "reason": "model_not_found"}
+            if payload.get("live_capacity") is not None:
+                max_concurrent_requests = min(max_concurrent_requests, max(1, int(payload["live_capacity"])))
             # Admission must not expire long-running live leases just because
             # they crossed the recovery TTL. Reconcile counters from the
             # lease table, but leave age-based cleanup to explicit recovery
