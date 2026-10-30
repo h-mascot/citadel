@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -9,8 +10,50 @@ import uuid
 from typing import Any
 
 from .catalog import ModelRecord
+from .stream_outcome_store import SCHEMA as STREAM_OUTCOME_SCHEMA, StreamOutcomeWriter, insert_summary
 
-SCHEMA = """
+ATTEMPT_LEDGER_DDL = """
+create table if not exists attempt_usage_ledger (
+  request_instance_id text not null,
+  attempt_ordinal integer not null check(typeof(attempt_ordinal)='integer' and attempt_ordinal >= 1),
+  correlation_id text not null,
+  trace_id text,
+  provider text not null, route_id text not null, protocol_adapter text not null,
+  model_requested text, model_resolved text, upstream_model text,
+  account_id_snapshot text, principal_id_snapshot text,
+  attribution_status text not null check(attribution_status in ('known','local','unknown')),
+  attribution_reason text,
+  started_at_utc text not null, ended_at_utc text not null,
+  duration_ms real not null check(duration_ms >= 0),
+  http_status integer,
+  response_mode text not null check(response_mode in ('stream','nonstream','no_response')),
+  upstream_stream_outcome text check(upstream_stream_outcome in ('completed','failed','incomplete','truncated','upstream_error','client_closed')),
+  upstream_termination_reason text,
+  downstream_stream_outcome text check(downstream_stream_outcome in ('completed','client_closed','failed','incomplete')),
+  downstream_termination_reason text,
+  provider_terminal_kind text check(provider_terminal_kind in ('completed','failed','incomplete')),
+  provider_terminal_reason text,
+  observation_status text not null check(observation_status in ('complete','limited','unsupported','error')),
+  observation_reason text,
+  downstream_applicability text not null check(downstream_applicability in ('served','not_forwarded','not_applicable')),
+  input_tokens integer check(input_tokens is null or (typeof(input_tokens)='integer' and input_tokens >= 0 and input_tokens <= 9223372036854775807)),
+  output_tokens integer check(output_tokens is null or (typeof(output_tokens)='integer' and output_tokens >= 0 and output_tokens <= 9223372036854775807)),
+  usage_completeness text not null check(usage_completeness in ('final','partial','unknown')),
+  usage_provenance_json text not null, provider_usage_json text not null,
+  record_schema_version integer not null,
+  recorded_at_utc text not null,
+  primary key(request_instance_id, attempt_ordinal),
+  check(attribution_status != 'unknown' or attribution_reason is not null),
+  check(length(cast(usage_provenance_json as blob)) + length(cast(provider_usage_json as blob)) <= 16384)
+);
+create index if not exists idx_attempt_usage_correlation on attempt_usage_ledger(correlation_id);
+"""
+
+# Core state schema. The attempt-ledger DDL remains part of the state-file
+# migration (additive schema, V08 rollback compatibility) even though wave-1
+# observability WRITES route to an isolated file when isolation is enabled:
+# the tables exist in both files, rows land only in the observability file.
+CORE_SCHEMA = """
 create table if not exists model_snapshots (
   model_id text primary key,
   provider text not null,
@@ -78,6 +121,10 @@ create index if not exists idx_active_model_requests_model on active_model_reque
 create index if not exists idx_active_model_requests_ts on active_model_requests(ts);
 """
 
+SCHEMA = ATTEMPT_LEDGER_DDL + CORE_SCHEMA
+# Observability file schema: both wave-1 tables, one transaction domain.
+OBSERVABILITY_SCHEMA = ATTEMPT_LEDGER_DDL + STREAM_OUTCOME_SCHEMA
+
 RUNTIME_FIELDS = {
     "active_requests",
     "request_count",
@@ -104,12 +151,240 @@ class StateStore:
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
-        self.conn.executescript(SCHEMA)
+        self.conn.executescript(SCHEMA + STREAM_OUTCOME_SCHEMA)
+        self._stream_outcome_writer = None
         self.conn.commit()
+        # Wave-1 observability isolation (V07): when enabled, observability
+        # reads/writes route to a dedicated SQLite file so background
+        # observability commits never contend with handler-thread state
+        # writes on this database's single write lock. None until
+        # enable_isolated_observability() activates it.
+        self.obs_conn: sqlite3.Connection | None = None
+        self._obs_lock = threading.RLock()
+        self.observability_path: Path | None = None
+
+    def enable_isolated_observability(self, path: str | Path) -> bool:
+        """Route wave-1 observability storage to a dedicated SQLite file.
+
+        Creates the file, applies the observability schema, and switches
+        every observability read/write to it. The state file keeps the
+        additive tables (migration/rollback compatibility) but receives no
+        observability rows while isolation is active. WAL + synchronous
+        NORMAL on the observability connection: SPEC D5 requires idempotent
+        insertion with fail-open persistence, not crash-safe completeness,
+        so observability commits skip per-record fsync. Never raises.
+        """
+        try:
+            target = Path(path).expanduser()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(target, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            mode = str(conn.execute("pragma journal_mode=WAL").fetchone()[0]).lower()
+            if mode != "wal":
+                conn.close()
+                logging.getLogger(__name__).error(
+                    "observability_isolation_wal_failed expected=wal actual=%s", mode)
+                return False
+            conn.execute("pragma synchronous=NORMAL")
+            conn.execute("pragma busy_timeout=250")
+            conn.executescript(OBSERVABILITY_SCHEMA)
+            conn.commit()
+            with self._obs_lock:
+                previous = self.obs_conn
+                self.observability_path = target
+                self.obs_conn = conn
+            if previous is not None:
+                previous.close()
+            return True
+        except Exception as exc:
+            logging.getLogger(__name__).error(
+                "observability_isolation_enable_failed reason=%s", type(exc).__name__)
+            return False
+
+    def _obs_pair(self) -> tuple[sqlite3.Connection, threading.RLock]:
+        """Connection+lock owning observability rows (isolated file when enabled)."""
+        if self.obs_conn is not None:
+            return self.obs_conn, self._obs_lock
+        return self.conn, self._lock
+
+    def start_stream_outcome_writer(self) -> StreamOutcomeWriter:
+        with self._lock:
+            if self._stream_outcome_writer is None:
+                self._stream_outcome_writer = StreamOutcomeWriter(
+                    self.observability_path or self.path)
+            return self._stream_outcome_writer
+
+    def admit_stream_outcome(self, summary: dict[str, Any]) -> bool:
+        return self.start_stream_outcome_writer().admit(summary)
+
+    def drain_stream_outcomes(self, timeout: float = 10.0) -> bool:
+        writer = self._stream_outcome_writer
+        return writer is None or writer.drain(timeout)
+
+    def insert_stream_outcome(self, summary: dict[str, Any], attempt_insert=None) -> str:
+        """Atomic serving-attempt/summary hook for the attempt-ledger lane."""
+        conn, lock = self._obs_pair()
+        with lock, conn:
+            return insert_summary(conn, summary, attempt_insert)
+
+    def _insert_request_stream_outcome_locked(self, summary: dict[str, Any]) -> None:
+        """G4 integration hook: persist the G3 summary inside the caller's
+        already-open attempt-ledger transaction. Never commits independently."""
+        insert_summary(self._obs_pair()[0], summary)
+
+    def request_stream_outcomes(self, correlation_id: str | None = None) -> list[dict[str, Any]]:
+        conn, lock = self._obs_pair()
+        with lock:
+            sql = "SELECT * FROM request_stream_outcomes"
+            params = ()
+            if correlation_id is not None:
+                sql += " WHERE correlation_id=?"
+                params = (correlation_id,)
+            sql += " ORDER BY request_instance_id, attempt_ordinal"
+            return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+    def _persist_attempt_locked(self, conn: sqlite3.Connection, values: dict[str, Any], request_summary: dict[str, Any] | None) -> bool:
+        """Validate and insert one attempt (+optional summary) inside the
+        caller's open transaction. Caller must hold the observability lock.
+        Raises ValueError for invalid/consistent-conflict records; performs
+        no commit.
+        """
+        if type(values.get('attempt_ordinal')) is not int:
+            raise ValueError('invalid_attempt_ordinal')
+        for field in ('input_tokens', 'output_tokens'):
+            if values.get(field) is not None and type(values[field]) is not int:
+                raise ValueError('invalid_attempt_token_value')
+        allowed = {row['name'] for row in conn.execute('pragma table_info(attempt_usage_ledger)')}
+        if set(values) != allowed:
+            raise ValueError('invalid_attempt_columns')
+        cursor = conn.execute(
+            'insert into attempt_usage_ledger (' + ','.join(values) + ') values (' + ','.join('?' for _ in values) + ') on conflict (request_instance_id,attempt_ordinal) do nothing',
+            [values[column] for column in values],
+        )
+        if not cursor.rowcount:
+            existing = conn.execute('select * from attempt_usage_ledger where request_instance_id=? and attempt_ordinal=?', (values['request_instance_id'], values['attempt_ordinal'])).fetchone()
+            if any(existing[key] != value for key, value in values.items() if key != 'recorded_at_utc'):
+                logging.getLogger(__name__).error('attempt_ledger_consistency_conflict')
+                raise ValueError('attempt_ledger_consistency_conflict')
+        if request_summary is not None:
+            callback = getattr(self, '_insert_request_stream_outcome_locked', None)
+            if callback is None:
+                raise ValueError('request_summary_writer_unavailable')
+            callback(request_summary)
+        return bool(cursor.rowcount)
+
+    def _attempt_busy_window(self, conn: sqlite3.Connection, timeout: float) -> int | None:
+        """Snapshot current busy_timeout; widen it for one insert window."""
+        busy_timeout = conn.execute('pragma busy_timeout').fetchone()[0]
+        conn.execute(f'pragma busy_timeout={int(timeout)}')
+        return int(busy_timeout)
+
+    def insert_attempt_usage(self, record: dict[str, Any], *, request_summary: dict[str, Any] | None = None) -> bool:
+        """Insert an immutable attempt, optionally with a G3 summary transaction.
+
+        Summary schema is owned by G3. Its validated insert callback runs under
+        this transaction and must never commit independently.
+        """
+        from .usage_ledger import utc_now
+        values = dict(record)
+        values.pop('recorded_at_utc', None)
+        values['recorded_at_utc'] = utc_now()
+        conn, lock = self._obs_pair()
+        if not lock.acquire(timeout=0.1):
+            raise sqlite3.OperationalError('attempt_ledger_store_busy')
+        try:
+            busy_timeout = self._attempt_busy_window(conn, 100)
+            try:
+                with conn:
+                    return self._persist_attempt_locked(conn, values, request_summary)
+            finally:
+                conn.execute(f'pragma busy_timeout={busy_timeout}')
+        finally:
+            lock.release()
+
+    def insert_attempt_usage_batch(self, items: list[tuple[dict[str, Any], dict[str, Any] | None]]) -> list[tuple[bool, str | None]]:
+        """Persist many attempts (+optional summaries) in ONE transaction and
+        ONE lock acquisition, so the observability writer amortizes its commit
+        and lock hold over the whole batch instead of per record.
+
+        Returns one ``(persisted, error)`` per input item, in order. ValueError
+        items are reported as failures without aborting the rest of the batch
+        and without partial writes for the failing item itself. Exactly-once
+        semantics are unchanged (same conflict rules as the single-item path).
+        """
+        from .usage_ledger import utc_now
+        prepared: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        for record, summary in items:
+            values = dict(record)
+            values.pop('recorded_at_utc', None)
+            values['recorded_at_utc'] = utc_now()
+            prepared.append((values, summary))
+        results: list[tuple[bool, str | None]] = []
+        conn, lock = self._obs_pair()
+        if not lock.acquire(timeout=5.0):
+            raise sqlite3.OperationalError('attempt_ledger_store_busy')
+        try:
+            busy_timeout = self._attempt_busy_window(conn, 100)
+            try:
+                with conn:
+                    for values, summary in prepared:
+                        try:
+                            results.append((self._persist_attempt_locked(conn, values, summary), None))
+                        except ValueError as exc:
+                            results.append((False, str(exc) or type(exc).__name__))
+                return results
+            finally:
+                conn.execute(f'pragma busy_timeout={busy_timeout}')
+        finally:
+            lock.release()
+
+    def enable_wal(self) -> bool:
+        """Best-effort WAL journal for the observability storage file (the
+        isolated observability database when enabled, otherwise the state
+        database). WAL removes the exclusive database lock from commits, so
+        background observability commits stop blocking other writers on the
+        same file. Persistent file property; old executables open WAL
+        databases transparently (V08). Called only from flag-on
+        observability wiring. Never raises.
+
+        Failure mode guarded here: switching journal mode is rejected from
+        inside an open transaction, and the connection may hold an implicit
+        one from startup writes — flush it first, then switch, then VERIFY
+        (a silent no-op here is exactly the V07 regression we must avoid)."""
+        conn, lock = self._obs_pair()
+        try:
+            with lock:
+                if conn.in_transaction:
+                    conn.commit()
+                mode = str(conn.execute('pragma journal_mode').fetchone()[0]).lower()
+                if mode != 'wal':
+                    conn.execute('pragma journal_mode=WAL').fetchone()
+                final = str(conn.execute('pragma journal_mode').fetchone()[0]).lower()
+                if final != 'wal':
+                    logging.getLogger(__name__).error('attempt_ledger_wal_enable_failed expected=wal actual=%s', final)
+                    return False
+                return True
+        except Exception as exc:
+            logging.getLogger(__name__).error('attempt_ledger_wal_enable_failed reason=%s', type(exc).__name__)
+            return False
+
+    def attempts_by_correlation_id(self, correlation_id: str) -> list[dict[str, Any]]:
+        conn, lock = self._obs_pair()
+        with lock:
+            return [dict(row) for row in conn.execute(
+                'select * from attempt_usage_ledger where correlation_id=? order by request_instance_id,attempt_ordinal',
+                (correlation_id,),
+            )]
 
     def close(self) -> None:
+        if self._stream_outcome_writer is not None:
+            self._stream_outcome_writer.close()
         with self._lock:
             self.conn.close()
+        with self._obs_lock:
+            if self.obs_conn is not None:
+                self.obs_conn.close()
+                self.obs_conn = None
 
     def record_event(self, kind: str, payload: dict[str, Any]) -> None:
         with self._lock:

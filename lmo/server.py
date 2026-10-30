@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import IncompleteRead
 import hashlib
 import contextvars
 import logging
@@ -30,6 +31,7 @@ from .http_failover import HttpFailoverBoundary, HttpFailoverDecision
 from .ram import evaluate_ram_gate, macos_memory_status
 from .residency import ensure_ready_in_scope, health_check, is_ollama_record, load_model, records_in_unload_scope, unload_record, unload_scope_key, warm_model
 from .state import StateStore
+from .usage_ledger import LedgerWriter, RequestLedger, ObservedResponse, current_ledger
 
 
 TRACE_ID_MAX_BYTES = 128
@@ -191,7 +193,7 @@ def _auth_error(handler: BaseHTTPRequestHandler, scope: str) -> None:
     _json_response(handler, 401, {"error": {"type": "unauthorized", "scope": scope}})
 
 
-def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None) -> None:
+def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None, *, served: bool = False) -> None:
     body = json.dumps(payload, sort_keys=True).encode()
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json")
@@ -205,6 +207,272 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[s
         handler.wfile.flush()
     except (BrokenPipeError, ConnectionResetError):
         setattr(handler, "_client_disconnected", True)
+        if served:
+            ledger = getattr(handler, "_ledger", None)
+            if ledger is not None:
+                # No complete response reached the client; do not claim served.
+                ledger.mark_delivery_failed()
+    except Exception:
+        if served:
+            ledger = getattr(handler, "_ledger", None)
+            if ledger is not None:
+                ledger.mark_delivery_failed()
+        raise
+    else:
+        # A successful inference JSON write is downstream delivery of the
+        # latest dispatched attempt; the request finalizer seals it as served.
+        if served:
+            ledger = getattr(handler, "_ledger", None)
+            if ledger is not None:
+                ledger.mark_served()
+
+
+class _StreamFinalFlushWriter:
+    """Report failures from the server's existing final flush without adding one."""
+
+    def __init__(self, writer: Any, observation: Any) -> None:
+        self.writer = writer
+        self.observation = observation
+
+    def flush(self) -> Any:
+        try:
+            return self.writer.flush()
+        except BaseException as exc:
+            self.observation.delivery_error(exc)
+            raise
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.writer, name)
+
+
+class _StreamLifecycle:
+    """Observation owner; existing reads and writes remain the execution owner."""
+
+    def __init__(self, handler: Any, adapter: str) -> None:
+        from .stream_observability import StreamObserver
+        self.handler = handler
+        try:
+            self.observer = StreamObserver(adapter)
+        except Exception:
+            self.observer = None
+        self._observe_handle = None
+        if self.observer is not None:
+            try:
+                from . import obs_workers
+                self._observe_handle = obs_workers.bind(
+                    self.observer, 'feed', finish_method='finish', finish_uses_result=True)
+            except Exception:
+                self._observe_handle = None
+        self.upstream = None
+        self.sealed = False
+        self.degraded = self.observer is None
+        # Deferred completion (V07): upstream finalization and the outcome
+        # row tail run on the parse worker behind this lifecycle's queued
+        # feeds; the handler only waits at the bounded ledger barrier.
+        self._upstream_started = False
+        self._upstream_ready = threading.Event()
+        self._finalized = threading.Event()
+        self._tail_lock = threading.Lock()
+        self._tail_started = False
+
+    def feed(self, data: bytes) -> None:
+        try:
+            if self._observe_handle is not None:
+                try:
+                    self._observe_handle.call(data)
+                    return
+                except Exception:
+                    pass
+            self.observer.feed(data)
+        except Exception:
+            self.degraded = True
+
+    def event(self, event: dict[str, Any]) -> None:
+        try:
+            self.observer.event(event)
+        except Exception:
+            self.degraded = True
+
+    def end_upstream(self, reason: str = "eof") -> None:
+        if self._upstream_started or self.upstream is not None:
+            return
+        self._upstream_started = True
+        handle = self._observe_handle
+        if handle is not None:
+            try:
+                # Deferred completion (V07): the worker drains this
+                # lifecycle's queued feeds, finishes the observer, and
+                # records the result in a continuation. The handler never
+                # blocks on the parse drain.
+                if handle.finish_async((reason,), lambda result: self._accept_upstream(result, reason)):
+                    return
+                # No task ever reached a worker: this thread is the sole
+                # owner of the observer state, so finishing inline is
+                # race-free and cheaper than a handoff.
+                self._accept_upstream(handle.finish(reason), reason)
+                return
+            except Exception as exc:
+                from .obs_workers import _InlineFallback
+                if isinstance(exc, _InlineFallback):
+                    # Pool never started; no worker ever touched the
+                    # observer, so finishing inline is race-free.
+                    self._observe_handle = None
+                else:
+                    # Worker failed mid-parse: never touch the observer
+                    # from this thread; degrade honestly instead.
+                    self._accept_upstream(None, reason)
+                    return
+        try:
+            self._accept_upstream(self.observer.finish(reason), reason)
+        except Exception:
+            self._accept_upstream(None, reason)
+
+    def _accept_upstream(self, result, reason: str) -> None:
+        """Record the upstream outcome (worker or caller thread)."""
+        try:
+            if result is None:
+                raise ValueError("observer_unavailable")
+            self.upstream = dict(result)
+        except Exception:
+            self.degraded = True
+            self.upstream = {
+                "upstream_stream_outcome": "upstream_error" if reason == "upstream_error" else "incomplete",
+                "provider_terminal_kind": None,
+                "upstream_termination_reason": reason,
+                "observation_status": "error",
+                "observation_reason": "observer_error",
+            }
+        logging.getLogger(__name__).info(
+            "stream_upstream_finalized outcome=%s terminal=%s termination=%s",
+            self.upstream.get("upstream_stream_outcome"),
+            self.upstream.get("provider_terminal_kind"),
+            self.upstream.get("upstream_termination_reason"),
+        )
+        if self.degraded:
+            self.upstream.update(observation_status="error", observation_reason="observer_error")
+            if self.upstream["upstream_stream_outcome"] in ("completed", "truncated"):
+                self.upstream["upstream_stream_outcome"] = "incomplete"
+        self._upstream_ready.set()
+
+    def upstream_now(self, timeout: float = 5e-3):
+        """Bounded wait for deferred upstream evidence (error paths only).
+
+        Reader/send failure classification consumes the upstream outcome
+        synchronously; with deferred completion that evidence lands on the
+        parse worker, so consumers wait briefly instead of classifying on
+        a stale None. Off the first-byte path by construction.
+        """
+        if self.upstream is None and self._upstream_started:
+            try:
+                self._upstream_ready.wait(timeout)
+            except Exception:
+                pass
+        return self.upstream
+
+    def delivery_error(self, exc: BaseException, *, reader_failure: bool = False) -> None:
+        if reader_failure:
+            self.finish("incomplete", "upstream_interrupted")
+        elif isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            self.finish("client_closed", "client_closed")
+        elif isinstance(exc, Exception):
+            self.finish("failed", "send_error")
+        else:
+            self.finish("incomplete", "cancelled")
+
+    def finish(self, downstream: str, reason: str) -> None:
+        if self.sealed:
+            return
+        self.sealed = True
+        self.end_upstream("client_closed" if downstream == "client_closed" else "cancelled")
+        # Capture the handler context NOW, on the handler thread: the
+        # deferred tail runs after handle_one_request's finally has reset
+        # these attributes to None (V07 deferred completion).
+        ledger = getattr(self.handler, "_ledger", None)
+        store = getattr(getattr(self.handler, "server", None), "store", None)
+        identity = getattr(self.handler, "_boundary_identity", None)
+        trace = dict(getattr(self.handler, "_stream_trace", {}) or {})
+        ordinal_hint = getattr(self.handler, "_stream_attempt_ordinal", 1)
+        handle = self._observe_handle
+        if ledger is not None:
+            # Take the finalize-gate ref BEFORE enqueueing: a fast worker
+            # must never observe a negative ref count (V07).
+            ledger.begin_async_observation()
+        # Deferred completion (V07): the tail (row construction + ledger
+        # attach/admit) runs on the parse worker AFTER this lifecycle's
+        # queued finalization, same queue FIFO. The handler never blocks;
+        # the ledger seals when the LAST async observation completes.
+        if handle is not None and handle.run_async(
+                lambda: self._finish_tail(downstream, reason, ledger, store, identity, trace, ordinal_hint)):
+            return
+        # Inline tail (no pool): _finish_tail's finally releases the ref.
+        self._finish_tail(downstream, reason, ledger, store, identity, trace, ordinal_hint)
+
+    def wait_finalized(self, timeout: float = 5e-3) -> bool:
+        """Bounded barrier for the deferred tail (never raises)."""
+        try:
+            return self._finalized.wait(timeout)
+        except Exception:
+            return False
+
+    def _finish_tail(self, downstream: str, reason: str, ledger=None, store=None,
+                     identity=None, trace=None, ordinal_hint: int = 1) -> None:
+        """Persist the stream-outcome row exactly once (worker or caller)."""
+        with self._tail_lock:
+            if self._tail_started:
+                return
+            self._tail_started = True
+        try:
+            try:
+                from datetime import datetime, timezone
+                if self.upstream is None:
+                    # Upstream finalization produced no evidence (worker
+                    # failure or barrier timeout): persist an honest
+                    # degraded row so every finalized request keeps
+                    # exactly one outcome row.
+                    self._accept_upstream(None, "client_closed" if downstream == "client_closed" else reason)
+                if ledger is not None:
+                    native = ledger.serving_stream_evidence()
+                    if native is not None:
+                        self.upstream.update({key: value for key, value in native.items() if value is not None})
+                    ledger.attach_stream_evidence(self.upstream)
+                public, instance = identity if identity is not None else (None, None)
+                trace = trace or {}
+                serving_ordinal = ledger.serving_attempt_ordinal() if ledger is not None else None
+                row = {
+                    "request_instance_id": instance,
+                    "correlation_id": public,
+                    "trace_id": trace.get("trace_id"),
+                    "attempt_ordinal": serving_ordinal or max(1, ordinal_hint or 1),
+                    **self.upstream,
+                    "downstream_stream_outcome": downstream,
+                    "downstream_termination_reason": reason,
+                    "finalized_at_utc": datetime.now(timezone.utc).isoformat(),
+                    "record_schema_version": 1,
+                }
+                if ledger is not None and ledger.attach_stream_summary(row):
+                    return
+                if store is not None:
+                    store.admit_stream_outcome(row)
+            except Exception:
+                logging.getLogger(__name__).warning("stream_outcome_admission_failed")
+            finally:
+                # Deferred-completion finalize gate (V07): this tail is one
+                # async observation participant; release its ref wherever
+                # the tail exits (attach-return included).
+                if ledger is not None:
+                    ledger.observation_complete()
+        finally:
+            self._finalized.set()
+
+
+def _stream_lifecycle(handler: Any, adapter: str) -> _StreamLifecycle | None:
+    if not getattr(getattr(handler.server, "config", None), "observability_wave1_enabled", False):
+        return None
+    try:
+        return _StreamLifecycle(handler, adapter)
+    except Exception:
+        logging.getLogger(__name__).warning("stream_observer_initialization_failed")
+        return None
 
 
 def _sse_response(handler: "BaseHTTPRequestHandler", events: list[dict[str, Any]], headers: dict[str, str] | None = None) -> None:
@@ -217,6 +485,17 @@ def _sse_response(handler: "BaseHTTPRequestHandler", events: list[dict[str, Any]
     for OpenAI-compatible clients (and Hermes) to read it as a normal
     chat-completion stream.
     """
+    observation = _stream_lifecycle(handler, "unknown-v1")
+    if observation:
+        # These paths intentionally execute a nonstream upstream request.
+        # Its successful JSON reader boundary is explicit, not an SSE marker.
+        observation.upstream = {
+            "upstream_stream_outcome": "completed",
+            "provider_terminal_kind": None,
+            "upstream_termination_reason": "nonstream_reader_completed",
+            "observation_status": "complete",
+            "observation_reason": None,
+        }
     body = b"".join(
         (b"data: " + json.dumps(ev, sort_keys=True).encode() + b"\n\n")
         for ev in events
@@ -230,16 +509,37 @@ def _sse_response(handler: "BaseHTTPRequestHandler", events: list[dict[str, Any]
         for key, value in headers.items():
             handler.send_header(key, value)
     handler.send_header("Content-Length", str(len(body)))
-    handler.end_headers()
+    try:
+        handler.end_headers()
+    except BaseException as exc:
+        if observation:
+            observation.delivery_error(exc)
+        raise
+    ledger = getattr(handler, "_ledger", None)
+    if ledger is not None:
+        ledger.mark_served()
     try:
         handler.wfile.write(body)
         handler.wfile.flush()
+        if ledger is not None:
+            ledger.downstream_finished('completed')
     except (BrokenPipeError, ConnectionResetError):
         # Client disconnected mid-stream. The response is already past the
         # end_headers boundary so the request side is satisfied; mark the
         # handler so the trace-update `finally` block can downgrade the
         # error to a non-failure status.
         setattr(handler, "_client_disconnected", True)
+        if observation:
+            observation.finish("client_closed", "client_closed")
+        if ledger is not None:
+            ledger.downstream_finished("client_closed", "disconnect")
+    except BaseException as exc:
+        if observation:
+            observation.delivery_error(exc)
+        raise
+    else:
+        if observation:
+            observation.finish("completed", "final_send_completed")
 
 
 def _sse_stream_response(
@@ -261,12 +561,19 @@ def _sse_stream_response(
     # preserves the legacy structured HTTP error when an accepted turn fails
     # before producing output, while still forwarding that first event as
     # soon as it is available.
+    observation = _stream_lifecycle(handler, "codex-generated-chat-v1")
     iterator = iter(events)
     empty = object()
     try:
         first_event = next(iterator)
     except StopIteration:
         first_event = empty
+    except BaseException as exc:
+        if observation:
+            # No 2xx downstream stream is committed yet: finalize upstream
+            # evidence only; its attempt ledger belongs to the G4 owner.
+            observation.end_upstream("upstream_error" if isinstance(exc, Exception) else "cancelled")
+        raise
     first_wire = None if first_event is empty else json.dumps(first_event, sort_keys=True).encode()
     first_canonical = (
         None
@@ -283,7 +590,26 @@ def _sse_stream_response(
             handler.send_header(key, value)
     # Do not send Content-Length: the HTTP/1.0 connection close delimits the
     # response, allowing the first event to reach the client immediately.
-    handler.end_headers()
+    try:
+        handler.end_headers()
+    except BaseException as exc:
+        if observation:
+            observation.delivery_error(exc)
+        raise
+    ledger = getattr(handler, "_ledger", None)
+    if ledger is not None:
+        ledger.mark_served()
+
+    def observed_events():
+        try:
+            yield from iterator
+        except BaseException as exc:
+            if observation:
+                observation.end_upstream("upstream_error" if isinstance(exc, Exception) else "cancelled")
+            raise
+        else:
+            if observation:
+                observation.end_upstream()
 
     digest = hashlib.sha256() if trace_payload_hashes else None
     if digest is not None:
@@ -293,55 +619,108 @@ def _sse_stream_response(
         if first_event is not empty:
             if digest is not None:
                 digest.update(first_canonical)
-            handler.wfile.write(b"data: " + first_wire + b"\n\n")
-            handler.wfile.flush()
+            try:
+                handler.wfile.write(b"data: " + first_wire + b"\n\n")
+                handler.wfile.flush()
+            finally:
+                if observation:
+                    observation.event(first_event)
             has_event = True
-        for event in iterator:
+        for event in observed_events():
             wire_event = json.dumps(event, sort_keys=True).encode()
             if digest is not None:
                 if has_event:
                     digest.update(b",")
                 digest.update(json.dumps(event, sort_keys=True, separators=(",", ":"), default=str).encode())
-            handler.wfile.write(b"data: " + wire_event + b"\n\n")
-            handler.wfile.flush()
+            try:
+                handler.wfile.write(b"data: " + wire_event + b"\n\n")
+                handler.wfile.flush()
+            finally:
+                if observation:
+                    observation.event(event)
             has_event = True
         if digest is not None:
             digest.update(b"]")
         handler.wfile.write(b"data: [DONE]\n\n")
         handler.wfile.flush()
-    except (BrokenPipeError, ConnectionResetError):
+        if ledger is not None:
+            ledger.downstream_finished('completed')
+    except (BrokenPipeError, ConnectionResetError) as exc:
         setattr(handler, "_client_disconnected", True)
+        if observation:
+            observation.delivery_error(exc, reader_failure=bool(observation.upstream_now() and observation.upstream_now()["upstream_termination_reason"] == "upstream_error"))
+        if ledger is not None:
+            ledger.downstream_finished("client_closed", "disconnect")
         return {}
+    except BaseException as exc:
+        if observation:
+            observation.delivery_error(exc, reader_failure=bool(observation.upstream_now() and observation.upstream_now()["upstream_termination_reason"] in ("upstream_error", "cancelled")))
+        raise
+    else:
+        if observation:
+            observation.finish("completed", "final_send_completed")
     if digest is None:
         return {}
     return {"response_hash": digest.hexdigest()}
 
 
 def _relay_stream_response(handler: "BaseHTTPRequestHandler", upstream: Any, headers: dict[str, str] | None = None) -> None:
-    """Relay an upstream streaming response (SSE) to the client verbatim.
-
-    Used by the inbound ``/v1/messages`` passthrough: the upstream speaks the
-    same dialect as the client, so chunks are forwarded untouched as they
-    arrive. No Content-Length is sent — the server speaks HTTP/1.0, so the
-    connection close delimits the body.
-    """
-    handler.send_response(getattr(upstream, "status", 200))
+    """Relay upstream SSE unchanged, observing reader and sender separately."""
+    status = getattr(upstream, "status", 200)
+    adapter = "anthropic-messages-v1" if handler.path.split("?", 1)[0] == "/v1/messages" else "openai-responses-v1"
+    observation = _stream_lifecycle(handler, adapter) if 200 <= status < 300 else None
+    handler.send_response(status)
     handler.send_header("Content-Type", upstream.headers.get("Content-Type", "text/event-stream; charset=utf-8"))
     handler.send_header("Cache-Control", "no-cache")
     handler.send_header("X-Accel-Buffering", "no")
     if headers:
         for key, value in headers.items():
             handler.send_header(key, value)
-    handler.end_headers()
+    try:
+        handler.end_headers()
+    except BaseException as exc:
+        if observation:
+            observation.delivery_error(exc)
+        raise
+    ledger = getattr(handler, "_ledger", None)
+    if ledger is not None:
+        ledger.mark_served()
     try:
         while True:
-            chunk = upstream.read(4096)
+            try:
+                chunk = upstream.read(4096)
+            except BaseException as exc:
+                if observation:
+                    observation.end_upstream("upstream_error" if isinstance(exc, Exception) else "cancelled")
+                raise
             if not chunk:
+                if observation:
+                    observation.end_upstream()
+                if ledger is not None:
+                    ledger.downstream_finished('completed')
                 break
-            handler.wfile.write(chunk)
-            handler.wfile.flush()
-    except (BrokenPipeError, ConnectionResetError):
+            # Observe after the existing send: parsing never delays forwarding.
+            try:
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+            finally:
+                if observation:
+                    observation.feed(chunk)
+    except (BrokenPipeError, ConnectionResetError) as exc:
         setattr(handler, "_client_disconnected", True)
+        if observation:
+            # A reader-side reset is an upstream error, even though the legacy
+            # handler treats either side's reset as a benign disconnect.
+            observation.delivery_error(exc, reader_failure=bool(observation.upstream_now() and observation.upstream_now()["upstream_termination_reason"] == "upstream_error"))
+        if ledger is not None:
+            ledger.downstream_finished("client_closed", "disconnect")
+    except BaseException as exc:
+        if observation:
+            observation.delivery_error(exc, reader_failure=bool(observation.upstream_now() and observation.upstream_now()["upstream_termination_reason"] in ("upstream_error", "cancelled")))
+        raise
+    else:
+        if observation:
+            observation.finish("completed", "final_send_completed")
 
 
 def _html_response(handler: BaseHTTPRequestHandler, status: int, body: str) -> None:
@@ -1424,10 +1803,37 @@ class LMOHandler(BaseHTTPRequestHandler):
             return super().handle_one_request()
         self._boundary_identity = None
         self._identity_token = None
+        self._pending_stream_observation = None
+        self._stream_attempt_ordinal = 0
+        self._stream_trace = {}
+        self._ledger = None
+        self._ledger_token = None
+        self._client_disconnected = False
         self._raw_header_reader = _RawHeaderReader(self.rfile)
         try:
             super().handle_one_request()
+        except BaseException as exc:
+            pending = self._pending_stream_observation
+            if pending:
+                pending.delivery_error(exc)
+            raise
+        else:
+            pending = self._pending_stream_observation
+            if pending:
+                pending.finish("client_closed" if getattr(self, "_client_disconnected", False) else "completed", "client_closed" if getattr(self, "_client_disconnected", False) else "final_send_completed")
         finally:
+            original_writer = getattr(self, "_stream_writer_original", None)
+            if original_writer is not None:
+                self.wfile = original_writer
+                self._stream_writer_original = None
+            if self._ledger is not None:
+                error = 'client_closed' if self._client_disconnected else ('server_interrupted' if sys.exc_info()[0] else None)
+                try:
+                    self._ledger.finish_pending(error=error)
+                except Exception:
+                    logging.getLogger(__name__).warning('attempt_ledger_observer_failed reason=finalization')
+            if self._ledger_token is not None:
+                current_ledger.reset(self._ledger_token)
             if self._identity_token is not None:
                 request_identity.reset(self._identity_token)
             self._boundary_identity = None
@@ -1601,6 +2007,12 @@ class LMOHandler(BaseHTTPRequestHandler):
         }
         if self.server.config.observability_wave1_enabled:
             trace["request_instance_id"] = self._boundary_identity[1]
+            self._stream_trace = trace
+            try:
+                self._ledger = RequestLedger(self.server.ledger_writer, trace)
+                self._ledger_token = current_ledger.set(self._ledger)
+            except Exception:
+                logging.getLogger(__name__).warning('attempt_ledger_observer_failed reason=request_context')
         if self.server.config.trace_payload_hashes:
             trace["prompt_hash"] = _sha256_json(body.get("messages") if "messages" in body else body.get("prompt"))
         return trace
@@ -1644,6 +2056,84 @@ class LMOHandler(BaseHTTPRequestHandler):
             }
         return headers
 
+    def _write_buffered_upstream(self, upstream: Any, response: bytes) -> None:
+        ledger = getattr(self, '_ledger', None)
+        served = ledger is not None and 200 <= upstream.status < 300
+        served_stream = served and 'event-stream' in str(upstream.headers.get('Content-Type', ''))
+        if served_stream:
+            ledger.mark_served()
+        try:
+            self.wfile.write(response)
+        except (BrokenPipeError, ConnectionResetError):
+            if served_stream:
+                ledger.downstream_finished('client_closed', 'disconnect')
+            elif served and ledger is not None:
+                ledger.mark_delivery_failed()
+            raise
+        except Exception:
+            if served_stream:
+                ledger.downstream_finished('failed', 'send_error')
+            elif served and ledger is not None:
+                ledger.mark_delivery_failed()
+            raise
+        if served_stream:
+            ledger.downstream_finished('completed')
+        elif served and ledger is not None:
+            # Buffered JSON delivery still identifies the serving attempt; the
+            # stream-outcome columns stay NULL because no stream applies.
+            ledger.mark_served()
+
+    def _observed_open(self, request: Any, *, opener: Any = None, timeout: float | None = None,
+                       endpoint: EndpointConfig | None = None, trace: dict[str, Any] | None = None,
+                       model: str | None = None, account_id: str | None = None,
+                       record: dict[str, Any] | None = None) -> Any:
+        open_request = opener or urllib.request.urlopen
+        ledger = getattr(self, '_ledger', None)
+        if ledger is None:
+            return open_request(request, timeout=timeout)
+        try:
+            trace = trace or {}
+            record = record or self._find_record(str(trace.get('model_resolved') or '')) or {}
+            kind = (endpoint.kind if endpoint else 'openai').lower()
+            protocol = 'openai-responses/v1' if '/responses' in request.full_url else kind + '/v1'
+            local = bool(endpoint and endpoint.local_inference)
+            attempt = ledger.begin(provider=str(record.get('provider') or (endpoint.name if endpoint else 'unknown')),
+                route_id=str(record.get('id') or trace.get('model_resolved') or (endpoint.name if endpoint else 'unknown')),
+                protocol_adapter=protocol, model_requested=trace.get('model_requested'),
+                model_resolved=record.get('id') or trace.get('model_resolved'), upstream_model=model or record.get('route_model'),
+                account_id_snapshot=account_id,
+                principal_id_snapshot=('local:' + str(record.get('id') or endpoint.name)) if local else None, local=local)
+        except Exception:
+            logging.getLogger(__name__).warning('attempt_ledger_observer_failed reason=dispatch_snapshot')
+            return open_request(request, timeout=timeout)
+        try:
+            response = open_request(request, timeout=timeout)
+        except BaseException as exc:
+            attempt.http_status = getattr(exc, 'code', None)
+            if isinstance(exc, urllib.error.HTTPError):
+                attempt.response_mode = 'nonstream'
+                attempt.applicability = 'not_forwarded'
+                original_read = exc.read
+                def observed_error_read(*args: Any, **kwargs: Any) -> bytes:
+                    data = original_read(*args, **kwargs)
+                    try:
+                        attempt.observe(json.loads(data))
+                    except (ValueError, TypeError, UnicodeError):
+                        pass
+                    return data
+                exc.read = observed_error_read
+            else:
+                attempt.finish(error='dispatch_failed', downstream_applicability='not_forwarded')
+            raise
+        try:
+            attempt.http_status = getattr(response, 'status', getattr(response, 'code', None))
+            content_type = str(response.headers.get('Content-Type', ''))
+            attempt.response_mode = 'stream' if 'event-stream' in content_type else 'nonstream'
+            return ObservedResponse(response, attempt)
+        except Exception:
+            logging.getLogger(__name__).warning('attempt_ledger_observer_failed reason=response_wrapper')
+            return response
+
     def _open_upstream(
         self,
         endpoint: EndpointConfig | None,
@@ -1666,6 +2156,12 @@ class LMOHandler(BaseHTTPRequestHandler):
         retry is always safe; any other failure propagates unchanged.
         """
         open_request = opener or urllib.request.urlopen
+        if self.server.config.observability_wave1_enabled:
+            original_open = open_request
+            def observed_open(*args: Any, **kwargs: Any) -> Any:
+                self._stream_attempt_ordinal = getattr(self, "_stream_attempt_ordinal", 0) + 1
+                return original_open(*args, **kwargs)
+            open_request = observed_open
         timeout = self.server.proxy_timeout if timeout is None else timeout
         registry = getattr(self.server, "credential_pools", None)
         pool = registry.for_endpoint(endpoint) if (registry is not None and endpoint is not None) else None
@@ -1676,7 +2172,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 # Re-apply static headers with `{model}` expanded; same keys,
                 # so the resolved auth header survives.
                 headers.update(self._endpoint_headers(endpoint, model=model))
-            return open_request(make_request(headers), timeout=timeout)
+            return self._observed_open(make_request(headers), opener=open_request, timeout=timeout, endpoint=endpoint, trace=trace, model=model)
 
         assert endpoint is not None
         tried: list[str] = []
@@ -1697,7 +2193,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             headers = self._endpoint_headers(endpoint, model=model)
             headers[endpoint.auth_header_name] = f"{endpoint.auth_header_prefix}{token}"
             try:
-                response = open_request(make_request(headers), timeout=timeout)
+                response = self._observed_open(make_request(headers), opener=open_request, timeout=timeout, endpoint=endpoint, trace=trace, model=model, account_id=account.account_id)
             except urllib.error.HTTPError as exc:
                 body = exc.read()
                 outcome = classify_http_failure(int(exc.code), body)
@@ -2437,8 +2933,8 @@ class LMOHandler(BaseHTTPRequestHandler):
                 # Local lanes cannot redirect a request (or use an ambient
                 # HTTP proxy) to a cloud endpoint after admission.
                 open_request = _local_http_opener().open if local_only else urllib.request.urlopen
-                with open_request(
-                    req,
+                with self._observed_open(
+                    req, opener=open_request, endpoint=endpoint, trace=trace, record=record, model=record.get("route_model"),
                     # Timeout replay is prohibited: reserving half for a
                     # fallback that cannot run would only truncate healthy work.
                     timeout=context.timeout_seconds or self.server.proxy_timeout,
@@ -2448,6 +2944,9 @@ class LMOHandler(BaseHTTPRequestHandler):
                     else:
                         raw = response.read()
                     payload = json.loads(raw.decode("utf-8", "ignore") or "{}")
+                    observed_attempt = getattr(response, 'attempt', None)
+                    if observed_attempt is not None:
+                        observed_attempt.observe(payload)
                 if not isinstance(payload, dict) or (local_only and not (
                     isinstance(payload.get("choices"), list) and payload["choices"]
                     and all(isinstance(c, dict) and isinstance(c.get("message"), dict) for c in payload["choices"])
@@ -3007,6 +3506,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                         200,
                         response_obj,
                         headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+                        served=True,
                     )
             elif inbound == "anthropic":
                 # Passthrough: client and upstream both speak Anthropic
@@ -3044,7 +3544,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                                 self.send_header(key, value)
                             self.send_header("Content-Length", str(len(response)))
                             self.end_headers()
-                            self.wfile.write(response)
+                            self._write_buffered_upstream(r, response)
                 except urllib.error.HTTPError as exc:
                     # Passthrough fidelity: forward the Anthropic error
                     # envelope and status verbatim instead of reshaping it
@@ -3185,7 +3685,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                     if token_warnings:
                         response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
-                    _json_response(self, 200, response_obj, headers=response_headers)
+                    _json_response(self, 200, response_obj, headers=response_headers, served=True)
             elif kind == "google-generative-ai":
                 key = self.server.auth_cache.resolve_api_key(endpoint) if endpoint else None
                 if not key:
@@ -3232,7 +3732,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     upstream_body["generationConfig"] = generation_config
                 url = record["endpoint"].rstrip("/") + f"/models/{record['route_model']}:generateContent?" + urlencode({"key": key})
                 req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                with self._observed_open(req, timeout=self.server.proxy_timeout, endpoint=endpoint, trace=trace, record=record, model=record.get("route_model")) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 ok = True
                 response_obj = _openai_chat_response(record, _extract_google_text(payload), payload.get("usageMetadata") or {})
@@ -3272,7 +3772,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                         chunks[-1]["usage"] = response_obj["usage"]
                     _sse_response(self, chunks, headers=response_headers)
                 else:
-                    _json_response(self, 200, response_obj, headers=response_headers)
+                    _json_response(self, 200, response_obj, headers=response_headers, served=True)
             elif kind == "google-interactions":
                 # Gemini Interactions API (e.g. gemini-omni-1.1-flash), which
                 # rejects generateContent ("This model only supports
@@ -3302,7 +3802,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                     upstream_body["system_instruction"] = system_instruction
                 url = record["endpoint"].rstrip("/") + "/interactions"
                 req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
-                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                with self._observed_open(req, timeout=self.server.proxy_timeout, endpoint=endpoint, trace=trace, record=record, model=record.get("route_model")) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 texts: list[str] = []
                 for step in payload.get("steps") or []:
@@ -3321,7 +3821,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                 if token_warnings:
                     response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
-                _json_response(self, 200, response_obj, headers=response_headers)
+                _json_response(self, 200, response_obj, headers=response_headers, served=True)
             elif kind == "google-veo-predict":
                 # Veo 3.1 video generation via predictLongRunning. Text-prompt
                 # chat requests start an operation; the operation name is
@@ -3336,7 +3836,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 }
                 url = record["endpoint"].rstrip("/") + f"/models/{record['route_model']}:predictLongRunning"
                 req = urllib.request.Request(url, data=json.dumps(upstream_body).encode(), headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
-                with urllib.request.urlopen(req, timeout=self.server.proxy_timeout) as r:
+                with self._observed_open(req, timeout=self.server.proxy_timeout, endpoint=endpoint, trace=trace, record=record, model=record.get("route_model")) as r:
                     payload = json.loads(r.read().decode("utf-8", "ignore") or "{}")
                 op_name = str(payload.get("name") or "")
                 response_obj = _openai_chat_response(record, json.dumps({"operation": op_name, "status": "started", "poll": f"{record['endpoint'].rstrip('/')}/{op_name}"}) if op_name else json.dumps(payload))
@@ -3344,7 +3844,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                 response_headers = {"X-Citadel-Trace-Id": trace["trace_id"]}
                 if token_warnings:
                     response_headers["X-Citadel-Token-Warning"] = "; ".join(token_warnings)
-                _json_response(self, 200, response_obj, headers=response_headers)
+                _json_response(self, 200, response_obj, headers=response_headers, served=True)
             elif kind == "anthropic-messages":
                 messages = []
                 system_text = []
@@ -3455,12 +3955,25 @@ class LMOHandler(BaseHTTPRequestHandler):
                         stop_chunk["usage"] = response_obj["usage"]
                     _sse_response(self, [base_chunk, *intermediate_chunks, stop_chunk], headers=response_headers)
                 else:
-                    _json_response(self, 200, response_obj, headers=response_headers)
+                    _json_response(self, 200, response_obj, headers=response_headers, served=True)
             else:
                 upstream_body = self._prepare_upstream_body(body, record, endpoint)
                 url = record["endpoint"].rstrip("/") + "/" + upstream_path
                 with self._open_upstream(endpoint, _request_for(url, upstream_body), model=route_model, trace=trace) as r:
-                    response = r.read()
+                    observation = _stream_lifecycle(self, "openai-chat-v1") if body.get("stream") is True and 200 <= r.status < 300 else None
+                    try:
+                        response = r.read()
+                    except BaseException as exc:
+                        if observation:
+                            # Reader failed before downstream commitment; no
+                            # request stream summary applies (G4 owns attempts).
+                            # HTTPResponse exposes bytes already consumed on a
+                            # short body; retain their terminal evidence without
+                            # another read or altering the legacy error response.
+                            if isinstance(exc, IncompleteRead) and isinstance(exc.partial, bytes):
+                                observation.feed(exc.partial)
+                            observation.end_upstream("upstream_error" if isinstance(exc, Exception) else "cancelled")
+                        raise
                     ok = 200 <= r.status < 300
                     trace.update({"status": r.status, **self._trace_response_hash(response)})
                     try:
@@ -3473,8 +3986,24 @@ class LMOHandler(BaseHTTPRequestHandler):
                     if token_warnings:
                         self.send_header("X-Citadel-Token-Warning", "; ".join(token_warnings))
                     self.send_header("Content-Length", str(len(response)))
-                    self.end_headers()
-                    self.wfile.write(response)
+                    if observation:
+                        self._pending_stream_observation = observation
+                        self._stream_writer_original = self.wfile
+                        self.wfile = _StreamFinalFlushWriter(self.wfile, observation)
+                    try:
+                        try:
+                            self.end_headers()
+                            self._write_buffered_upstream(r, response)
+                        finally:
+                            # Reader EOF is already known; classify only after
+                            # the existing send so observation cannot gate it.
+                            if observation:
+                                observation.feed(response)
+                                observation.end_upstream()
+                    except BaseException as exc:
+                        if observation:
+                            observation.delivery_error(exc)
+                        raise
         except urllib.error.HTTPError as exc:
             response = exc.read()
             if endpoint and exc.code in {401, 403}:
@@ -3849,7 +4378,7 @@ class LMOHandler(BaseHTTPRequestHandler):
                             self.send_header(key, value)
                         self.send_header("Content-Length", str(len(response)))
                         self.end_headers()
-                        self.wfile.write(response)
+                        self._write_buffered_upstream(r, response)
             except urllib.error.HTTPError as exc:
                 # Passthrough fidelity: forward the upstream error envelope
                 # and status verbatim instead of reshaping it.
@@ -3906,6 +4435,19 @@ class LMOHTTPServer(ThreadingHTTPServer):
         super().__init__(addr, LMOHandler)
         self.config = config
         self.store = store
+        if config.observability_wave1_enabled:
+            try:
+                # V07 isolation: wave-1 observability rows go to a dedicated
+                # sibling SQLite file so background observability commits
+                # never contend with handler-thread writes on the state
+                # database. State file keeps the additive (empty) tables for
+                # migration/rollback compatibility.
+                store.enable_isolated_observability(
+                    config.state_path.with_name("observability.sqlite"))
+                store.start_stream_outcome_writer()
+            except Exception:
+                logging.getLogger(__name__).warning("stream_outcome_writer_start_failed")
+        self.ledger_writer = LedgerWriter(store) if config.observability_wave1_enabled else None
         self.verbose = verbose
         self.proxy_timeout = proxy_timeout
         self.auth_cache = auth_cache or AuthCache()
@@ -4000,6 +4542,8 @@ class LMOHTTPServer(ThreadingHTTPServer):
             closer = getattr(self.codex_runtime, "close", None)
             if callable(closer):
                 closer()
+        if self.ledger_writer is not None:
+            self.ledger_writer.close()
         super().server_close()
 
     def _idle_reaper_loop(self) -> None:
