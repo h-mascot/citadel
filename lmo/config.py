@@ -274,6 +274,27 @@ class ModelAlias:
     # smaller model that has more headroom.
     max_concurrent_requests: int | None = None
     failover: FailoverPolicy | None = None
+    live_endpoints: list[str] = field(default_factory=list)
+    # Per-alias overrides for the fleet-wide live-discovery knobs; None means
+    # inherit the LMOConfig defaults above.
+    live_discovery_timeout_seconds: float | None = None
+    live_discovery_cache_seconds: float | None = None
+    live_discovery_stale_seconds: float | None = None
+    # Operator-staged spelling: extra probe attempts per discovery round when
+    # no fresh route exists to fall back on.
+    discovery_retries: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.live_endpoints, list) or any(
+            not isinstance(name, str) or not name for name in self.live_endpoints
+        ):
+            raise ValueError("live_endpoints must be a list of endpoint names")
+        if len(self.live_endpoints) != len(set(self.live_endpoints)) or len(self.live_endpoints) > 8:
+            raise ValueError("live_endpoints must contain at most eight unique names")
+        if self.live_endpoints and (not self.fail_closed or self.failover is not None):
+            raise ValueError("live aliases require fail_closed and no failover")
+        if self.discovery_retries < 0 or self.discovery_retries > 3:
+            raise ValueError("discovery_retries must be between 0 and 3")
 
 
 @dataclass(frozen=True)
@@ -306,6 +327,18 @@ class LMOConfig:
     canary_interval_seconds: float = 0.0
     openclaw_config_path: Path | None = None
     fleet_sync: dict[str, Any] = field(default_factory=dict)
+    # Live-alias discovery tuning (2026-10-27): lanes reached over SSH port
+    # forwards can take >2s for /models + /health under load, which the old
+    # hard-coded 2s deadline classified as "lane unavailable" -> 404
+    # model_not_routeable. These knobs widen that deadline and allow a short
+    # shared discovery window so concurrent requests join one probe round.
+    live_discovery_timeout_seconds: float = 2.0
+    live_discovery_cache_seconds: float = 0.0
+    # Stale-while-revalidate window for live aliases: when a discovery round
+    # fails or times out, a previously discovered route younger than this many
+    # seconds is served instead of failing the route closed. 0 disables it
+    # (library default: fail closed immediately).
+    live_discovery_stale_seconds: float = 0.0
     # Fable 5 hardening (2026-06-17): fleet-wide concurrency floor and
     # 429-storm drain thresholds. When a model has emitted >= 429_storm_threshold
     # 429s in 429_storm_window_seconds, the proxy synthesises a 503 with
@@ -981,6 +1014,25 @@ def is_local_inference_endpoint(endpoint: EndpointConfig | None) -> bool:
     return url.scheme == "http" and url.hostname in {"127.0.0.1", "::1"} and not url.username and not url.password
 
 
+_DISCOVERY_KEY_MAP = {
+    # Operator-facing spelling staged in runtime configs (2026-10-27): keep
+    # one canonical field set internally, accept these aliases at the edge.
+    "discovery_timeout_seconds": "live_discovery_timeout_seconds",
+    "discovery_fallback_seconds": "live_discovery_stale_seconds",
+}
+
+
+def _absorb_discovery_keys(alias_values):
+    for staged, canonical in _DISCOVERY_KEY_MAP.items():
+        if staged not in alias_values:
+            continue
+        staged_value = alias_values.pop(staged)
+        canonical_value = alias_values.get(canonical)
+        if canonical_value is not None and float(canonical_value) != float(staged_value):
+            raise ValueError(f"conflicting {staged} and {canonical} for alias")
+        alias_values[canonical] = staged_value
+
+
 def _parse_aliases(raw: Any) -> dict[str, ModelAlias]:
     aliases: dict[str, ModelAlias] = {}
     for alias_id, value in (raw or {}).items():
@@ -989,6 +1041,7 @@ def _parse_aliases(raw: Any) -> dict[str, ModelAlias]:
         elif isinstance(value, dict):
             alias_values = {k: v for k, v in value.items() if k not in {"id", "failover"}}
             failover = _parse_failover(value["failover"]) if value.get("failover") is not None else None
+            _absorb_discovery_keys(alias_values)
             alias = ModelAlias(id=alias_id, failover=failover, **alias_values)
             if failover is not None:
                 _validate_failover_candidates(alias, failover)
@@ -1035,6 +1088,12 @@ def load_config(path: str | Path | None) -> LMOConfig:
         **_parse_aliases(data.get("model_aliases")),
     }
     _validate_failover_targets(model_aliases, endpoints)
+    endpoint_index = {endpoint.name: endpoint for endpoint in endpoints}
+    for alias in model_aliases.values():
+        for name in alias.live_endpoints:
+            endpoint = endpoint_index.get(name)
+            if endpoint is None or endpoint.kind != "openai" or endpoint.static_only:
+                raise ValueError(f"{alias.id}: live endpoint {name!r} must be enabled, OpenAI-compatible and discoverable")
     openai_codex = _parse_codex_provider(data.get("providers"), data.get("models"))
     http_failover_active_enabled = _codex_bool(
         data.get("http_failover_active_enabled", False),
@@ -1068,6 +1127,9 @@ def load_config(path: str | Path | None) -> LMOConfig:
         trace_payload_hashes=bool(data.get("trace_payload_hashes", True)),
         trace_retention_limit=int(data.get("trace_retention_limit", 10_000)),
         canaries=_parse_canaries(data.get("canaries")),
+        live_discovery_timeout_seconds=float(data.get("live_discovery_timeout_seconds", 2.0)),
+        live_discovery_cache_seconds=float(data.get("live_discovery_cache_seconds", 0.0)),
+        live_discovery_stale_seconds=float(data.get("live_discovery_stale_seconds", 0.0)),
         canary_interval_seconds=float(data.get("canary_interval_seconds", 0.0)),
         openclaw_config_path=_optional_path(data.get("openclaw_config_path")),
         fleet_sync=data.get("fleet_sync", {}) or {},

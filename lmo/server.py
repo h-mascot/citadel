@@ -19,6 +19,7 @@ from typing import Any, Mapping
 from urllib.parse import urlencode, urlparse
 
 from .catalog import ModelRecord, discover_catalog
+from .live_alias import discover_live_alias
 from .auth import AuthCache
 from .config import CanaryConfig, Compat, EndpointConfig, LMOConfig, ModelAlias, Policy, is_local_inference_endpoint
 from .credential_pool import CredentialOutcome, CredentialPoolRegistry, classify_http_failure
@@ -937,6 +938,9 @@ def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max
         "alias": True,
         "target": alias.target,
         "target_routeable": bool(target and target.get("routeable")),
+        "endpoint": target.get("endpoint") if target else None,
+        "upstream_model": target.get("route_model") if target else None,
+        "capacity_source": target.get("capacity_source") if target else None,
         "description": alias.description,
         "fail_closed": alias.fail_closed,
         "provider": target.get("provider") if target else None,
@@ -1985,8 +1989,21 @@ class LMOHandler(BaseHTTPRequestHandler):
 
     def _resolve_model(self, model_id: str) -> tuple[dict[str, Any] | None, ModelAlias | None]:
         alias = self.server.config.model_aliases.get(model_id)
+        if alias and alias.live_endpoints:
+            record, resolved_alias = discover_live_alias(alias, self.server.config, self.server.auth_cache)
+            if record is None:
+                return None, resolved_alias
+            return self.server.store.upsert_live_model(record), resolved_alias
         target = alias.target if alias else model_id
-        return self._find_record(target), alias
+        record = self._find_record(target)
+        if record:
+            for live_alias in self.server.config.model_aliases.values():
+                if record.get("provider") in live_alias.live_endpoints:
+                    live_record, resolved_alias = self._resolve_model(live_alias.id)
+                    if not live_record or live_record["id"] != record["id"]:
+                        return None, resolved_alias
+                    return live_record, resolved_alias
+        return record, alias
 
     def _resolve_public_model(self, model_id: str) -> tuple[dict[str, Any] | None, ModelAlias | None]:
         """Resolve a caller model while keeping Codex pool routes internal."""
@@ -2407,7 +2424,10 @@ class LMOHandler(BaseHTTPRequestHandler):
                 models.append(_model_object(record, max_concurrent_requests=effective_max))
             for alias in self.server.config.model_aliases.values():
                 if alias.expose:
-                    target = next((r for r in catalog if r.get("id") == alias.target or r.get("route_model") == alias.target), None)
+                    if alias.live_endpoints:
+                        target, alias = self._resolve_model(alias.id)
+                    else:
+                        target = next((r for r in catalog if r.get("id") == alias.target or r.get("route_model") == alias.target), None)
                     target_policy = self._policy_for(target) if target else self.server.config.policies["default"]
                     effective_max = _effective_max_concurrent(
                         target_policy.max_concurrent_requests,
