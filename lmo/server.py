@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import IncompleteRead
+import functools
 import hashlib
+import http.client
 import contextvars
 import logging
 import hmac
@@ -107,6 +109,93 @@ class _LocalNoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _local_http_opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalNoRedirect())
+
+
+# A decision reply carries numbers plus the caller's own question names and
+# option keys (at most 32 questions x 64 options); real d1 replies are a few
+# hundred bytes. Error bodies are only classified, never forwarded.
+DECISION_RESPONSE_MAX_BYTES = 1024 * 1024
+DECISION_ERROR_BODY_MAX_BYTES = 64 * 1024
+
+
+def _decision_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("decision upstream deadline exceeded")
+    return remaining
+
+
+class _DecisionDeadlineReader(io.RawIOBase):
+    """Socket reads that share one absolute deadline; dripped bytes cannot renew it."""
+
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._raw = sock.makefile("rb", buffering=0)
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        self._sock.settimeout(_decision_remaining(self._deadline))
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            self._raw.close()
+        super().close()
+
+
+class _DecisionDeadlineSocket:
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def makefile(self, mode: str, *args: Any, **kwargs: Any) -> io.BufferedReader:
+        return io.BufferedReader(_DecisionDeadlineReader(self._sock, self._deadline))
+
+
+class _DecisionDeadlineConnection(http.client.HTTPConnection):
+    """Connect, send, status line, headers and body all share one deadline."""
+
+    def __init__(self, *args: Any, deadline: float, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._deadline = deadline
+
+    def connect(self) -> None:
+        self.timeout = _decision_remaining(self._deadline)
+        super().connect()
+
+    def send(self, data: Any) -> None:
+        if self.sock is None:
+            self.connect()
+        self.sock.settimeout(_decision_remaining(self._deadline))
+        super().send(data)
+
+    def response_class(self, sock: Any, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
+        return http.client.HTTPResponse(_DecisionDeadlineSocket(sock, self._deadline), *args, **kwargs)
+
+
+class _DecisionDeadlineHandler(urllib.request.HTTPHandler):
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(functools.partial(_DecisionDeadlineConnection, deadline=self._deadline), req)
+
+
+def _decision_http_opener(deadline: float):
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalNoRedirect(), _DecisionDeadlineHandler(deadline))
+
+
+def _read_decision_body(response: Any, limit: int) -> bytes | None:
+    """Return the whole body if it fits in ``limit`` bytes, else None."""
+    declared = str(response.headers.get("Content-Length") or "").strip()
+    if declared.isdigit() and int(declared) > limit:
+        return None
+    raw = response.read(limit + 1)
+    return raw if len(raw) <= limit else None
 
 
 def _read_local_response(response, deadline: float, *, limit: int | None = None) -> bytes:
@@ -4363,16 +4452,25 @@ class LMOHandler(BaseHTTPRequestHandler):
 
             # Decision upstreams are loopback lanes: never follow a redirect
             # or an ambient HTTP proxy away from them.
-            with self._open_upstream(
-                endpoint,
-                _make_request,
-                model=str(record.get("route_model") or ""),
-                trace=trace,
-                timeout=profile.upstream_timeout_seconds,
-                opener=_local_http_opener().open,
-            ) as response:
+            deadline = time.monotonic() + float(profile.upstream_timeout_seconds or self.server.proxy_timeout)
+            try:
+                upstream = self._open_upstream(
+                    endpoint,
+                    _make_request,
+                    model=str(record.get("route_model") or ""),
+                    trace=trace,
+                    timeout=profile.upstream_timeout_seconds,
+                    opener=_decision_http_opener(deadline).open,
+                )
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    error_body = exc.read(DECISION_ERROR_BODY_MAX_BYTES)
+                raise urllib.error.HTTPError(
+                    url, exc.code, "typed decision upstream returned an error", exc.headers, io.BytesIO(error_body)
+                ) from None
+            with upstream as response:
                 if not 200 <= int(response.status) < 300:
-                    raw = response.read()
+                    raw = response.read(DECISION_ERROR_BODY_MAX_BYTES)
                     raise urllib.error.HTTPError(
                         url,
                         int(response.status),
@@ -4380,7 +4478,9 @@ class LMOHandler(BaseHTTPRequestHandler):
                         response.headers,
                         io.BytesIO(raw),
                     )
-                raw = response.read()
+                raw = _read_decision_body(response, DECISION_RESPONSE_MAX_BYTES)
+            if raw is None:
+                raise _DecisionUpstreamError("typed_decision_response_too_large")
             trace["response_bytes"] = len(raw)
             try:
                 payload = json.loads(raw.decode("utf-8", "ignore") or "{}")
@@ -4403,7 +4503,8 @@ class LMOHandler(BaseHTTPRequestHandler):
             trace.update({"status": 200, "usage": payload["usage"]})
             _json_response(self, 200, payload, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
         except urllib.error.HTTPError as exc:
-            response = exc.read()
+            with exc:
+                response = exc.read()
             trace["response_bytes"] = len(response)
             if endpoint and exc.code in {401, 403}:
                 self.server.auth_cache.invalidate(endpoint)
