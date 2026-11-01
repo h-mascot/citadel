@@ -1,0 +1,61 @@
+{
+  "label": "ai.enterprise.d1-2b",
+  "service_root": "/Users/enterprise/Services/d1-2b",
+  "host": "127.0.0.1",
+  "port": 18650,
+  "source": {
+    "repo": "LiquidAI/d1-2B-GGUF",
+    "revision": "e968f6575f0d4fad928312d7af15cad90fd365c0",
+    "license": "lfm1.0"
+  },
+  "artifacts": {
+    "model": {
+      "name": "d1-2B-Q8_0.gguf",
+      "bytes": 1846240576,
+      "sha256": "073313d92b53b0ac8193db6e906cb3c78a98183d244b15b7b8f5426115c6738c"
+    },
+    "mmproj": {
+      "name": "mmproj-d1-2B-Q8_0.gguf",
+      "bytes": 203031584,
+      "sha256": "62cc6d74fd1e5b1d6b48518566bf4c0cfd2468079a0c096ea323b74eed01e0d1"
+    },
+    "license": {
+      "name": "LICENSE",
+      "bytes": 10574,
+      "sha256": "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c"
+    }
+  },
+  "server_bin": "/opt/homebrew/Cellar/llama.cpp/0.8.0/bin/llama-server",
+  "server_version": "version: 0.8.0 (build 11960, commit 8642541b2)",
+  "runtime_pins": [
+    {"path": "/opt/homebrew/Cellar/llama.cpp/0.8.0/bin/llama-server", "bytes": 33616, "sha256": "90473e90218576ad809124dddeda6726e0bc5cd2be294151c3782640a1c7d288"},
+    {"path": "/opt/homebrew/Cellar/llama.cpp/0.8.0/lib/libllama-server-impl.dylib", "bytes": 6950688, "sha256": "215ea7fcf45abd83cb8222268147ccf2af622439e7ecdc42ee6a6dee2f286fa8"},
+    {"path": "/opt/homebrew/Cellar/llama.cpp/0.8.0/lib/libllama-common.0.8.0.dylib", "bytes": 5185104, "sha256": "3b02d792adf9c60b8d5218c3043e11ba4d675c7efff4dba9bc1925bf288892da"},
+    {"path": "/opt/homebrew/Cellar/llama.cpp/0.8.0/lib/libmtmd.0.8.0.dylib", "bytes": 1387632, "sha256": "b71175293534397e1061ac13ae1ee95730b327d1e37d37cf4b88cc9f96ccfbe8"},
+    {"path": "/opt/homebrew/Cellar/llama.cpp/0.8.0/lib/libllama.0.8.0.dylib", "bytes": 3433952, "sha256": "d469752378b6cf38aaf59c100d87d633d4cdbee2079577853dd78837831786c8"},
+    {"path": "/opt/homebrew/Cellar/ggml/0.28.0/lib/libggml.0.28.0.dylib", "bytes": 60128, "sha256": "91c97cc4443dd7a0f8712a60695b864fc6e348b0b567bb5adaad471cb334c3d7"},
+    {"path": "/opt/homebrew/Cellar/ggml/0.28.0/lib/libggml-base.0.28.0.dylib", "bytes": 508912, "sha256": "15b520c1438de1b1e3f23a50e734bd2c05a1977cb1a95913b353342f8945b666"},
+    {"path": "/opt/homebrew/Cellar/ggml/0.28.0/libexec/libggml-metal.so", "bytes": 5598416, "sha256": "5eaf51cf7389581c1695854652d1e12d35b16879d4358fe943dea89076abde35"},
+    {"path": "/opt/homebrew/Cellar/ggml/0.28.0/libexec/libggml-blas.so", "bytes": 58752, "sha256": "b25eaf864380558b52948dc190d5bf9935d893bc748291b12688608b9e9265d8"},
+    {"path": "/opt/homebrew/Cellar/ggml/0.28.0/libexec/libggml-cpu-apple_m1.so", "bytes": 555984, "sha256": "1c56f4e048b53c6af2bc6506eeb5d9582471f95587b72b8cef791d47082046ad"},
+    {"path": "/opt/homebrew/Cellar/ggml/0.28.0/libexec/libggml-cpu-apple_m2_m3.so", "bytes": 572528, "sha256": "cd674293d5204d66ae32a60190e71898f16155e134dff09513b5a729a33e90c4"},
+    {"path": "/opt/homebrew/Cellar/ggml/0.28.0/libexec/libggml-cpu-apple_m4.so", "bytes": 572512, "sha256": "8eecf84e94fbed839f44a37f58607173e1f97ef3f3654e28dd1feec9ea60ffab"}
+  ],
+  "server_args": [
+    "--batch-size", "8192",
+    "--ubatch-size", "8192",
+    "--ctx-size", "16384",
+    "--parallel", "1",
+    "--n-gpu-layers", "99",
+    "--timeout", "120",
+    "--threads-http", "2",
+    "--no-webui",
+    "--no-slots",
+    "--offline"
+  ],
+  "limits": {
+    "max_rss_bytes": 5368709120,
+    "min_available_bytes": 10737418240
+  },
+  "health_timeout_seconds": 120
+}

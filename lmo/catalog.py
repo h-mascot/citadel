@@ -10,6 +10,7 @@ from typing import Any
 
 from .config import EndpointConfig, Policy
 from .auth import AuthCache, auth_headers, resolve_api_key
+from .decision_api import D1_CAPABILITIES, d1_catalog_metadata, decision_profile_for
 from .model_metadata import finalise_metadata, metadata_from_model_roots, parse_models_metadata
 
 
@@ -33,9 +34,22 @@ class ModelRecord:
     max_output_source: str | None = None
     checked_at: float = 0.0
     failure_domain: str | None = None
+    capabilities: dict[str, bool] | None = None
+    metadata: dict[str, Any] | None = None
+    public_alias_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        result = asdict(self)
+        # Keep the persisted catalog backwards-compatible for ordinary model
+        # records. These fields are intentionally present only on explicitly
+        # typed-decision records.
+        if not result.get("capabilities"):
+            result.pop("capabilities", None)
+        if not result.get("metadata"):
+            result.pop("metadata", None)
+        if not result.get("public_alias_only"):
+            result.pop("public_alias_only", None)
+        return result
 
 
 def _read_json(url: str, timeout: float = 5.0, headers: dict[str, str] | None = None) -> tuple[dict[str, Any] | None, str | None]:
@@ -113,6 +127,14 @@ def _record(
         metadata["max_output_tokens"] = policy.max_output_tokens
         metadata["max_output_source"] = "policy"
     metadata = finalise_metadata(metadata)
+    typed_decision = None
+    capabilities = None
+    public_alias_only = False
+    decision_profile = decision_profile_for(endpoint, model_id)
+    if decision_profile is not None:
+        typed_decision = d1_catalog_metadata(decision_profile)
+        capabilities = dict(D1_CAPABILITIES)
+        public_alias_only = True
     return ModelRecord(
         id=f"{endpoint.name}/{model_id}",
         provider=endpoint.name,
@@ -132,6 +154,9 @@ def _record(
         max_output_source=metadata.get("max_output_source"),
         checked_at=now,
         failure_domain=endpoint.failure_domain,
+        capabilities=capabilities,
+        metadata=typed_decision,
+        public_alias_only=public_alias_only,
     )
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import IncompleteRead
 import hashlib
@@ -23,6 +24,17 @@ from .live_alias import discover_live_alias
 from .auth import AuthCache
 from .config import CanaryConfig, Compat, EndpointConfig, LMOConfig, ModelAlias, Policy, is_local_inference_endpoint
 from .credential_pool import CredentialOutcome, CredentialPoolRegistry, classify_http_failure
+from .decision_api import (
+    D1_DECISIONS_PATH,
+    DECISION_PROFILES,
+    DecisionClientKeys,
+    DecisionRequestError,
+    decision_profile_for_alias,
+    decision_trace_metadata,
+    is_typed_decision_record,
+    typed_decision_metadata,
+    validate_decision_request,
+)
 from .failover import FailureClass, FailureReason, FailureScope, RoutePlanner, classify_status_failure, derive_capability_requirements
 from .failover_circuit import CircuitRegistry
 from .failover_policy import PrincipalContext, evaluate_transition, resolve_trusted_principal
@@ -805,6 +817,12 @@ def _model_metadata(record: dict[str, Any], *, max_concurrent_requests: int | No
         metadata["reasoning"] = True
         metadata["thinkingLevelMap"] = _thinking_level_map_for_record(record)
         metadata["supported_reasoning_efforts"] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    explicit_metadata = record.get("metadata")
+    if isinstance(explicit_metadata, dict):
+        metadata.update(explicit_metadata)
+    capabilities = record.get("capabilities")
+    if isinstance(capabilities, dict):
+        metadata["capabilities"] = dict(capabilities)
     return metadata
 
 
@@ -911,7 +929,7 @@ def _apply_reasoning_fields(obj: dict[str, Any], record: dict[str, Any] | None) 
 
 def _model_object(record: dict[str, Any], *, max_concurrent_requests: int | None = None) -> dict[str, Any]:
     metadata = _model_metadata(record, max_concurrent_requests=max_concurrent_requests)
-    return _apply_reasoning_fields({
+    obj = {
         "id": record["id"],
         "object": "model",
         "owned_by": record["provider"],
@@ -924,7 +942,12 @@ def _model_object(record: dict[str, Any], *, max_concurrent_requests: int | None
         "max_concurrent_requests": max_concurrent_requests,
         "available_concurrency": metadata.get("available_concurrency"),
         "metadata": metadata,
-    }, record)
+    }
+    if isinstance(record.get("capabilities"), dict):
+        obj["capabilities"] = dict(record["capabilities"])
+    if isinstance(record.get("metadata"), dict) and isinstance(record["metadata"].get("typed_decision"), dict):
+        obj["typed_decision"] = dict(record["metadata"]["typed_decision"])
+    return _apply_reasoning_fields(obj, record)
 
 
 def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max_concurrent_requests: int | None = None) -> dict[str, Any]:
@@ -956,7 +979,13 @@ def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max
         metadata["reasoning"] = True
         metadata["thinkingLevelMap"] = _thinking_level_map_for_record(target)
         metadata["supported_reasoning_efforts"] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-    return _apply_reasoning_fields({
+    explicit_metadata = (target or {}).get("metadata")
+    if isinstance(explicit_metadata, dict):
+        metadata.update(explicit_metadata)
+    capabilities = (target or {}).get("capabilities")
+    if isinstance(capabilities, dict):
+        metadata["capabilities"] = dict(capabilities)
+    obj = {
         "id": alias.id,
         "object": "model",
         "owned_by": "citadel-alias",
@@ -969,7 +998,12 @@ def _alias_model_object(alias: ModelAlias, target: dict[str, Any] | None, *, max
         "max_concurrent_requests": max_concurrent_requests,
         "available_concurrency": available_concurrency,
         "metadata": metadata,
-    }, target)
+    }
+    if isinstance(capabilities, dict):
+        obj["capabilities"] = dict(capabilities)
+    if isinstance(explicit_metadata, dict) and isinstance(explicit_metadata.get("typed_decision"), dict):
+        obj["typed_decision"] = dict(explicit_metadata["typed_decision"])
+    return _apply_reasoning_fields(obj, target)
 
 
 def _sha256_json(value: Any) -> str:
@@ -1906,6 +1940,10 @@ class LMOHandler(BaseHTTPRequestHandler):
         # production principal resolver. In particular, caller attribution
         # headers never establish identity or authorization.
         self._citadel_proxy_authenticated = False
+        if getattr(self, "_citadel_decision_client", None) is not None:
+            # Already confined to POST /v1/decisions by the decision-client
+            # gate; it never becomes the global proxy principal.
+            return True
         if not configured:
             return True
         if (
@@ -1916,6 +1954,25 @@ class LMOHandler(BaseHTTPRequestHandler):
             return True
         _auth_error(self, "proxy")
         return False
+
+    def _decision_client_denied(self, method: str, path: str) -> bool:
+        """Confine a decision-client key to POST /v1/decisions before any other auth."""
+        self._citadel_decision_client = None
+        keys = getattr(self.server, "decision_client_keys", None)
+        if keys is None:
+            return False
+        _, proxy_token = _auth_token(self.server.config.proxy_api_key_env)
+        client = keys.match(self.headers.get("Authorization"), proxy_token=proxy_token)
+        self._citadel_decision_client = client
+        if client is None or (method == "POST" and path == D1_DECISIONS_PATH):
+            return False
+        _json_response(self, 403, {"error": {
+            "type": "forbidden",
+            "scope": "decision_client",
+            "reason": "path_not_allowed",
+            "allowed": f"POST {D1_DECISIONS_PATH}",
+        }})
+        return True
 
     def _read_body(self) -> dict[str, Any]:
         raw_header = self.headers.get("Content-Length", "0") or "0"
@@ -2006,11 +2063,51 @@ class LMOHandler(BaseHTTPRequestHandler):
         return record, alias
 
     def _resolve_public_model(self, model_id: str) -> tuple[dict[str, Any] | None, ModelAlias | None]:
-        """Resolve a caller model while keeping Codex pool routes internal."""
+        """Resolve a caller model while keeping internal records private."""
         record, alias = self._resolve_model(model_id)
-        if alias is None and record and record.get("provider") == "openai-codex":
+        if alias is None and record and (
+            record.get("provider") == "openai-codex"
+            or record.get("public_alias_only") is True
+        ):
             return None, None
         return record, alias
+
+    def _reject_decision_only_model(
+        self,
+        *,
+        requested: str,
+        path: str,
+        trace: dict[str, Any],
+        started: float,
+    ) -> None:
+        trace.update({
+            "status": 400,
+            "ok": False,
+            "error_type": "decision_only_model",
+            "latency_ms": int((time.time() - started) * 1000),
+        })
+        self._save_trace(trace)
+        _json_response(
+            self,
+            400,
+            {
+                "error": {
+                    "type": "decision_only_model",
+                    "message": (
+                        f"model '{requested}' is decision-only; use {D1_DECISIONS_PATH} "
+                        "with its typed-decision schema"
+                    ),
+                    "model": requested,
+                    "path": path,
+                    "supported_endpoint": D1_DECISIONS_PATH,
+                    "retryable": False,
+                }
+            },
+            headers={
+                "X-Citadel-Trace-Id": trace["trace_id"],
+                "X-Citadel-Error-Type": "decision_only_model",
+            },
+        )
 
     def _trace_context(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         attribution = _request_attribution(self.headers)
@@ -2303,6 +2400,8 @@ class LMOHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if self._decision_client_denied("GET", path):
+            return
         if path == "/":
             _html_response(self, 200, _dashboard_html())
             return
@@ -2413,6 +2512,8 @@ class LMOHandler(BaseHTTPRequestHandler):
                 # and invite clients to bypass alias policy.
                 if record.get("provider") == "openai-codex":
                     continue
+                if record.get("public_alias_only") is True:
+                    continue
                 if not record.get("routeable"):
                     continue
                 policy = self._policy_for(record)
@@ -2441,6 +2542,8 @@ class LMOHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if self._decision_client_denied("POST", path):
+            return
         if path.startswith("/admin/") and not self._require_admin_auth():
             return
         if path.startswith("/v1/") and not self._require_proxy_auth():
@@ -2449,6 +2552,7 @@ class LMOHandler(BaseHTTPRequestHandler):
             if path == "/admin/catalog/refresh":
                 records = discover_catalog(self.server.config.endpoints, self.server.config.policies, self.server.config.model_roots, self.server.auth_cache)
                 _append_runtime_catalog_records(records, self.server.codex_runtime)
+                self.server.config = _config_with_native_aliases(self.server.config, records)
                 self.server.store.save_catalog(records)
                 _json_response(self, 200, {"ok": True, "count": len(records), "data": [r.to_dict() for r in records]})
                 return
@@ -2482,6 +2586,9 @@ class LMOHandler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/messages":
                 self._proxy_completion("messages", inbound="anthropic")
+                return
+            if path == "/v1/decisions":
+                self._proxy_decisions()
                 return
             if path == "/v1/responses":
                 self._proxy_responses()
@@ -3148,6 +3255,14 @@ class LMOHandler(BaseHTTPRequestHandler):
             trace.update({"status": 404, "ok": False, "error_type": "model_not_routeable", "latency_ms": int((time.time() - started) * 1000)})
             self._save_trace(trace)
             _json_response(self, 404, {"error": {"type": "model_not_routeable", "model": requested, "stage": "route"}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+            return
+        if alias is not None and is_typed_decision_record(record):
+            self._reject_decision_only_model(
+                requested=requested,
+                path=f"/v1/{upstream_path}",
+                trace=trace,
+                started=started,
+            )
             return
         # The legacy proxy below owns admission, accounting, translation, and
         # the final downstream write.  An active policy must not be allowed to
@@ -4073,6 +4188,287 @@ class LMOHandler(BaseHTTPRequestHandler):
             self._save_trace(trace)
 
 
+    def _proxy_decisions(self) -> None:
+        """Route the native LiquidAI System One contract to the local service."""
+        body = self._read_body()
+        requested_value = body.get("model")
+        requested = requested_value if isinstance(requested_value, str) else str(requested_value or "")
+        trace = self._trace_context(D1_DECISIONS_PATH, body)
+        # Decision state, criteria, images and answers may describe a
+        # household; traces keep only metadata, sizes and timings.
+        trace.pop("prompt_hash", None)
+        trace["payload_mode"] = "metadata_only"
+        trace["inbound_dialect"] = "typed_decisions"
+        trace["request_bytes"] = int(self.headers.get("Content-Length", "0") or "0")
+        client = getattr(self, "_citadel_decision_client", None)
+        trace["decision_client"] = client.name if client is not None else None
+        started = time.time()
+
+        if client is not None and requested not in client.allowed_aliases:
+            trace.update({"status": 403, "ok": False, "error_type": "forbidden", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _json_response(
+                self,
+                403,
+                {"error": {"type": "forbidden", "scope": "decision_client", "reason": "model_not_allowed", "model": requested}},
+                headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+            )
+            return
+
+        if not isinstance(requested_value, str) or not requested:
+            trace.update({"status": 400, "ok": False, "error_type": "invalid_model", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _json_response(
+                self,
+                400,
+                {"error": {"type": "invalid_model", "message": "model must be a non-empty string", "field": "model", "retryable": False}},
+                headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+            )
+            return
+
+        record, alias = self._resolve_public_model(requested)
+        trace["alias_target"] = alias.target if alias else None
+        typed_metadata = typed_decision_metadata(record)
+        profile = decision_profile_for_alias(alias.id if alias else None)
+        endpoint = self._endpoint_for(record) if record else None
+        if (
+            not record
+            or not record.get("routeable")
+            or profile is None
+            or not is_typed_decision_record(record)
+            or not isinstance(typed_metadata, dict)
+            or typed_metadata.get("revision") != profile.revision
+            or typed_metadata.get("model") != profile.source_model
+            or (profile.local_only and not _is_local_only_decision_route(alias, endpoint, record))
+        ):
+            trace.update({"status": 404, "ok": False, "error_type": "model_not_routeable", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _json_response(
+                self,
+                404,
+                {"error": {"type": "model_not_routeable", "model": requested, "stage": "typed_decision_route"}},
+                headers={"X-Citadel-Trace-Id": trace["trace_id"]},
+            )
+            return
+
+        try:
+            validate_decision_request(body)
+        except DecisionRequestError as exc:
+            trace.update({"status": 400, "ok": False, "error_type": exc.code, "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            payload: dict[str, Any] = {"type": exc.code, "message": exc.message, "retryable": False}
+            if exc.field:
+                payload["field"] = exc.field
+            _json_response(
+                self,
+                400,
+                {"error": payload},
+                headers={
+                    "X-Citadel-Trace-Id": trace["trace_id"],
+                    "X-Citadel-Error-Type": exc.code,
+                },
+            )
+            return
+
+        trace.update({"model_resolved": record["id"], "upstream_model": record.get("route_model"), **decision_trace_metadata(body)})
+        policy = self._policy_for(record)
+        effective_max_concurrent = _effective_max_concurrent(
+            policy.max_concurrent_requests,
+            alias,
+            self.server.config.concurrency_floor,
+        )
+        trace["max_concurrent_requests"] = effective_max_concurrent
+        fairness = _fairness_for_model(self.server.config, requested, record, alias)
+        trace["traffic_class"] = _traffic_class_from_trace(trace)
+        trace["caller_group"] = _caller_group_from_trace(trace)
+        managed_residency = bool(policy.load_command) or is_ollama_record(record)
+
+        throttle_gate = self.server.store.evaluate_throttle_gate(
+            record["id"],
+            self.server.config.storm_429_threshold,
+            self.server.config.storm_cooldown_seconds,
+            window_seconds=self.server.config.storm_429_window_seconds,
+        )
+        if throttle_gate.get("throttled"):
+            retry_after_ms = int(float(throttle_gate.get("retry_after_seconds") or 0.0) * 1000)
+            trace.update({"status": 503, "ok": False, "error_type": "model_throttled", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _write_classified_error(
+                self,
+                {
+                    "status": 503,
+                    "error_type": "model_throttled",
+                    "retryable": True,
+                    "retry_after_ms": retry_after_ms,
+                    "hint": "recent 429 storm detected; backing off this model briefly to let the upstream drain",
+                    "upstream_status": 429,
+                },
+                model=requested,
+                trace_id=trace["trace_id"],
+                stage="throttle_gate",
+            )
+            return
+
+        begin_result = self._try_begin_request_guarded(
+            record,
+            effective_max_concurrent,
+            trace,
+            fairness,
+            managed_residency,
+        )
+        if not begin_result.get("ok"):
+            trace.update({"status": 429, "ok": False, "error_type": "model_busy", "latency_ms": int((time.time() - started) * 1000)})
+            self._save_trace(trace)
+            _write_classified_error(
+                self,
+                {
+                    "status": 429,
+                    "error_type": "model_busy",
+                    "retryable": True,
+                    "retry_after_ms": 1000,
+                    "hint": "Citadel concurrency gate is full for this model; back off briefly",
+                    "upstream_status": 429,
+                },
+                model=requested,
+                trace_id=trace["trace_id"],
+                stage="concurrency_gate",
+                extra={
+                    "active_requests": int(begin_result.get("active_requests", 0) or 0),
+                    "max_concurrent_requests": effective_max_concurrent,
+                    "available_concurrency": 0,
+                },
+            )
+            return
+
+        ok = False
+        error: str | None = None
+        endpoint: EndpointConfig | None = None
+        try:
+            endpoint = self._endpoint_for(record)
+            if endpoint is None:
+                raise RuntimeError("typed_decision_endpoint_missing")
+            # Each pinned profile names its native upstream path; Citadel owns
+            # the public /v1/decisions envelope and removes its routing-only
+            # model field.
+            upstream_body = {key: value for key, value in body.items() if key != "model"}
+            if endpoint.params:
+                upstream_body = {**endpoint.params, **upstream_body}
+            url = record["endpoint"].rstrip("/") + profile.upstream_path
+            upstream_data = json.dumps(upstream_body, ensure_ascii=False, allow_nan=False).encode()
+
+            def _make_request(auth_headers: dict[str, str]) -> urllib.request.Request:
+                headers = {"Content-Type": "application/json"}
+                headers.update(auth_headers)
+                return urllib.request.Request(url, data=upstream_data, headers=headers, method="POST")
+
+            # Decision upstreams are loopback lanes: never follow a redirect
+            # or an ambient HTTP proxy away from them.
+            with self._open_upstream(
+                endpoint,
+                _make_request,
+                model=str(record.get("route_model") or ""),
+                trace=trace,
+                timeout=profile.upstream_timeout_seconds,
+                opener=_local_http_opener().open,
+            ) as response:
+                if not 200 <= int(response.status) < 300:
+                    raw = response.read()
+                    raise urllib.error.HTTPError(
+                        url,
+                        int(response.status),
+                        "typed decision upstream returned an error",
+                        response.headers,
+                        io.BytesIO(raw),
+                    )
+                raw = response.read()
+            trace["response_bytes"] = len(raw)
+            try:
+                payload = json.loads(raw.decode("utf-8", "ignore") or "{}")
+            except ValueError:
+                payload = None
+            if not isinstance(payload, dict) or not isinstance(payload.get("answers"), dict) or not isinstance(payload.get("usage"), dict):
+                raise _DecisionUpstreamError("typed_decision_response_malformed")
+            response_revision = payload.get("revision")
+            if response_revision is not None and response_revision != profile.revision:
+                raise _DecisionUpstreamError("typed_decision_revision_mismatch")
+            # Only the public envelope leaves Citadel; upstream model paths and
+            # runtime identifiers are dropped.
+            payload = {
+                "model": requested,
+                "revision": profile.revision,
+                "answers": payload["answers"],
+                "usage": payload["usage"],
+            }
+            ok = True
+            trace.update({"status": 200, "usage": payload["usage"]})
+            _json_response(self, 200, payload, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+        except urllib.error.HTTPError as exc:
+            response = exc.read()
+            trace["response_bytes"] = len(response)
+            if endpoint and exc.code in {401, 403}:
+                self.server.auth_cache.invalidate(endpoint)
+            if 300 <= exc.code < 400:
+                classification = {
+                    "status": 502,
+                    "error_type": "upstream_redirect_refused",
+                    "retryable": False,
+                    "retry_after_ms": 0,
+                    "hint": "local decision upstream attempted a redirect; refused",
+                    "upstream_status": exc.code,
+                }
+            else:
+                classification = _classify_upstream_exception(
+                    exc,
+                    default_timeout=self.server.proxy_timeout,
+                    body_bytes=response,
+                )
+            error = f"{classification['error_type']}:{classification.get('upstream_status') or exc.code}"
+            trace.update({"status": int(classification["status"]), "error_type": classification["error_type"]})
+            _write_classified_error(
+                self,
+                classification,
+                model=requested,
+                trace_id=trace["trace_id"],
+                extra={"max_concurrent_requests": effective_max_concurrent},
+            )
+        except _DecisionUpstreamError as exc:
+            classification = {
+                "status": 502,
+                "error_type": exc.error_type,
+                "retryable": False,
+                "retry_after_ms": 0,
+                "hint": "local decision upstream returned an unexpected response",
+            }
+            error = exc.error_type
+            trace.update({"status": 502, "error_type": exc.error_type})
+            _write_classified_error(
+                self,
+                classification,
+                model=requested,
+                trace_id=trace["trace_id"],
+                extra={"max_concurrent_requests": effective_max_concurrent},
+            )
+        except Exception as exc:
+            classification = _classify_upstream_exception(exc, default_timeout=profile.upstream_timeout_seconds or self.server.proxy_timeout)
+            error = f"{classification['error_type']}:{type(exc).__name__}"
+            trace.update({"status": int(classification["status"]), "error_type": classification["error_type"]})
+            _write_classified_error(
+                self,
+                classification,
+                model=requested,
+                trace_id=trace["trace_id"],
+                extra={"max_concurrent_requests": effective_max_concurrent},
+            )
+        finally:
+            self.server.store.end_request(record["id"], ok=ok, error=error, request_id=trace.get("request_instance_id", trace["trace_id"]))
+            trace.update({
+                "status": trace.get("status") or (200 if ok else 502),
+                "ok": ok,
+                "error_type": error.split(":", 1)[0] if error else None,
+                "latency_ms": int((time.time() - started) * 1000),
+            })
+            self._save_trace(trace)
+
     def _proxy_responses(self) -> None:
         """Inbound /v1/responses passthrough (OpenAI Responses API).
 
@@ -4096,6 +4492,14 @@ class LMOHandler(BaseHTTPRequestHandler):
             trace.update({"status": 404, "ok": False, "error_type": "model_not_routeable", "latency_ms": int((time.time() - started) * 1000)})
             self._save_trace(trace)
             _json_response(self, 404, {"error": {"type": "model_not_routeable", "model": requested, "stage": "route"}}, headers={"X-Citadel-Trace-Id": trace["trace_id"]})
+            return
+        if alias is not None and is_typed_decision_record(record):
+            self._reject_decision_only_model(
+                requested=requested,
+                path="/v1/responses",
+                trace=trace,
+                started=started,
+            )
             return
         # Keep Responses on the same fail-closed boundary as chat/messages.
         # Until its buffered attempt executor is wired, an explicit active
@@ -4489,6 +4893,7 @@ class LMOHTTPServer(ThreadingHTTPServer):
                 getattr(config, "codex_authorization_groups", ())
             )
         )
+        self.decision_client_keys = DecisionClientKeys(tuple(getattr(config, "decision_clients", ()) or ()))
         self.http_failover = (
             http_failover
             if http_failover is not None
@@ -4682,6 +5087,60 @@ def _append_runtime_catalog_records(records: list[ModelRecord], runtime: Any) ->
         existing_ids.add(record.id)
 
 
+class _DecisionUpstreamError(Exception):
+    def __init__(self, error_type: str) -> None:
+        super().__init__(error_type)
+        self.error_type = error_type
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _is_local_only_decision_route(alias: ModelAlias | None, endpoint: EndpointConfig | None, record: dict[str, Any]) -> bool:
+    """A local-only decision alias must stay on one loopback local-inference lane."""
+    if alias is None or endpoint is None:
+        return False
+    if not alias.fail_closed or alias.failover is not None or alias.live_endpoints:
+        return False
+    if endpoint.local_inference is not True or endpoint.credential_pool is not None:
+        return False
+    hosts = {urlparse(str(url or "")).hostname for url in (endpoint.base_url, record.get("endpoint"))}
+    return hosts <= _LOOPBACK_HOSTS
+
+
+def _config_with_native_aliases(config: LMOConfig, records: list[ModelRecord]) -> LMOConfig:
+    """Expose each pinned decision alias only when its typed record was discovered."""
+    aliases = dict(config.model_aliases)
+    for profile in DECISION_PROFILES:
+        if profile.alias in aliases:
+            continue
+        target = None
+        for record in records:
+            raw = record.to_dict()
+            typed = typed_decision_metadata(raw)
+            if (
+                record.routeable
+                and is_typed_decision_record(raw)
+                and isinstance(typed, dict)
+                and typed.get("revision") == profile.revision
+                and typed.get("model") == profile.source_model
+            ):
+                target = record.id
+                break
+        if target is None:
+            continue
+        aliases[profile.alias] = ModelAlias(
+            id=profile.alias,
+            target=target,
+            description=profile.description,
+            expose=True,
+            fail_closed=True,
+        )
+    if aliases == config.model_aliases:
+        return config
+    return replace(config, model_aliases=aliases)
+
+
 def create_server(host: str, port: int, config: LMOConfig, store: StateStore, *, verbose: bool = False, codex_adapters: Any = None, codex_runtime: Any = None, codex_runtime_factory: Any = None, codex_route_groups: Any = None, principal_resolver: Any = None, http_failover: Any = None) -> LMOHTTPServer:
     auth_cache = AuthCache(pools=CredentialPoolRegistry(getattr(config, "credential_pools", {}) or {}))
     if http_failover is None:
@@ -4722,6 +5181,7 @@ def create_server(host: str, port: int, config: LMOConfig, store: StateStore, *,
         store.reconcile_active_requests(max_age_seconds=0, clear_all=True)
         records = discover_catalog(config.endpoints, config.policies, config.model_roots, auth_cache)
         _append_runtime_catalog_records(records, runtime)
+        config = _config_with_native_aliases(config, records)
         store.save_catalog(records)
         return LMOHTTPServer((host, port), config, store, verbose=verbose, proxy_timeout=float(config.upstream_timeout_seconds), auth_cache=auth_cache, codex_adapters=adapters, codex_runtime=runtime, codex_route_groups=route_groups, principal_resolver=principal_resolver, http_failover=http_failover)
     except Exception:

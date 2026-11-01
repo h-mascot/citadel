@@ -359,6 +359,8 @@ class LMOConfig:
     codex_authorization_groups: tuple[str, ...] = ()
     # Provider-agnostic HTTP credential pools (lmo/credential_pool.py).
     credential_pools: dict[str, Any] = field(default_factory=dict)
+    # Restricted credentials for POST /v1/decisions only (lmo/decision_api.py).
+    decision_clients: tuple[Any, ...] = ()
 
     @property
     def codex(self) -> CodexProviderConfig | None:
@@ -1104,6 +1106,7 @@ def load_config(path: str | Path | None) -> LMOConfig:
         "codex_authorization_groups",
     )
     from .credential_pool import parse_credential_pools
+    from .decision_api import parse_decision_clients
 
     credential_pools = parse_credential_pools(data.get("credential_pools"))
     for endpoint in endpoints:
@@ -1144,4 +1147,5 @@ def load_config(path: str | Path | None) -> LMOConfig:
         http_failover_active_enabled=http_failover_active_enabled,
         codex_authorization_groups=codex_authorization_groups,
         credential_pools=credential_pools,
+        decision_clients=parse_decision_clients(data.get("decision_clients")),
     )
